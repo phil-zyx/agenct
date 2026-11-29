@@ -1,14 +1,12 @@
 //! Brain tool execution handlers (memory, roles, crons, rules, GitLab, nodes, colleagues).
 use super::{
-    normalize_avatar_id,
     parser::ToolCall,
-    read_profile_sync,
     roles::{self, AgentRole},
     threads::{
         archive_thread, create_thread, delete_empty_thread, resolve_or_create_thread,
         update_thread_meta,
     },
-    TurnContext,
+    update_profile_service, ProfilePatch, TurnContext,
 };
 use crate::{
     automation, collab,
@@ -18,7 +16,6 @@ use crate::{
 };
 use rusqlite::params;
 use serde_json::{json, Value};
-use uuid::Uuid;
 
 /// Per-tool observation budget fed back into the model.
 pub(super) const TOOL_OBSERVATION_MAX_BYTES: usize = 4000;
@@ -137,13 +134,11 @@ async fn run_tool(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result<ToolOutc
         "manage_thread" => apply_manage_thread(ctx, call).await,
         "manage_cron" => {
             ctx.stage("正在更新定时任务…");
-            apply_manage_cron(hub, user_id, call).await?;
-            Ok(ToolOutcome::done(tool, "已更新定时任务。"))
+            apply_manage_cron(hub, user_id, call).await
         }
         "manage_rule" => {
             ctx.stage("正在更新分发规则…");
-            apply_manage_rule(hub, user_id, call).await?;
-            Ok(ToolOutcome::done(tool, "已更新分发规则。"))
+            apply_manage_rule(hub, user_id, call).await
         }
         "manage_role" => {
             ctx.stage("正在更新军团角色…");
@@ -578,131 +573,110 @@ async fn run_tool(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result<ToolOutc
 }
 
 async fn apply_update_memory(hub: &Hub, user_id: &str, call: &ToolCall) -> Result<()> {
-    let uid = user_id.to_owned();
-    let name_opt = call.name.clone();
-    let avatar_opt = call.avatar_id.clone();
-    let soul_opt = call.soul_md.clone();
-    let mem_rep = call.memory_replace.clone();
-    let mem_app = call.memory_append.clone();
-    hub.db
-        .write(move |conn| {
-            let mut p = read_profile_sync(conn, &uid)?;
-            if let Some(n) = name_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                p.name = truncate_bytes(n, 48);
-            }
-            if let Some(a) = avatar_opt.as_deref().and_then(normalize_avatar_id) {
-                p.avatar_id = a.to_owned();
-            }
-            if let Some(s) = soul_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                p.soul_md = truncate_bytes(s, 6000);
-            }
-            if let Some(r) = mem_rep.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                p.memory_md = truncate_bytes(r, 8000);
-            } else if let Some(a) = mem_app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let line = if a.starts_with('-') {
-                    a.to_owned()
-                } else {
-                    format!("- {a}")
-                };
-                if p.memory_md.trim() == super::prompt::DEFAULT_MEMORY_MD
-                    || p.memory_md.contains("在这里记录长期偏好")
-                {
-                    p.memory_md = truncate_bytes(&line, 8000);
-                } else if !p.memory_md.contains(&line) {
-                    p.memory_md =
-                        truncate_bytes(&format!("{}\n{line}", p.memory_md.trim_end()), 8000);
-                }
-            }
-            p.updated_at = now_unix();
-            conn.execute(
-                "INSERT INTO agent_profiles(user_id, name, soul_md, memory_md, avatar_id, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(user_id) DO UPDATE SET
-                   name=excluded.name, soul_md=excluded.soul_md,
-                   memory_md=excluded.memory_md, avatar_id=excluded.avatar_id,
-                   updated_at=excluded.updated_at",
-                params![uid, p.name, p.soul_md, p.memory_md, p.avatar_id, p.updated_at],
-            )?;
-            record_audit(conn, &uid, "update_memory", "ok", "Updated SOUL/MEMORY", "")?;
-            Ok(())
-        })
-        .await?;
-    hub.events
-        .emit(user_id.to_owned(), "brain", json!({"updated": "profile"}));
+    update_profile_service(
+        hub,
+        user_id,
+        ProfilePatch {
+            name: call.name.clone(),
+            avatar_id: call.avatar_id.clone(),
+            soul_md: call.soul_md.clone(),
+            memory_md: call.memory_replace.clone(),
+            memory_append: call.memory_append.clone(),
+        },
+        false,
+        Some(("update_memory", "Updated SOUL/MEMORY")),
+    )
+    .await?;
     Ok(())
 }
 
-async fn apply_manage_cron(hub: &Hub, user_id: &str, call: &ToolCall) -> Result<()> {
-    let uid = user_id.to_owned();
-    let act = call.action.as_deref().unwrap_or("add").trim().to_owned();
-    let cid = call.cron_id.clone();
-    let daily = call
-        .daily_time_cst
-        .as_deref()
-        .and_then(automation::parse_hhmm);
-    let interval = if daily.is_some() {
-        1440
-    } else {
-        call.interval_minutes.unwrap_or(60).clamp(1, 10_080)
-    };
-    let instr = call.instruction.clone();
-    let target = call.target.clone().unwrap_or_else(|| "cloud".into());
-
-    hub.db
-        .write(move |conn| {
-            if act == "delete" {
-                if let Some(id) = cid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    conn.execute("DELETE FROM cron_jobs WHERE id=?1 AND user_id=?2", params![id, uid])?;
-                }
-            } else if let Some(text) = instr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let id = format!("crn_{}", &Uuid::new_v4().simple().to_string()[..8]);
-                conn.execute(
-                    "INSERT INTO cron_jobs(id, user_id, interval_minutes, daily_time_cst, instruction, target, enabled, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
-                    params![id, uid, interval, daily, truncate_bytes(text, 1000), truncate_bytes(&target, 48), now_unix()],
-                )?;
+async fn apply_manage_cron(hub: &Hub, user_id: &str, call: &ToolCall) -> Result<ToolOutcome> {
+    let tool = "manage_cron";
+    let act = call.action.as_deref().unwrap_or("add").trim();
+    match act {
+        "delete" => {
+            let id = call.cron_id.as_deref().unwrap_or("");
+            match automation::delete_cron_service(hub, user_id, id).await {
+                Ok(deleted_id) => Ok(ToolOutcome::done(
+                    tool,
+                    format!("已删除定时任务 `{deleted_id}`。"),
+                )),
+                Err(err) => Ok(ToolOutcome::failed(
+                    tool,
+                    format!("删除定时任务失败：{}。", err.1),
+                    format!("（删除定时任务失败：{}。）", err.1),
+                )),
             }
-            Ok(())
-        })
-        .await?;
-    hub.scheduler_notify.notify_one();
-    hub.events.emit(
-        user_id.to_owned(),
-        "automation",
-        json!({"updated": "crons"}),
-    );
-    Ok(())
+        }
+        "add" => {
+            let input = automation::CreateCronInput {
+                interval_minutes: call.interval_minutes.unwrap_or(60),
+                daily_time_cst: call.daily_time_cst.clone(),
+                instruction: call.instruction.clone().unwrap_or_default(),
+                target: call.target.clone().unwrap_or_else(|| "cloud".into()),
+            };
+            match automation::create_cron_service(hub, user_id, input).await {
+                Ok(job) => Ok(ToolOutcome::done(
+                    tool,
+                    format!("已创建定时任务 `{}`。", job.id),
+                )),
+                Err(err) => Ok(ToolOutcome::failed(
+                    tool,
+                    format!("创建定时任务失败：{}。", err.1),
+                    format!("（创建定时任务失败：{}。）", err.1),
+                )),
+            }
+        }
+        other => Ok(ToolOutcome::failed(
+            tool,
+            format!("不支持的定时任务操作 `{other}`，仅支持 `add` 或 `delete`。"),
+            format!("（不支持的定时任务操作 `{other}`。）"),
+        )),
+    }
 }
 
-async fn apply_manage_rule(hub: &Hub, user_id: &str, call: &ToolCall) -> Result<()> {
-    let uid = user_id.to_owned();
-    let act = call.action.as_deref().unwrap_or("add").trim().to_owned();
-    let rid = call.rule_id.clone();
-    let kw = call.keyword.clone();
-    let target = call.node_id.clone().unwrap_or_else(|| "cloud".into());
-    hub.db
-        .write(move |conn| {
-            if act == "delete" {
-                if let Some(id) = rid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    conn.execute("DELETE FROM automation_rules WHERE id=?1 AND user_id=?2", params![id, uid])?;
-                }
-            } else if let Some(k) = kw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let id = format!("rul_{}", &Uuid::new_v4().simple().to_string()[..8]);
-                conn.execute(
-                    "INSERT INTO automation_rules(id, user_id, keyword, target_node_id, require_human, created_at)
-                     VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-                    params![id, uid, truncate_bytes(k, 64), truncate_bytes(&target, 48), now_unix()],
-                )?;
+async fn apply_manage_rule(hub: &Hub, user_id: &str, call: &ToolCall) -> Result<ToolOutcome> {
+    let tool = "manage_rule";
+    let act = call.action.as_deref().unwrap_or("add").trim();
+    match act {
+        "delete" => {
+            let id = call.rule_id.as_deref().unwrap_or("");
+            match automation::delete_rule_service(hub, user_id, id).await {
+                Ok(deleted_id) => Ok(ToolOutcome::done(
+                    tool,
+                    format!("已删除分发规则 `{deleted_id}`。"),
+                )),
+                Err(err) => Ok(ToolOutcome::failed(
+                    tool,
+                    format!("删除分发规则失败：{}。", err.1),
+                    format!("（删除分发规则失败：{}。）", err.1),
+                )),
             }
-            Ok(())
-        })
-        .await?;
-    hub.events.emit(
-        user_id.to_owned(),
-        "automation",
-        json!({"updated": "rules"}),
-    );
-    Ok(())
+        }
+        "add" => {
+            let input = automation::CreateRuleInput {
+                keyword: call.keyword.clone().unwrap_or_default(),
+                target_node_id: call.node_id.clone().unwrap_or_else(|| "cloud".into()),
+                require_human: false,
+            };
+            match automation::create_rule_service(hub, user_id, input).await {
+                Ok(rule) => Ok(ToolOutcome::done(
+                    tool,
+                    format!("已创建分发规则 `{}`。", rule.id),
+                )),
+                Err(err) => Ok(ToolOutcome::failed(
+                    tool,
+                    format!("创建分发规则失败：{}。", err.1),
+                    format!("（创建分发规则失败：{}。）", err.1),
+                )),
+            }
+        }
+        other => Ok(ToolOutcome::failed(
+            tool,
+            format!("不支持的分发规则操作 `{other}`，仅支持 `add` 或 `delete`。"),
+            format!("（不支持的分发规则操作 `{other}`。）"),
+        )),
+    }
 }
 
 async fn apply_manage_role(

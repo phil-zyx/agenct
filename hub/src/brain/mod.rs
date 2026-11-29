@@ -597,32 +597,98 @@ pub struct SaveProfileInput {
     pub avatar_id: Option<String>,
 }
 
-pub async fn save_profile(
-    State(hub): State<Hub>,
-    AuthUser(user): AuthUser,
-    Json(input): Json<SaveProfileInput>,
-) -> Result<Json<AgentProfile>> {
-    let next_avatar = match input.avatar_id.as_deref() {
-        Some(raw) => Some(
+const PROFILE_NAME_MAX_BYTES: usize = 48;
+const PROFILE_SOUL_MAX_BYTES: usize = 6000;
+const PROFILE_MEMORY_MAX_BYTES: usize = 8000;
+
+#[derive(Default)]
+pub(super) struct ProfilePatch {
+    pub name: Option<String>,
+    pub avatar_id: Option<String>,
+    pub soul_md: Option<String>,
+    pub memory_md: Option<String>,
+    pub memory_append: Option<String>,
+}
+
+fn append_memory_bullet(current: &str, raw_item: &str) -> String {
+    let trimmed = raw_item.trim();
+    if trimmed.is_empty() {
+        return current.to_owned();
+    }
+    let line = if trimmed.starts_with('-') {
+        trimmed.to_owned()
+    } else {
+        format!("- {trimmed}")
+    };
+    if current.trim() == DEFAULT_MEMORY_MD || current.contains("在这里记录长期偏好") {
+        truncate_bytes(&line, PROFILE_MEMORY_MAX_BYTES)
+    } else if !current.contains(&line) {
+        truncate_bytes(
+            &format!("{}\n{line}", current.trim_end()),
+            PROFILE_MEMORY_MAX_BYTES,
+        )
+    } else {
+        current.to_owned()
+    }
+}
+
+pub(super) async fn update_profile_service(
+    hub: &Hub,
+    user_id: &str,
+    patch: ProfilePatch,
+    strict: bool,
+    audit: Option<(&'static str, &'static str)>,
+) -> Result<AgentProfile> {
+    let next_avatar = match patch.avatar_id.as_deref() {
+        Some(raw) if strict => Some(
             normalize_avatar_id(raw)
                 .ok_or_else(|| invalid("invalid avatar_id"))?
                 .to_owned(),
         ),
+        Some(raw) => normalize_avatar_id(raw).map(str::to_owned),
         None => None,
     };
-    let next_name = match input.name {
+    let next_name = match patch.name {
         Some(raw) => {
-            let trimmed = truncate_bytes(raw.trim(), 48);
+            let trimmed = truncate_bytes(raw.trim(), PROFILE_NAME_MAX_BYTES);
             if trimmed.is_empty() {
-                return Err(invalid("agent name cannot be empty"));
+                if strict {
+                    return Err(invalid("agent name cannot be empty"));
+                }
+                None
+            } else {
+                Some(trimmed)
             }
-            Some(trimmed)
         }
         None => None,
     };
-    let next_soul = input.soul_md.map(|s| truncate_bytes(s.trim(), 6000));
-    let next_mem = input.memory_md.map(|s| truncate_bytes(s.trim(), 8000));
-    let uid = user.id.clone();
+    let next_soul = match patch.soul_md {
+        Some(raw) => {
+            let trimmed = truncate_bytes(raw.trim(), PROFILE_SOUL_MAX_BYTES);
+            if !strict && trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+    let next_mem = match patch.memory_md {
+        Some(raw) => {
+            let trimmed = truncate_bytes(raw.trim(), PROFILE_MEMORY_MAX_BYTES);
+            if !strict && trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+    let mem_append = patch
+        .memory_append
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let uid = user_id.to_owned();
 
     let profile = hub
         .db
@@ -636,6 +702,8 @@ pub async fn save_profile(
             }
             if let Some(m) = next_mem {
                 p.memory_md = m;
+            } else if let Some(ref item) = mem_append {
+                p.memory_md = append_memory_bullet(&p.memory_md, item);
             }
             if let Some(a) = next_avatar {
                 p.avatar_id = a;
@@ -650,11 +718,36 @@ pub async fn save_profile(
                    updated_at=excluded.updated_at",
                 params![uid, p.name, p.soul_md, p.memory_md, p.avatar_id, p.updated_at],
             )?;
+            if let Some((action, summary)) = audit {
+                record_audit(conn, &uid, action, "ok", summary, "")?;
+            }
             Ok(p)
         })
         .await?;
     hub.events
-        .emit(user.id, "brain", json!({"profile": profile}));
+        .emit(user_id.to_owned(), "brain", json!({"profile": profile}));
+    Ok(profile)
+}
+
+pub async fn save_profile(
+    State(hub): State<Hub>,
+    AuthUser(user): AuthUser,
+    Json(input): Json<SaveProfileInput>,
+) -> Result<Json<AgentProfile>> {
+    let profile = update_profile_service(
+        &hub,
+        &user.id,
+        ProfilePatch {
+            name: input.name,
+            avatar_id: input.avatar_id,
+            soul_md: input.soul_md,
+            memory_md: input.memory_md,
+            memory_append: None,
+        },
+        true,
+        None,
+    )
+    .await?;
     Ok(Json(profile))
 }
 

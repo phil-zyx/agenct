@@ -6927,3 +6927,313 @@ async fn visual_role_put_api_and_bootstrap_context_stats() {
     assert!(heatmap["active_days"].as_u64().unwrap() >= 1);
     assert!(heatmap["streak_days"].as_u64().unwrap() >= 1);
 }
+
+#[tokio::test]
+async fn domain_write_services_unify_http_and_brain_tools() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let seen_tool_obs = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let step_c = step.clone();
+    let obs_c = seen_tool_obs.clone();
+
+    let mock_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let step = step_c.clone();
+            let obs = obs_c.clone();
+            async move {
+                let idx = step.fetch_add(1, Ordering::SeqCst);
+                if idx == 1 {
+                    if let Some(msgs) = body["messages"].as_array() {
+                        let mut guard = obs.lock().await;
+                        for m in msgs {
+                            if m["role"] == "tool" {
+                                if let Some(c) = m["content"].as_str() {
+                                    guard.push(c.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                let chunks: Vec<std::result::Result<String, std::convert::Infallible>> = if idx == 0
+                {
+                    let calls = json!([
+                        {
+                            "index": 0,
+                            "id": "c_bad_cron",
+                            "type": "function",
+                            "function": {
+                                "name": "manage_cron",
+                                "arguments": "{\"action\":\"add\",\"daily_time_cst\":\"25:99\",\"instruction\":\"invalid daily\"}"
+                            }
+                        },
+                        {
+                            "index": 1,
+                            "id": "c_bad_del",
+                            "type": "function",
+                            "function": {
+                                "name": "manage_cron",
+                                "arguments": "{\"action\":\"delete\",\"cron_id\":\"crn_missing\"}"
+                            }
+                        },
+                        {
+                            "index": 2,
+                            "id": "c_bad_rule",
+                            "type": "function",
+                            "function": {
+                                "name": "manage_rule",
+                                "arguments": "{\"action\":\"add\",\"keyword\":\"   \",\"node_id\":\"cloud\"}"
+                            }
+                        },
+                        {
+                            "index": 3,
+                            "id": "c_ok_cron",
+                            "type": "function",
+                            "function": {
+                                "name": "manage_cron",
+                                "arguments": "{\"action\":\"add\",\"daily_time_cst\":\"09:30\",\"instruction\":\"每日巡检\",\"target\":\"  \"}"
+                            }
+                        },
+                        {
+                            "index": 4,
+                            "id": "c_ok_rule",
+                            "type": "function",
+                            "function": {
+                                "name": "manage_rule",
+                                "arguments": "{\"action\":\"add\",\"keyword\":\"deploy\",\"node_id\":\"  \"}"
+                            }
+                        },
+                        {
+                            "index": 5,
+                            "id": "c_ok_mem",
+                            "type": "function",
+                            "function": {
+                                "name": "update_memory",
+                                "arguments": "{\"memory_append\":\"默认用中文汇报\"}"
+                            }
+                        }
+                    ]);
+                    vec![
+                        Ok(format!(
+                            "data: {}\n\n",
+                            json!({"choices": [{"delta": {"tool_calls": calls}}]})
+                        )),
+                        Ok("data: [DONE]\n\n".to_owned()),
+                    ]
+                } else {
+                    vec![
+                        Ok("data: {\"choices\":[{\"delta\":{\"content\":\"已完成校验与更新。\"}}]}\n\n".to_owned()),
+                        Ok("data: [DONE]\n\n".to_owned()),
+                    ]
+                };
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+                    .body(axum::body::Body::from_stream(futures_util::stream::iter(chunks)))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    let mut cfg = test_config("https://git.example.com");
+    cfg.allow_private_outbound = true;
+    cfg.llm = LlmConfig::OpenAi {
+        url: format!("http://127.0.0.1:{}/v1/chat/completions", addr.port()),
+        api_key: "sk-mock-123456".into(),
+        model: "gpt-test".into(),
+    };
+    let hub = Hub::open(cfg).unwrap();
+    let (cookie, csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let router = app(hub.clone());
+    let mut rx = hub.events.subscribe("u-alice");
+
+    // 1. HTTP profile strict validation & SSE event.
+    let (st, _) = req_json(
+        &router,
+        "PUT",
+        "/api/brain",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"name": "   "})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = req_json(
+        &router,
+        "PUT",
+        "/api/brain",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"avatar_id": "not-an-avatar"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, prof) = req_json(
+        &router,
+        "PUT",
+        "/api/brain",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"name": "Muse"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prof}");
+    assert_eq!(prof["name"], "Muse");
+
+    // 2. HTTP cron & rule create/delete emit "automation" SSE events.
+    let (st, cron) = req_json(
+        &router,
+        "POST",
+        "/api/automation/crons",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"daily_time_cst": "08:00", "instruction": "早报", "target": "   "})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cron}");
+    assert_eq!(cron["target"], "cloud");
+    let cron_id = cron["id"].as_str().unwrap().to_owned();
+
+    let (st, rule) = req_json(
+        &router,
+        "POST",
+        "/api/automation/rules",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"keyword": "ci", "target_node_id": "   "})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rule}");
+    assert_eq!(rule["target_node_id"], "cloud");
+    let rule_id = rule["id"].as_str().unwrap().to_owned();
+
+    let (st, _) = req_json(
+        &router,
+        "DELETE",
+        &format!("/api/automation/crons/{cron_id}"),
+        Some(&cookie),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = req_json(
+        &router,
+        "DELETE",
+        &format!("/api/automation/rules/{rule_id}"),
+        Some(&cookie),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let mut brain_events = 0;
+    let mut auto_events = 0;
+    while let Ok(ev) = rx.try_recv() {
+        if ev.kind == "brain" {
+            brain_events += 1;
+        } else if ev.kind == "automation" {
+            auto_events += 1;
+        }
+    }
+    assert_eq!(brain_events, 1, "HTTP profile update must emit brain SSE");
+    assert_eq!(
+        auto_events, 4,
+        "HTTP cron/rule create+delete must emit 4 automation SSE events"
+    );
+
+    // 3. Brain tools share the exact same validators & write services as HTTP.
+    let (st, chat) = req_json(
+        &router,
+        "POST",
+        "/api/chat",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"message": "测试定时任务、规则与记忆统一写服务"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{chat}");
+    assert_eq!(chat["reply"], "已完成校验与更新。");
+
+    let obs = seen_tool_obs.lock().await;
+    assert!(
+        obs.iter()
+            .any(|s| s.contains("daily_time_cst must be HH:MM")),
+        "invalid daily_time_cst via tool must fail: {obs:?}"
+    );
+    assert!(
+        obs.iter().any(|s| s.contains("删除定时任务失败")),
+        "deleting missing cron via tool must fail: {obs:?}"
+    );
+    assert!(
+        obs.iter()
+            .any(|s| s.contains("keyword must be 1..64 bytes")),
+        "empty rule keyword via tool must fail: {obs:?}"
+    );
+
+    struct DbSnapshot {
+        crons: Vec<(String, String)>,
+        rules: Vec<(String, String)>,
+        memory_md: String,
+        audit_cnt: i64,
+    }
+    let snap: DbSnapshot = hub
+        .db
+        .read(|conn| {
+            let mut st_c = conn
+                .prepare("SELECT instruction, target FROM cron_jobs WHERE user_id = 'u-alice'")?;
+            let crons = st_c
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut st_r = conn.prepare(
+                "SELECT keyword, target_node_id FROM automation_rules WHERE user_id = 'u-alice'",
+            )?;
+            let rules = st_r
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let memory_md: String = conn.query_row(
+                "SELECT memory_md FROM agent_profiles WHERE user_id = 'u-alice'",
+                [],
+                |r| r.get(0),
+            )?;
+            let audit_cnt: i64 = conn.query_row(
+                "SELECT count(*) FROM audit_logs WHERE user_id = 'u-alice' AND action = 'update_memory'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(DbSnapshot {
+                crons,
+                rules,
+                memory_md,
+                audit_cnt,
+            })
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        snap.crons,
+        vec![("每日巡检".to_owned(), "cloud".to_owned())]
+    );
+    assert_eq!(snap.rules, vec![("deploy".to_owned(), "cloud".to_owned())]);
+    assert!(
+        snap.memory_md.contains("- 默认用中文汇报"),
+        "{}",
+        snap.memory_md
+    );
+    assert_eq!(snap.audit_cnt, 1);
+
+    server.abort();
+}

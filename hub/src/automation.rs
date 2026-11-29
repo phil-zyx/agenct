@@ -251,24 +251,30 @@ fn default_target() -> String {
     "cloud".into()
 }
 
-pub async fn create_rule(
-    State(hub): State<Hub>,
-    AuthUser(user): AuthUser,
-    Json(input): Json<CreateRuleInput>,
-) -> Result<Json<DispatchRule>> {
+pub async fn create_rule_service(
+    hub: &Hub,
+    user_id: &str,
+    input: CreateRuleInput,
+) -> Result<DispatchRule> {
     let kw = input.keyword.trim();
     if kw.is_empty() || kw.len() > 64 {
         return Err(invalid("keyword must be 1..64 bytes"));
     }
+    let target_trimmed = input.target_node_id.trim();
+    let target_node_id = if target_trimmed.is_empty() {
+        default_target()
+    } else {
+        truncate_bytes(target_trimmed, 48)
+    };
     let rule = DispatchRule {
         id: format!("rul_{}", &Uuid::new_v4().simple().to_string()[..8]),
         keyword: kw.to_owned(),
-        target_node_id: truncate_bytes(input.target_node_id.trim(), 48),
+        target_node_id,
         require_human: input.require_human,
         created_at: now_unix(),
     };
     let r_db = rule.clone();
-    let uid = user.id.clone();
+    let uid = user_id.to_owned();
     hub.db
         .write(move |conn| {
             conn.execute(
@@ -286,6 +292,47 @@ pub async fn create_rule(
             Ok(())
         })
         .await?;
+    hub.events.emit(
+        user_id.to_owned(),
+        "automation",
+        json!({"updated": "rules"}),
+    );
+    Ok(rule)
+}
+
+pub async fn delete_rule_service(hub: &Hub, user_id: &str, id: &str) -> Result<String> {
+    let rid = id.trim().to_owned();
+    if rid.is_empty() {
+        return Err(invalid("rule id is required"));
+    }
+    let uid = user_id.to_owned();
+    let rid_db = rid.clone();
+    hub.db
+        .write(move |conn| {
+            if conn.execute(
+                "DELETE FROM automation_rules WHERE id = ?1 AND user_id = ?2",
+                params![rid_db, uid],
+            )? == 0
+            {
+                return Err(denied());
+            }
+            Ok(())
+        })
+        .await?;
+    hub.events.emit(
+        user_id.to_owned(),
+        "automation",
+        json!({"updated": "rules"}),
+    );
+    Ok(rid)
+}
+
+pub async fn create_rule(
+    State(hub): State<Hub>,
+    AuthUser(user): AuthUser,
+    Json(input): Json<CreateRuleInput>,
+) -> Result<Json<DispatchRule>> {
+    let rule = create_rule_service(&hub, &user.id, input).await?;
     Ok(Json(rule))
 }
 
@@ -294,20 +341,7 @@ pub async fn delete_rule(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    let uid = user.id;
-    let rid = id.clone();
-    hub.db
-        .write(move |conn| {
-            if conn.execute(
-                "DELETE FROM automation_rules WHERE id = ?1 AND user_id = ?2",
-                params![rid, uid],
-            )? == 0
-            {
-                return Err(denied());
-            }
-            Ok(())
-        })
-        .await?;
+    let id = delete_rule_service(&hub, &user.id, &id).await?;
     Ok(Json(json!({"ok": true, "id": id})))
 }
 
@@ -337,11 +371,11 @@ pub fn parse_hhmm(raw: &str) -> Option<String> {
     Some(format!("{h:02}:{m:02}"))
 }
 
-pub async fn create_cron(
-    State(hub): State<Hub>,
-    AuthUser(user): AuthUser,
-    Json(input): Json<CreateCronInput>,
-) -> Result<Json<CronJob>> {
+pub async fn create_cron_service(
+    hub: &Hub,
+    user_id: &str,
+    input: CreateCronInput,
+) -> Result<CronJob> {
     let instr = input.instruction.trim();
     if instr.is_empty() || instr.len() > 1000 {
         return Err(invalid("cron instruction must be 1..1000 bytes"));
@@ -357,12 +391,18 @@ pub async fn create_cron(
     } else {
         input.interval_minutes.clamp(1, 10_080)
     };
+    let target_trimmed = input.target.trim();
+    let target = if target_trimmed.is_empty() {
+        default_target()
+    } else {
+        truncate_bytes(target_trimmed, 48)
+    };
     let job = CronJob {
         id: format!("crn_{}", &Uuid::new_v4().simple().to_string()[..8]),
         interval_minutes: interval,
         daily_time_cst: daily,
         instruction: instr.to_owned(),
-        target: truncate_bytes(input.target.trim(), 48),
+        target,
         enabled: true,
         last_run_at: None,
         last_status: String::new(),
@@ -372,7 +412,7 @@ pub async fn create_cron(
         created_at: now_unix(),
     };
     let j_db = job.clone();
-    let uid = user.id.clone();
+    let uid = user_id.to_owned();
     hub.db
         .write(move |conn| {
             conn.execute(
@@ -392,6 +432,48 @@ pub async fn create_cron(
         })
         .await?;
     hub.scheduler_notify.notify_one();
+    hub.events.emit(
+        user_id.to_owned(),
+        "automation",
+        json!({"updated": "crons"}),
+    );
+    Ok(job)
+}
+
+pub async fn delete_cron_service(hub: &Hub, user_id: &str, id: &str) -> Result<String> {
+    let cid = id.trim().to_owned();
+    if cid.is_empty() {
+        return Err(invalid("cron id is required"));
+    }
+    let uid = user_id.to_owned();
+    let cid_db = cid.clone();
+    hub.db
+        .write(move |conn| {
+            if conn.execute(
+                "DELETE FROM cron_jobs WHERE id = ?1 AND user_id = ?2",
+                params![cid_db, uid],
+            )? == 0
+            {
+                return Err(denied());
+            }
+            Ok(())
+        })
+        .await?;
+    hub.scheduler_notify.notify_one();
+    hub.events.emit(
+        user_id.to_owned(),
+        "automation",
+        json!({"updated": "crons"}),
+    );
+    Ok(cid)
+}
+
+pub async fn create_cron(
+    State(hub): State<Hub>,
+    AuthUser(user): AuthUser,
+    Json(input): Json<CreateCronInput>,
+) -> Result<Json<CronJob>> {
+    let job = create_cron_service(&hub, &user.id, input).await?;
     Ok(Json(job))
 }
 
@@ -400,20 +482,7 @@ pub async fn delete_cron(
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    let uid = user.id;
-    let cid = id.clone();
-    hub.db
-        .write(move |conn| {
-            if conn.execute(
-                "DELETE FROM cron_jobs WHERE id = ?1 AND user_id = ?2",
-                params![cid, uid],
-            )? == 0
-            {
-                return Err(denied());
-            }
-            Ok(())
-        })
-        .await?;
+    let id = delete_cron_service(&hub, &user.id, &id).await?;
     Ok(Json(json!({"ok": true, "id": id})))
 }
 

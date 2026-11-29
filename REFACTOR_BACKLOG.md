@@ -68,7 +68,7 @@ in_progress (执行中 —— 单工作区串行，全局同时只允许 1 项)
 - **工作量**: `M`（可按 Profile / Cron / Rule 分步或单次干净收敛）
 - **依赖**: 无
 - **验收命令**: `cargo fmt --manifest-path hub/Cargo.toml -- --check && cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path hub/Cargo.toml`
-- **状态**: `candidate`
+- **状态**: `done`（由首轮自动推进按最高优先级无依赖项从 `candidate` 提升并完成：收口 `update_profile_service`、`create/delete_cron_service`、`create/delete_rule_service` 并补回归测试）
 
 ### RF-002: 拆分 hub/src/nodes.rs 为 hub/src/nodes/ 子模块并收拢任务/租约状态机
 - **ID**: `RF-002`
