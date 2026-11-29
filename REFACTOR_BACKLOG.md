@@ -90,7 +90,7 @@ in_progress (执行中 —— 单工作区串行，全局同时只允许 1 项)
 - **工作量**: `M`
 - **依赖**: 建议在 `RF-001` 之后进行，减少合并冲突
 - **验收命令**: `cargo fmt --manifest-path hub/Cargo.toml -- --check && cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path hub/Cargo.toml`
-- **状态**: `candidate`
+- **状态**: `done`（本轮跳过需架构审批的 `RF-002`，在 `RF-001` 已完成前提下拆解为 `profile.rs`/`http.rs`/`turn.rs`/`callback.rs`/`agent_loop.rs` 并补 5 项子模块单测，保留全部 `brain::*` 公开符号兼容）
 
 ### RF-004: 按通道拆解 hub/src/integrations/im.rs（企微 / 钉钉 / Webhook 与通用配对层）
 - **ID**: `RF-004`
