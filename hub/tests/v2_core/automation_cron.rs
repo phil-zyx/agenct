@@ -742,3 +742,332 @@ async fn long_multiline_cron_preserves_full_instruction_and_clean_node_title() {
     assert!(!title.contains('\n'));
     assert_eq!(work["job"]["instruction"], full_instruction);
 }
+
+#[tokio::test]
+async fn cron_role_and_on_complete_chains_executor_into_readonly_reviewer() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let cb_calls = Arc::new(AtomicUsize::new(0));
+    let seen_prompts = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let cb_c = cb_calls.clone();
+    let seen_c = seen_prompts.clone();
+
+    let mock_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let cb_calls = cb_c.clone();
+            let seen = seen_c.clone();
+            async move {
+                let idx = cb_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(msgs) = body["messages"].as_array() {
+                    if let Some(last_user) = msgs.iter().rev().find(|m| m["role"] == "user") {
+                        if let Some(txt) = last_user["content"].as_str() {
+                            seen.lock().await.push(txt.to_owned());
+                        }
+                    }
+                }
+                let resp = if idx == 0 {
+                    // First callback step: chain into readonly reviewer role via dispatch_node.
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "执行已完成，已派发 reviewer 独立复核。",
+                                "tool_calls": [{
+                                    "id": "call_review_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "dispatch_node",
+                                        "arguments": "{\"role\":\"reviewer\",\"title\":\"只读复核最新提交\",\"instruction\":\"git show --stat HEAD && 审查改动风险\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "复核已通过，未发现回归风险。"
+                            }
+                        }]
+                    })
+                };
+                axum::Json(resp)
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    let mut cfg = test_config("https://git.example.com");
+    cfg.allow_private_outbound = true;
+    cfg.llm = LlmConfig::OpenAi {
+        url: format!("http://127.0.0.1:{}/v1/chat/completions", addr.port()),
+        api_key: "sk-mock-cron-cb".into(),
+        model: "gpt-test".into(),
+    };
+    let hub = Hub::open(cfg).unwrap();
+    let (cookie, csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let router = app(hub.clone());
+
+    // Register a node supporting both codex and claude.
+    let (st_node, created) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "id": "homelab",
+            "name": "HomeLab",
+            "kind": "pc",
+            "default_agent": "codex",
+            "allowed_agents": ["codex", "claude"]
+        })),
+    )
+    .await;
+    assert_eq!(st_node, StatusCode::OK, "{created}");
+    let node_token = created["token"].as_str().unwrap().to_owned();
+    let _ = node_poll_work(
+        &router,
+        &node_token,
+        Some("kind:pc | agent:codex | agents:codex,claude | repos:agenct"),
+    )
+    .await;
+
+    // Configure executor & readonly reviewer squad roles.
+    let (st_exec, _) = req_json(
+        &router,
+        "PUT",
+        "/api/roles/executor",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "description": "自动推进执行者",
+            "agent": "codex",
+            "model": "gpt-5.3",
+            "effort": "high",
+            "sandbox": "workspace-write",
+            "node_id": "homelab",
+            "prompt": "严格通过 harness.py 在隔离 worktree 执行并跑全套门禁"
+        })),
+    )
+    .await;
+    assert_eq!(st_exec, StatusCode::OK);
+
+    let (st_rev, _) = req_json(
+        &router,
+        "PUT",
+        "/api/roles/reviewer",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "description": "独立只读审查者",
+            "agent": "claude",
+            "model": "claude-opus-4-6",
+            "effort": "high",
+            "sandbox": "readonly",
+            "node_id": "homelab",
+            "prompt": "只读审查最新提交 diff，指出回归与安全隐患"
+        })),
+    )
+    .await;
+    assert_eq!(st_rev, StatusCode::OK);
+
+    // Validation guards: missing role, cloud target with role/on_complete, oversized on_complete.
+    let (st_bad_role, _) = req_json(
+        &router,
+        "POST",
+        "/api/automation/crons",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"instruction": "巡检", "role": "ghost"})),
+    )
+    .await;
+    assert_eq!(st_bad_role, StatusCode::BAD_REQUEST);
+
+    let (st_bad_cloud, _) = req_json(
+        &router,
+        "POST",
+        "/api/automation/crons",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"instruction": "巡检", "target": "cloud", "role": "executor"})),
+    )
+    .await;
+    assert_eq!(st_bad_cloud, StatusCode::BAD_REQUEST);
+
+    let (st_bad_cb, _) = req_json(
+        &router,
+        "POST",
+        "/api/automation/crons",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"instruction": "巡检", "target": "auto", "on_complete": "x".repeat(1001)})),
+    )
+    .await;
+    assert_eq!(st_bad_cb, StatusCode::BAD_REQUEST);
+
+    // Omitting target with a role automatically picks the role's preferred node (`homelab`).
+    let (st_cron, cron) = req_json(
+        &router,
+        "POST",
+        "/api/automation/crons",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "interval_minutes": 30,
+            "instruction": "agenct 自动迭代巡检\n执行 harness claim/verify",
+            "role": "executor",
+            "on_complete": "若落地新提交，立即派只读 reviewer 审查 diff"
+        })),
+    )
+    .await;
+    assert_eq!(st_cron, StatusCode::OK, "{cron}");
+    assert_eq!(cron["target"], "homelab");
+    assert_eq!(cron["role"], "executor");
+    assert_eq!(
+        cron["on_complete"],
+        "若落地新提交，立即派只读 reviewer 审查 diff"
+    );
+    let cron_id = cron["id"].as_str().unwrap().to_owned();
+
+    // Mark cron due and trigger scheduler execution.
+    let cid_due = cron_id.clone();
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET created_at = 1, last_run_at = NULL WHERE id = ?1",
+                [&cid_due],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        agenct_hub::automation::run_due_crons(&hub).await.unwrap(),
+        1
+    );
+
+    // 1. Node claims the executor cron job with full role spec & injected prompt.
+    let (st_w1, w1) = node_poll_work(&router, &node_token, None).await;
+    assert_eq!(st_w1, StatusCode::OK);
+    assert_eq!(w1["job"]["role"], "executor");
+    assert_eq!(w1["job"]["agent"], "codex");
+    assert_eq!(w1["job"]["model"], "gpt-5.3");
+    assert_eq!(w1["job"]["effort"], "high");
+    assert_eq!(w1["job"]["sandbox"], "workspace-write");
+    assert_eq!(w1["job"]["authorization"], "cron");
+    assert!(w1["job"]["instruction"]
+        .as_str()
+        .unwrap()
+        .contains("【角色规范 · executor】"));
+    let exec_tid = w1["job"]["task_id"].as_str().unwrap().to_owned();
+    let exec_lease = w1["job"]["lease_token"].as_str().unwrap().to_owned();
+
+    // 2. Submitting executor result triggers async on_complete callback -> dispatches readonly reviewer.
+    let (st_sub, _) = node_submit_result(
+        &router,
+        &node_token,
+        &exec_tid,
+        json!({
+            "lease_token": exec_lease,
+            "request_id": "cron-exec-done-1",
+            "expected_revision": 1,
+            "status": "completed",
+            "content": "PASS RF-010 -> landed commit abc1234"
+        }),
+    )
+    .await;
+    assert_eq!(st_sub, StatusCode::OK);
+
+    // Poll until the async callback dispatches the chained reviewer job.
+    let mut review_job = Value::Null;
+    for _ in 0..40 {
+        let (st_w2, w2) = node_poll_work(&router, &node_token, None).await;
+        assert_eq!(st_w2, StatusCode::OK);
+        if !w2["job"].is_null() {
+            review_job = w2["job"].clone();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        !review_job.is_null(),
+        "expected on_complete callback to enqueue readonly reviewer job"
+    );
+    assert_eq!(review_job["role"], "reviewer");
+    assert_eq!(review_job["agent"], "claude");
+    assert_eq!(review_job["model"], "claude-opus-4-6");
+    assert_eq!(review_job["sandbox"], "readonly");
+    assert!(review_job["instruction"]
+        .as_str()
+        .unwrap()
+        .contains("【角色规范 · reviewer】"));
+
+    let rev_tid = review_job["task_id"].as_str().unwrap().to_owned();
+    let rev_depth: i64 = hub
+        .db
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT callback_depth FROM tasks WHERE id = ?1",
+                [&rev_tid],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(rev_depth, 1);
+
+    let prompts = seen_prompts.lock().await;
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.contains("若落地新提交，立即派只读 reviewer 审查 diff")),
+        "callback prompt should include cron on_complete goal: {prompts:?}"
+    );
+
+    // 3. Deleting the referenced role causes subsequent cron runs to fail explicitly rather than silently downgrading.
+    let (st_del_role, _) = req_json(
+        &router,
+        "DELETE",
+        "/api/roles/executor",
+        Some(&cookie),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(st_del_role, StatusCode::OK);
+    let cid_again = cron_id.clone();
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET last_run_at = 1, next_retry_at = NULL WHERE id = ?1",
+                [&cid_again],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        agenct_hub::automation::run_due_crons(&hub).await.unwrap(),
+        1
+    );
+    let failed_row = cron_row(&hub, &cron_id).await;
+    assert_eq!(failed_row.last_status, "failed");
+    assert!(
+        failed_row.last_error.contains("军团角色 `executor` 不存在"),
+        "{failed_row:?}"
+    );
+
+    server.abort();
+}

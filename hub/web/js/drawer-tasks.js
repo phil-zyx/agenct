@@ -391,6 +391,10 @@ export function createTasksTab({
           .map((c) => {
             const when = c.daily_time_cst ? `每天 ${c.daily_time_cst}` : `每 ${c.interval_minutes} 分钟`;
             const target = TARGET_LABEL[c.target] || c.target;
+            const roleBadge = c.role ? `<span class="badge ok">${esc(c.role)}</span>` : '';
+            const followupHtml = c.on_complete
+              ? `<p class="note">完成后跟进：${esc(c.on_complete.length > 90 ? `${c.on_complete.slice(0, 90)}…` : c.on_complete)}</p>`
+              : '';
             let runInfo = '';
             if (c.last_status === 'running') {
               runInfo = '<p class="note">执行中…</p>';
@@ -406,9 +410,10 @@ export function createTasksTab({
               <div class="item">
                 <div class="item-head">
                   <span>${esc(when)}</span>
-                  <span class="badge">${esc(target)}</span>
+                  <div class="row mt-0">${roleBadge}<span class="badge">${esc(target)}</span></div>
                 </div>
                 ${compactTextHtml(c.instruction, 46, '查看完整指令')}
+                ${followupHtml}
                 ${runInfo}
                 <div class="row"><button type="button" class="sm danger" data-del-cron="${esc(c.id)}">删除</button></div>
               </div>`;
@@ -691,17 +696,21 @@ export function createTasksTab({
       ev.preventDefault();
       const fd = new FormData(ev.target);
       const daily = String(fd.get('daily_time_cst') || '').trim();
-      await api('/api/automation/crons', {
-        method: 'POST',
-        body: {
-          instruction: fd.get('instruction'),
-          daily_time_cst: daily || null,
-          interval_minutes: 60,
-          target: fd.get('target'),
-        },
-      });
-      showToast('定时任务已创建');
-      await onRefresh();
+      try {
+        await api('/api/automation/crons', {
+          method: 'POST',
+          body: {
+            instruction: fd.get('instruction'),
+            daily_time_cst: daily || null,
+            interval_minutes: 60,
+            target: fd.get('target'),
+          },
+        });
+        showToast('定时任务已创建');
+        await onRefresh();
+      } catch (err) {
+        showToast(err.message);
+      }
     };
     document.getElementById('chat-tune-roles')?.addEventListener('click', () => {
       onPromptChat?.('帮我配置军团角色：');

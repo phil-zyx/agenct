@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -169,6 +169,8 @@ CREATE TABLE IF NOT EXISTS cron_jobs (
     daily_time_cst TEXT,
     instruction TEXT NOT NULL,
     target TEXT NOT NULL DEFAULT 'cloud',
+    role TEXT NOT NULL DEFAULT '',
+    on_complete TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
     last_run_at INTEGER,
     last_status TEXT NOT NULL DEFAULT '',
@@ -410,6 +412,25 @@ fn migrate(writer: &mut Connection) -> std::result::Result<(), Box<dyn std::erro
             if !has_blocked_reason {
                 tx.execute(
                     "ALTER TABLE tasks ADD COLUMN blocked_reason TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+        }
+        if current_version <= 16 && table_exists("cron_jobs")? {
+            let cols: Vec<String> = tx
+                .prepare("PRAGMA table_info(cron_jobs)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !cols.iter().any(|c| c == "role") {
+                tx.execute(
+                    "ALTER TABLE cron_jobs ADD COLUMN role TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            if !cols.iter().any(|c| c == "on_complete") {
+                tx.execute(
+                    "ALTER TABLE cron_jobs ADD COLUMN on_complete TEXT NOT NULL DEFAULT ''",
                     [],
                 )?;
             }
@@ -1301,6 +1322,57 @@ mod tests {
         assert!(u2_mem.contains("## 历史长期项目"));
         assert!(u2_mem.contains("**测试专项**（已完成）"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_v16_adds_cron_role_and_on_complete() {
+        let dir =
+            std::env::temp_dir().join(format!("agenct_v16_mig_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("agenct.sqlite3");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE users (id TEXT PRIMARY KEY, gitlab_id INTEGER UNIQUE, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, is_admin INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', created_at INTEGER NOT NULL);
+                 CREATE TABLE cron_jobs (
+                     id TEXT PRIMARY KEY,
+                     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                     interval_minutes INTEGER NOT NULL CHECK(interval_minutes BETWEEN 1 AND 10080),
+                     daily_time_cst TEXT,
+                     instruction TEXT NOT NULL,
+                     target TEXT NOT NULL DEFAULT 'cloud',
+                     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+                     last_run_at INTEGER,
+                     last_status TEXT NOT NULL DEFAULT '',
+                     last_error TEXT NOT NULL DEFAULT '',
+                     fail_count INTEGER NOT NULL DEFAULT 0,
+                     next_retry_at INTEGER,
+                     created_at INTEGER NOT NULL
+                 );
+                 INSERT INTO users VALUES ('u1', 1, 'alice', 'Alice', 1, 'active', 100);
+                 INSERT INTO cron_jobs(id, user_id, interval_minutes, instruction, target, created_at)
+                   VALUES ('crn_legacy', 'u1', 60, '巡检', 'auto', 100);
+                 PRAGMA user_version = 16;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&db_path).unwrap();
+        drop(db);
+        let conn = Connection::open(&db_path).unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        let (role, on_complete): (String, String) = conn
+            .query_row(
+                "SELECT role, on_complete FROM cron_jobs WHERE id = 'crn_legacy'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(role, "");
+        assert_eq!(on_complete, "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

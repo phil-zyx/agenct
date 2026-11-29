@@ -158,24 +158,31 @@ in_progress (执行中 —— 单工作区串行，全局同时只允许 1 项)
 
 ---
 
-## 自动推进规则
+## 自动推进规则（节点外层硬隔离 + 外置门禁 + Hub 回调复核）
 
-1. **定时领取（Cron 触发）**
-   - 定时任务触发后，检查工作区干净（与基线无未提交脏改动）且本文件中无 `in_progress` 项，再读取「ready 队列」第一条状态为 `ready` 的条目。
-   - 若「ready 队列」为空或存在 `in_progress` 项，立即结束本次轮询，不修改仓库。
+执行隔离、外置门禁与失败销毁回滚全部由真正掌握执行权的 **`node/agenct-node.py` 宿主机外层**强制执行（Agent 在沙箱内无法绕过，也无法直接触碰主工作区）：
+
+- **节点启动配置**：`python3 node/agenct-node.py ... --workdir <repo> --worktree-isolate --verify-cmd "python3 scripts/verify.py --auto-e2e-on-ui"`
+- **Hub 定时编排**：Cron 原生支持 `role="executor"` + `on_complete`（落地新提交后自动回流大脑，串联只读 `reviewer` 做独立 diff 审查）。
+
+1. **前置检查与隔离执行（节点硬保障）**
+   - 可写任务启动前，节点外层强制检查主工作区干净，并在主仓库外部创建临时 `git worktree`；Agent 仅在隔离 worktree 内读写，只读任务（如 `planner` / `reviewer`）自动跳过 worktree。
+   - 若本文件「ready 队列」为空或已有 `in_progress` 项，Agent 直接汇报结束（无文件改动时节点自动销毁 worktree，主分支零变动）。
 2. **架构变更前置审批**
-   - 涉及跨模块架构调整、存储 Schema 迁移、协议/分发形态变更（如 `RF-002`、`RF-005`）的条目，必须先由 `planner` 以只读模式产出实施方案，等待**人工明确批准**后再进入执行。
-3. **受控执行（Executor）**
-   - `executor` 在 `workspace-write` 沙箱下将目标条目标记为 `in_progress`，按已确认范围做最小必要实现，并在本地形成**单个清晰提交**（仅包含该条目改动与状态更新）。
-4. **三道门禁验收**
-   - 提交后依次执行仓库官方三道门禁（与 `.github/workflows/ci.yml` 对齐）：
-     1. **Rust 门禁**：`cargo fmt --manifest-path hub/Cargo.toml -- --check`、`cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings`、`cargo test --manifest-path hub/Cargo.toml`
-     2. **Python 门禁**：`python3 -m unittest discover -s node -p 'test_*.py' -v`、`python3 -m py_compile node/agenct-node.py scripts/backup.py`
-     3. **前端 ESM 门禁**：`npm run check`
-   - 涉及 UI / 登录 / 核心对话链路时按需追加 `npm run test:e2e`。
-5. **结果处置与回滚熔断**
-   - **全绿**：将条目标记为 `done`，保留本地提交并向人工回传基线、commit hash、改动文件与各门禁结果。
-   - **任一门禁失败**：立即执行 `git reset --hard` 回滚至执行前基线，仅在本文件中将该条目标记为 `blocked` 并记录失败门禁与首行报错原因。
-   - **熔断机制**：同一条目连续失败 **3 次** 时，自动推进暂停并通知人工介入排查，不再继续自动重试。
-6. **远端推送审批**
-   - 自动推进全流程**仅做本地提交**，严禁自动 `git push`；推送至远端仓库必须由人工逐次审批放行。
+   - 涉及跨模块架构调整、存储 Schema 迁移、协议/分发形态变更（如 `RF-002`、`RF-005`）的条目，必须先由 `planner` 以只读模式产出实施方案，等待**人工明确批准**后再由人工移入「ready 队列」。
+3. **外置门禁验收与合并/销毁（不可绕过）**
+   - Agent 结束且存在文件改动时，节点外层亲自在隔离 worktree 内运行 `python3 scripts/verify.py --auto-e2e-on-ui`（与 `.github/workflows/ci.yml` 对齐：Rust `fmt`/`clippy`/`test` + Python `node`/`scripts` 单测与 `py_compile` + 前端 `npm run check`/`test:web`，UI 变动自动追加 Playwright E2E）。
+   - **全绿**：节点外层将改动收口为单个清晰提交，`git merge --ff-only` 合入主分支（**严禁自动 `git push`**）并清理临时 worktree；随后由 `on_complete` 回流触发只读 `reviewer` 复核。
+   - **任一失败（含执行器报错/超时/死循环/门禁失败）**：节点外层立即销毁隔离 worktree 与临时分支，主工作区保持 100% 干净零污染；人工介入排查后（同项连续失败 3 次暂停）再重新推进。
+
+### Cron 指令精简模板（搭配 `role="executor"` + `on_complete`）
+
+- `role`: `executor`
+- `on_complete`: `若本轮节点回执显示已合入新提交（含 [worktree] 已合入），立即调用 dispatch_node(role="reviewer", sandbox="readonly") 对最新 commit 做独立只读审查并汇总给用户；否则简短汇报原因。`
+
+```text
+agenct 自动迭代巡检：
+1) 读取 REFACTOR_BACKLOG.md；若「ready 队列」无状态为 ready 的条目，或存在 in_progress 项，直接汇报并结束（不要修改任何文件）。
+2) 领取「ready 队列」第一条依赖已满足的 ready 项，将本文件中该条目改为 done 并附简要说明，在当前隔离工作区内按条目范围完成最小实现与回归测试。
+3) 严禁修改候选区其它条目状态或执行 git push；外置门禁与合并由节点自动接管，直接汇报改动摘要即可。
+```

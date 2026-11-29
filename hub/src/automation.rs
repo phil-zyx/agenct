@@ -52,6 +52,8 @@ pub struct CronJob {
     pub daily_time_cst: Option<String>,
     pub instruction: String,
     pub target: String,
+    pub role: String,
+    pub on_complete: String,
     pub enabled: bool,
     pub last_run_at: Option<i64>,
     /// '' (never run) | 'running' | 'ok' | 'failed'
@@ -64,10 +66,11 @@ pub struct CronJob {
     pub created_at: i64,
 }
 
-const CRON_COLUMNS: &str = "id, interval_minutes, daily_time_cst, instruction, target, enabled,
-     last_run_at, last_status, last_error, fail_count, next_retry_at, created_at";
+const CRON_COLUMNS: &str = "id, interval_minutes, daily_time_cst, instruction, target, role,
+     on_complete, enabled, last_run_at, last_status, last_error, fail_count, next_retry_at, created_at";
 
 pub const MAX_CRON_INSTRUCTION_BYTES: usize = 8000;
+pub const MAX_CRON_ON_COMPLETE_BYTES: usize = 1000;
 
 /// Builds a concise single-line node task title from the first non-empty line of a cron instruction.
 pub fn cron_task_title(instr: &str) -> String {
@@ -92,13 +95,15 @@ fn cron_from_row(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<CronJ
         daily_time_cst: r.get(offset + 2)?,
         instruction: r.get(offset + 3)?,
         target: r.get(offset + 4)?,
-        enabled: r.get::<_, i64>(offset + 5)? != 0,
-        last_run_at: r.get(offset + 6)?,
-        last_status: r.get(offset + 7)?,
-        last_error: r.get(offset + 8)?,
-        fail_count: r.get(offset + 9)?,
-        next_retry_at: r.get(offset + 10)?,
-        created_at: r.get(offset + 11)?,
+        role: r.get(offset + 5)?,
+        on_complete: r.get(offset + 6)?,
+        enabled: r.get::<_, i64>(offset + 7)? != 0,
+        last_run_at: r.get(offset + 8)?,
+        last_status: r.get(offset + 9)?,
+        last_error: r.get(offset + 10)?,
+        fail_count: r.get(offset + 11)?,
+        next_retry_at: r.get(offset + 12)?,
+        created_at: r.get(offset + 13)?,
     })
 }
 
@@ -371,8 +376,12 @@ pub struct CreateCronInput {
     #[serde(default)]
     pub daily_time_cst: Option<String>,
     pub instruction: String,
-    #[serde(default = "default_target")]
-    pub target: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub on_complete: String,
 }
 
 fn default_interval() -> i64 {
@@ -398,6 +407,17 @@ pub async fn create_cron_service(
     if instr.is_empty() || instr.len() > MAX_CRON_INSTRUCTION_BYTES {
         return Err(invalid("cron instruction must be 1..8000 bytes"));
     }
+    let on_complete = input.on_complete.trim().to_owned();
+    if on_complete.len() > MAX_CRON_ON_COMPLETE_BYTES {
+        return Err(invalid("cron on_complete must be <= 1000 bytes"));
+    }
+    let role_trimmed = input.role.trim();
+    let role = if role_trimmed.is_empty() {
+        String::new()
+    } else {
+        crate::brain::normalize_role_name(role_trimmed)
+            .ok_or_else(|| invalid("invalid squad role name"))?
+    };
     let daily = match input.daily_time_cst.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
             Some(parse_hhmm(raw).ok_or_else(|| invalid("daily_time_cst must be HH:MM"))?)
@@ -409,44 +429,73 @@ pub async fn create_cron_service(
     } else {
         input.interval_minutes.clamp(1, 10_080)
     };
-    let target_trimmed = input.target.trim();
-    let target = if target_trimmed.is_empty() {
-        default_target()
-    } else {
-        truncate_bytes(target_trimmed, 48)
-    };
-    let job = CronJob {
-        id: format!("crn_{}", &Uuid::new_v4().simple().to_string()[..8]),
-        interval_minutes: interval,
-        daily_time_cst: daily,
-        instruction: instr.to_owned(),
-        target,
-        enabled: true,
-        last_run_at: None,
-        last_status: String::new(),
-        last_error: String::new(),
-        fail_count: 0,
-        next_retry_at: None,
-        created_at: now_unix(),
-    };
-    let j_db = job.clone();
+    let explicit_target = input
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_bytes(s, 48));
+    if explicit_target.as_deref() == Some("cloud") && (!role.is_empty() || !on_complete.is_empty())
+    {
+        return Err(invalid(
+            "role and on_complete require a node target (auto, cloud-node, or node id)",
+        ));
+    }
+
+    let created_at = now_unix();
+    let job_id = format!("crn_{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let instr_owned = instr.to_owned();
     let uid = user_id.to_owned();
-    hub.db
+    let job = hub
+        .db
         .write(move |conn| {
+            let role_node = if role.is_empty() {
+                None
+            } else {
+                let Some(role_cfg) = crate::brain::get_role_sync(conn, &uid, &role)? else {
+                    return Err(invalid("referenced squad role does not exist"));
+                };
+                let nid = role_cfg.node_id.trim();
+                (!nid.is_empty()).then(|| truncate_bytes(nid, 48))
+            };
+            let target = match explicit_target {
+                Some(t) => t,
+                None if !role.is_empty() => role_node.unwrap_or_else(|| "auto".into()),
+                None if !on_complete.is_empty() => "auto".into(),
+                None => default_target(),
+            };
+            let job = CronJob {
+                id: job_id,
+                interval_minutes: interval,
+                daily_time_cst: daily,
+                instruction: instr_owned,
+                target,
+                role,
+                on_complete,
+                enabled: true,
+                last_run_at: None,
+                last_status: String::new(),
+                last_error: String::new(),
+                fail_count: 0,
+                next_retry_at: None,
+                created_at,
+            };
             conn.execute(
-                "INSERT INTO cron_jobs(id, user_id, interval_minutes, daily_time_cst, instruction, target, enabled, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+                "INSERT INTO cron_jobs(id, user_id, interval_minutes, daily_time_cst, instruction, target, role, on_complete, enabled, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)",
                 params![
-                    j_db.id,
+                    job.id,
                     uid,
-                    j_db.interval_minutes,
-                    j_db.daily_time_cst,
-                    j_db.instruction,
-                    j_db.target,
-                    j_db.created_at
+                    job.interval_minutes,
+                    job.daily_time_cst,
+                    job.instruction,
+                    job.target,
+                    job.role,
+                    job.on_complete,
+                    job.created_at
                 ],
             )?;
-            Ok(())
+            Ok(job)
         })
         .await?;
     hub.scheduler_notify.notify_one();
@@ -729,42 +778,111 @@ async fn execute_cron_job(
         return Ok(truncate_bytes(&format!("{dispatched}{report}"), 240));
     }
 
-    // Explicit node target: enqueue directly on the targeted (or any online) execution node.
+    // Explicit node target: resolve optional squad role & on_complete callback and enqueue directly.
     let uid = user_id.to_owned();
     let target = job.target.clone();
-    let instr = job.instruction.clone();
-    let picked = hub
+    let base_instr = job.instruction.clone();
+    let cron_role = job.role.clone();
+    let cron_on_complete = job.on_complete.clone();
+    let outcome = hub
         .db
-        .write(move |conn| {
-            let prefer_cloud = target == "cloud-node";
-            let explicit =
-                (!matches!(target.as_str(), "auto" | "cloud-node")).then_some(target.as_str());
-            let Some(node) =
-                nodes::pick_node_for_task_sync(conn, &uid, explicit, prefer_cloud, Some(&instr))?
-            else {
-                return Ok(None);
-            };
-            nodes::create_task_and_enqueue_sync(
-                conn,
-                &uid,
-                &uid,
-                &node.id,
-                &cron_task_title(&instr),
-                &instr,
-                "cron",
-            )?;
-            Ok(Some((node.id, node.name)))
-        })
+        .write(
+            move |conn| -> Result<std::result::Result<(String, String, String), String>> {
+                let role_opt = if cron_role.trim().is_empty() {
+                    None
+                } else {
+                    let Some(r) = crate::brain::get_role_sync(conn, &uid, &cron_role)? else {
+                        return Ok(Err(format!("定时任务引用的军团角色 `{cron_role}` 不存在")));
+                    };
+                    Some(r)
+                };
+                let requested_agent = role_opt
+                    .as_ref()
+                    .map(|r| r.agent.trim())
+                    .filter(|s| !s.is_empty())
+                    .and_then(nodes::normalize_agent_name);
+                let prefer_cloud = target == "cloud-node";
+                let explicit = (!matches!(target.as_str(), "auto" | "cloud-node"))
+                    .then_some(target.as_str())
+                    .or_else(|| {
+                        role_opt
+                            .as_ref()
+                            .map(|r| r.node_id.trim())
+                            .filter(|s| !s.is_empty())
+                    });
+                let Some(node) = nodes::pick_node_for_task_with_agent_sync(
+                    conn,
+                    &uid,
+                    explicit,
+                    prefer_cloud,
+                    Some(&base_instr),
+                    requested_agent,
+                )?
+                else {
+                    let err = match requested_agent {
+                        Some(ag) => {
+                            format!("没有支持 `{ag}` 引擎的可用执行节点（target={target}）")
+                        }
+                        None => format!("没有可用的执行节点（target={target}）"),
+                    };
+                    return Ok(Err(err));
+                };
+                if let Some(ag) = requested_agent {
+                    if !nodes::node_supports_agent(&node, ag) {
+                        let enabled = if node.effective_agents.is_empty() {
+                            "仅默认引擎".to_owned()
+                        } else {
+                            node.effective_agents.join(", ")
+                        };
+                        return Ok(Err(format!(
+                            "节点 {} 当前启用引擎为 [{}]，不支持 `{ag}`",
+                            node.name, enabled
+                        )));
+                    }
+                }
+                let full_instr =
+                    crate::brain::format_role_instruction(role_opt.as_ref(), &base_instr);
+                let job_agent = requested_agent.unwrap_or(node.default_agent.as_str());
+                let role_name = role_opt.as_ref().map(|r| r.name.as_str()).unwrap_or("");
+                let model = role_opt.as_ref().map(|r| r.model.as_str()).unwrap_or("");
+                let effort = role_opt.as_ref().map(|r| r.effort.as_str()).unwrap_or("");
+                let sandbox = role_opt.as_ref().map(|r| r.sandbox.as_str()).unwrap_or("");
+                nodes::create_task_and_enqueue_with_options_sync(
+                    conn,
+                    &uid,
+                    &uid,
+                    &node.id,
+                    &cron_task_title(&base_instr),
+                    &full_instr,
+                    "cron",
+                    nodes::EnqueueOptions {
+                        thread_id: None,
+                        on_complete: &cron_on_complete,
+                        callback_depth: 0,
+                        agent: job_agent,
+                        role: role_name,
+                        model,
+                        effort,
+                        sandbox,
+                    },
+                )?;
+                Ok(Ok((node.id, node.name, role_name.to_owned())))
+            },
+        )
         .await
         .map_err(|e| e.1.to_owned())?;
-    match picked {
-        Some((node_id, node_name)) => {
+    match outcome {
+        Ok((node_id, node_name, role_name)) => {
             hub.node_waiters.notify(user_id, &node_id);
             hub.events
                 .emit(user_id.to_owned(), "task", json!({"cron_id": job.id}));
-            Ok(format!("已派发到节点 {node_name}"))
+            if role_name.is_empty() {
+                Ok(format!("已派发到节点 {node_name}"))
+            } else {
+                Ok(format!("已按角色 {role_name} 派发到节点 {node_name}"))
+            }
         }
-        None => Err(format!("没有可用的执行节点（target={}）", job.target)),
+        Err(reason) => Err(reason),
     }
 }
 

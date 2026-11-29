@@ -20,7 +20,10 @@ pub use http::{
 pub use profile::{
     read_compaction_state_sync, read_profile_sync, save_profile, AgentProfile, SaveProfileInput,
 };
-pub use roles::{delete_role, get_role_sync, list_roles, list_roles_sync, save_role, AgentRole};
+pub use roles::{
+    delete_role, format_role_instruction, get_role_sync, list_roles, list_roles_sync,
+    normalize_role_name, save_role, AgentRole,
+};
 pub use threads::{archive_stale_threads, list_active_threads_sync, list_threads_sync, ThreadView};
 pub use turn::{run_headless, run_turn, start_turn, AgentOutput, StartTurnResult};
 

@@ -31,7 +31,7 @@ Web (原生 ESM + 单连接 SSE) ──▶ Rust Hub (单一 SQLite WAL) ──�
 | `hub/src/lib.rs` | `Hub` 状态容器、统一 `Error`/`Result`、全部 HTTP 路由与中间件装配 |
 | `hub/src/config.rs` | 环境变量解析、Origin 规范化、SSRF/外发 URL 校验、常量时间比较等安全原语 |
 | `hub/src/secrets.rs` | `AGENCT_MASTER_KEY` AES-256-GCM 静态加密（按 `scope` + `user_id` 绑定 AAD）、向后兼容读取与离线密钥轮换 |
-| `hub/src/db.rs` | SQLite Schema（当前 `SCHEMA_VERSION = 16`，含 `messages_fts` trigram 全文索引、军团角色 `agent_roles`、多引擎节点配置与任务回调字段）、迁移、进程级 `.lock` 排他锁、`audit_logs` 只追加触发器 |
+| `hub/src/db.rs` | SQLite Schema（当前 `SCHEMA_VERSION = 17`，含 `messages_fts` trigram 全文索引、军团角色 `agent_roles`、定时任务角色与回调编排、多引擎节点配置与任务回调字段）、迁移、进程级 `.lock` 排他锁、`audit_logs` 只追加触发器 |
 | `hub/src/auth.rs` | 单人本地令牌登录 & 可选 GitLab OAuth 2.0 (PKCE S256)、SQLite Session、Host/Origin/CSRF 守卫中间件与 `AuthUser` 提取器 |
 | `hub/src/brain/` | 单一大脑模块（`mod.rs`、`prompt.rs`、`tools.rs`、`parser.rs`、`roles.rs`、`threads.rs`、`compact.rs`）：`SOUL.md` + `MEMORY.md` + 军团角色 `agent_roles` + 隐式工作线程 `threads` + 滚动摘要压缩 + 原生 Tool Calling（带内联 `<tool_call>` 兜底）+ 异步回调闭环（`on_complete`）、`/api/bootstrap`、`/api/messages` 分页与 `/api/search` FTS5 全文搜索 |
 | `hub/src/llm.rs` | OpenAI 兼容 `/chat/completions` 客户端（支持原生 `tools`、SSE 流式读取、`<think>` 过滤、图片多模态输入）与 `AGENCT_LLM_STUB=1` 确定性测试桩 |
@@ -45,9 +45,11 @@ Web (原生 ESM + 单连接 SSE) ──▶ Rust Hub (单一 SQLite WAL) ──�
 | `hub/src/integrations/im.rs` | SSRF 加固的企业微信（API 长连接）/ 钉钉（Stream + OpenAPI）双向接入、`/bind` 本人配对及可选群 Webhook 加签通知 |
 | `hub/tests/v2_core.rs` | Rust 集成与回归测试（使用内存 SQLite 与 LLM Stub） |
 | `hub/web/` | 原生 ESM 前端：`index.html`、`style.css`、`js/{app,api,avatar,chat,drawer,palette,sound,sse,theme-init,triage,ui}.js`、静态头像/品牌资源 |
-| `node/agenct-node.py` | 统一执行节点客户端（支持 `claude`/`codex`/`agy`/`opencode`/自定义 `--cmd`） |
+| `node/agenct-node.py` | 统一执行节点客户端（支持 `claude`/`codex`/`agy`/`opencode`/自定义 `--cmd`，含 OS 沙箱、Stuck Loop 自救、可选任务级 `--worktree-isolate` 隔离与 `--verify-cmd` 外置硬门禁） |
 | `node/test_node.py` | 节点单元测试 |
 | `scripts/backup.py` | SQLite 在线快照 + 附件打包备份与恢复 |
+| `scripts/verify.py` | 仓库外置确定性门禁脚本（自动解析无头 `cargo`/Node≥20 PATH 与 worktree 编译缓存，串行跑齐 Rust/Python/Web/可选 E2E 门禁） |
+| `scripts/test_verify.py` | `verify.py` 单元测试 |
 | `scripts/e2e_*.mjs` | Playwright 端到端冒烟与本地登录测试 |
 | `deploy/` & `Dockerfile` | Hub 与 Cloud Node 容器镜像、Compose 编排与环境变量模板 `deploy/agenct.env.example` |
 
@@ -93,13 +95,15 @@ cargo fmt --manifest-path hub/Cargo.toml -- --check
 cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path hub/Cargo.toml
 
-# 2. Python 节点测试、语法检查与无头引擎实测体检
+# 2. Python 节点/验证脚本测试、语法检查与无头引擎实测体检
 python3 -m unittest discover -s node -p 'test_*.py' -v
-python3 -m py_compile node/agenct-node.py scripts/backup.py
+python3 -m unittest discover -s scripts -p 'test_*.py' -v
+python3 -m py_compile node/agenct-node.py scripts/backup.py scripts/verify.py
 python3 node/agenct-node.py --self-check --workdir . --agents codex,agy,opencode --timeout 90
 
-# 3. 前端 ESM 与脚本语法检查
+# 3. 前端 ESM 与脚本语法检查（或一键运行 python3 scripts/verify.py）
 npm run check
+npm run test:web
 
 # 4. 端到端测试（涉及登录/对话/UI 流程变更时按需运行）
 npm run test:e2e

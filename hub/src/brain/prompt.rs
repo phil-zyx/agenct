@@ -57,13 +57,15 @@ pub(super) fn tool_definitions(allowed_tools: Option<&[&str]>) -> Vec<Value> {
             "manage_cron",
             fn_schema(
                 "manage_cron",
-                "新增或删除定时任务",
+                "新增或删除定时任务（直派节点任务支持指定军团角色 role 与完成后自动回流跟进 on_complete，如自动串联只读 reviewer 复核）",
                 json!({
                     "action": {"type": "string", "enum": ["add", "delete"]},
                     "cron_id": {"type": "string"},
                     "daily_time_cst": {"type": "string", "description": "每天北京时间 HH:MM"},
                     "interval_minutes": {"type": "integer", "description": "间隔分钟数 (1..10080)"},
-                    "target": {"type": "string", "description": "cloud / auto / node_id"},
+                    "target": {"type": "string", "description": "cloud / auto / cloud-node / node_id（指定 role 或 on_complete 时省略则自动选节点）"},
+                    "role": {"type": "string", "description": "可选：直派节点定时任务使用的已配置军团角色名（如 executor / planner / reviewer）"},
+                    "on_complete": {"type": "string", "description": "可选：节点完成后自动回流大脑验收/串联下一步（如调用只读 reviewer 审查最新提交）的跟进目标，<=1000 字节"},
                     "instruction": {"type": "string", "description": "定时触发时执行的完整指令（1..8000 字节，支持多行）"}
                 }),
                 &["action"],
@@ -316,8 +318,23 @@ pub(super) fn build_system_prompt(
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
+                let role_seg = if c.role.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | role={}", c.role)
+                };
+                let cb_seg = if c.on_complete.is_empty() {
+                    String::new()
+                } else {
+                    let cb_preview = c
+                        .on_complete
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!(" | on_complete={}", truncate_bytes(&cb_preview, 100))
+                };
                 format!(
-                    "- id=`{}` | {} | target={} | {}",
+                    "- id=`{}` | {} | target={}{role_seg}{cb_seg} | {}",
                     c.id,
                     c.daily_time_cst
                         .as_deref()
@@ -385,7 +402,7 @@ pub(super) fn build_system_prompt(
 === 自动维护记忆与定时任务 ===
 - 用户不需要手工填表维护人设、记忆、话题或定时任务；你负责在对话中自动维护。
 - 只要用户在对话中表达称呼偏好（如「以后叫你…」）、沟通风格要求、纠偏规矩、长期项目主线/待办进展、长期工作事实或明确说「记住…」，当轮必须顺手调用 `update_memory` 落盘，并在回复末尾用一句简短自然的话交代（如「已记住」）。
-- 只要用户用自然语言新增、修改或取消定时任务，当轮直接调用 `manage_cron` 生效。
+- 只要用户用自然语言新增、修改或取消定时任务，当轮直接调用 `manage_cron` 生效；若涉及仓库自动迭代/巡检并需要独立复核，可直接通过 `role`（如 `executor`）和 `on_complete`（如完成后自动派只读 `reviewer` 审查最新提交）一次配置闭环。
 
 === 军团角色管理与 Plan → Execute 分工纪律 ===
 - 军团角色通过对话直接配置：当用户配置角色、切换某角色的引擎/模型/推理强度（`effort`）/沙箱或删除角色时，当轮调用 `manage_role` 落盘，并用一句简短中文确认最终生效的配置。
@@ -471,6 +488,8 @@ mod tests {
             daily_time_cst: None,
             instruction: "agenct 自动迭代巡检：\n1) 前置检查\n2) 读取 backlog\n3) 跑门禁".into(),
             target: "homelab".into(),
+            role: "executor".into(),
+            on_complete: "若产生新提交，调用只读 reviewer 审查 diff".into(),
             enabled: true,
             last_run_at: None,
             last_status: String::new(),
@@ -484,6 +503,8 @@ mod tests {
             .lines()
             .find(|l| l.contains("id=`crn_test1234`"))
             .expect("cron bullet line");
+        assert!(cron_line.contains("role=executor"));
+        assert!(cron_line.contains("on_complete=若产生新提交"));
         assert!(cron_line.contains("1) 前置检查 2) 读取 backlog 3) 跑门禁"));
     }
 }

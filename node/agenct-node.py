@@ -73,6 +73,9 @@ NODE_ALLOW_ELEVATED_ENV = "AGENCT_ALLOW_ELEVATED"
 IDLE_WARN_SECS = 60
 NODE_STUCK_DETECTION_ENV = "AGENCT_STUCK_DETECTION"
 NODE_PROTECT_CONTROL_PATHS_ENV = "AGENCT_PROTECT_CONTROL_PATHS"
+NODE_WORKTREE_ISOLATE_ENV = "AGENCT_WORKTREE_ISOLATE"
+NODE_VERIFY_CMD_ENV = "AGENCT_VERIFY_CMD"
+DEFAULT_VERIFY_TIMEOUT = 900
 _WORKSPACE_CONTROL_SUBPATHS = (
     ".claude",
     ".claude.json",
@@ -928,6 +931,7 @@ def build_env_header(
     isolation: str = "",
     allow_elevated: bool = False,
     codex_tmux: bool = False,
+    worktree_isolate: bool = False,
 ) -> str:
     host = re.sub(r"[^A-Za-z0-9._-]", "_", socket.gethostname())[:48]
     os_name = platform.system().lower()
@@ -960,6 +964,8 @@ def build_env_header(
         extra_flags.append("elevated:1")
     if codex_tmux and sb_clean == "workspace-write" and iso_clean not in ("bwrap", "seatbelt"):
         extra_flags.append("codex_net:1")
+    if worktree_isolate:
+        extra_flags.append("worktree:1")
     flag_part = f" | {' | '.join(extra_flags)}" if extra_flags else ""
     repo_part = f" | repos:{','.join(repos)}" if repos else ""
     summary = (
@@ -4023,6 +4029,229 @@ def _format_stuck_loop_failure(
     )
 
 
+class WorktreeSetupError(RuntimeError):
+    """Raised when task-level git worktree isolation cannot safely start."""
+
+
+def _run_git(repo: str, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _git_first_error(proc: subprocess.CompletedProcess[str]) -> str:
+    for stream in (proc.stderr, proc.stdout):
+        for line in (stream or "").splitlines():
+            s = line.strip()
+            if s:
+                return s[:200]
+    return f"exit code {proc.returncode}"
+
+
+def _run_external_verify_gate(
+    verify_cmd: str,
+    cwd: str,
+    *,
+    main_repo: str | None = None,
+    timeout: int = DEFAULT_VERIFY_TIMEOUT,
+    progress_cb=None,
+) -> tuple[bool, str]:
+    """Run an external host-side verification command outside the agent's control."""
+    if progress_cb is not None:
+        progress_cb("正在运行外置门禁验收…", verify_cmd[:120])
+    env = os.environ.copy()
+    if main_repo and not env.get("CARGO_TARGET_DIR"):
+        if os.path.isfile(os.path.join(main_repo, "hub", "Cargo.toml")):
+            env["CARGO_TARGET_DIR"] = os.path.join(main_repo, "hub", "target")
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            verify_cmd,
+            shell=True,
+            cwd=cwd,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"外置门禁超时（>{timeout}s）：{verify_cmd}"
+    except OSError as exc:
+        return False, f"外置门禁启动失败：{exc}"
+    elapsed = time.monotonic() - started
+    out = strip_ansi(proc.stdout or "").strip()
+    err = strip_ansi(proc.stderr or "").strip()
+    if proc.returncode == 0:
+        last_line = (out.splitlines()[-1] if out else "all checks passed")[:180]
+        return True, f"外置门禁通过（{elapsed:.1f}s）：{last_line}"
+    first_err = ""
+    for stream in (err, out):
+        for raw in stream.splitlines():
+            s = raw.strip()
+            if s:
+                first_err = s[:220]
+                break
+        if first_err:
+            break
+    tail = "\n".join((err or out).splitlines()[-12:])[-1200:]
+    summary = f"外置门禁失败（rc={proc.returncode}，{elapsed:.1f}s）：{first_err or 'failed'}"
+    if tail:
+        summary = f"{summary}\n{tail}"
+    return False, summary
+
+
+class WorktreeSession:
+    """Host-enforced git worktree isolation for writable node tasks.
+
+    The agent only ever sees and writes to `self.path`. On completion, the host node
+    process verifies changes, squashes/lands a single local commit via fast-forward merge
+    (never pushes), and removes the worktree. Any failure discards the worktree cleanly.
+    """
+
+    def __init__(
+        self,
+        *,
+        main_repo: str,
+        base_branch: str,
+        base_commit: str,
+        work_branch: str,
+        path: str,
+    ) -> None:
+        self.main_repo = main_repo
+        self.base_branch = base_branch
+        self.base_commit = base_commit
+        self.work_branch = work_branch
+        self.path = path
+        self._cleaned = False
+
+    @classmethod
+    def prepare(
+        cls,
+        workdir: str,
+        task_id: str,
+        state_dir: str | None = None,
+    ) -> "WorktreeSession | None":
+        if not workdir or not os.path.isdir(workdir) or not shutil.which("git"):
+            return None
+        top = _run_git(workdir, "rev-parse", "--show-toplevel")
+        if top.returncode != 0:
+            return None
+        main_repo = os.path.realpath(top.stdout.strip())
+        if main_repo != os.path.realpath(workdir):
+            # Multi-repo parent directory or subdirectory: skip implicit worktree creation.
+            return None
+
+        branch_proc = _run_git(main_repo, "symbolic-ref", "--quiet", "--short", "HEAD")
+        base_branch = branch_proc.stdout.strip()
+        if branch_proc.returncode != 0 or not base_branch:
+            raise WorktreeSetupError(
+                "[worktree-detached] 主仓库处于 detached HEAD，无法启用任务级 worktree 隔离。"
+            )
+        head_proc = _run_git(main_repo, "rev-parse", "HEAD")
+        if head_proc.returncode != 0 or not head_proc.stdout.strip():
+            raise WorktreeSetupError("[worktree-no-head] 主仓库尚无初始提交，无法创建 worktree。")
+        base_commit = head_proc.stdout.strip()
+
+        dirty_proc = _run_git(main_repo, "status", "--porcelain")
+        if dirty_proc.returncode != 0:
+            raise WorktreeSetupError(f"[worktree-status] 检查主工作区状态失败：{_git_first_error(dirty_proc)}")
+        if dirty_proc.stdout.strip():
+            raise WorktreeSetupError(
+                "[worktree-dirty] 主工作区存在未提交改动，已阻止隔离执行以避免合入冲突。"
+            )
+
+        _run_git(main_repo, "worktree", "prune")
+        # Keep worktrees outside both main_repo (zero status pollution) and state_dir
+        # (state_dir is masked inside OS sandboxes).
+        wt_root = os.path.join(tempfile.gettempdir(), "agenct-worktrees")
+        os.makedirs(wt_root, mode=0o700, exist_ok=True)
+        safe_tid = re.sub(r"[^A-Za-z0-9._-]", "_", task_id or "task")[:32] or "task"
+        suffix = uuid.uuid4().hex[:6]
+        work_branch = f"agenct-wt/{safe_tid}-{suffix}"
+        wt_path = os.path.join(wt_root, f"{safe_tid}-{suffix}")
+
+        add_proc = _run_git(main_repo, "worktree", "add", "-b", work_branch, wt_path, base_commit, timeout=60)
+        if add_proc.returncode != 0:
+            raise WorktreeSetupError(f"[worktree-create] 创建隔离 worktree 失败：{_git_first_error(add_proc)}")
+        return cls(
+            main_repo=main_repo,
+            base_branch=base_branch,
+            base_commit=base_commit,
+            work_branch=work_branch,
+            path=wt_path,
+        )
+
+    def changed_files(self) -> list[str]:
+        committed = _run_git(self.path, "diff", "--name-only", f"{self.base_commit}..HEAD").stdout.splitlines()
+        unstaged = _run_git(self.path, "diff", "--name-only").stdout.splitlines()
+        staged = _run_git(self.path, "diff", "--cached", "--name-only").stdout.splitlines()
+        untracked = _run_git(self.path, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
+        return sorted({p.strip() for p in (*committed, *unstaged, *staged, *untracked) if p.strip()})
+
+    def land_changes(self, title: str) -> tuple[bool, str]:
+        """Squash worktree changes into one clean commit and fast-forward merge into main."""
+        dirty_main = _run_git(self.main_repo, "status", "--porcelain")
+        if dirty_main.returncode != 0 or dirty_main.stdout.strip():
+            return False, "主工作区在执行期间出现未提交改动，已中止合并并丢弃隔离分支。"
+        cur_branch = _run_git(self.main_repo, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
+        cur_head = _run_git(self.main_repo, "rev-parse", "HEAD").stdout.strip()
+        if cur_branch != self.base_branch or cur_head != self.base_commit:
+            return (
+                False,
+                f"主仓库基线已变动（{self.base_branch}@{self.base_commit[:7]} -> {cur_branch}@{cur_head[:7]}），已中止合并并丢弃隔离分支。",
+            )
+
+        # Preserve a single clean agent commit message if the agent already made exactly one commit
+        # with no dirty files; otherwise collapse all changes into a single commit.
+        wt_dirty = _run_git(self.path, "status", "--porcelain").stdout.strip()
+        rev_cnt_raw = _run_git(self.path, "rev-list", "--count", f"{self.base_commit}..HEAD").stdout.strip()
+        rev_cnt = int(rev_cnt_raw) if rev_cnt_raw.isdigit() else 0
+        if not (rev_cnt == 1 and not wt_dirty):
+            commit_msg = ""
+            if rev_cnt >= 1:
+                commit_msg = _run_git(self.path, "log", "-1", "--pretty=%B", "HEAD").stdout.strip()
+            if not commit_msg:
+                clean_title = " ".join((title or "node task").splitlines()).strip()[:120]
+                commit_msg = f"auto: {clean_title}"
+            reset_p = _run_git(self.path, "reset", "--soft", self.base_commit)
+            if reset_p.returncode != 0:
+                return False, f"合并前整理提交失败：{_git_first_error(reset_p)}"
+            add_p = _run_git(self.path, "add", "-A")
+            if add_p.returncode != 0:
+                return False, f"暂存隔离工作区改动失败：{_git_first_error(add_p)}"
+            if not _run_git(self.path, "diff", "--cached", "--name-only").stdout.strip():
+                return True, ""
+            commit_p = _run_git(self.path, "commit", "-m", commit_msg)
+            if commit_p.returncode != 0:
+                return False, f"隔离工作区提交失败：{_git_first_error(commit_p)}"
+
+        landed_sha = _run_git(self.path, "rev-parse", "--short", "HEAD").stdout.strip()
+        merge_p = _run_git(self.main_repo, "merge", "--ff-only", self.work_branch)
+        if merge_p.returncode != 0:
+            return False, f"快进合入 {self.base_branch} 失败：{_git_first_error(merge_p)}"
+        return True, landed_sha
+
+    def cleanup(self, *, force_branch: bool = True) -> None:
+        if self._cleaned:
+            return
+        self._cleaned = True
+        if os.path.exists(self.path):
+            rem = _run_git(self.main_repo, "worktree", "remove", "--force", self.path, timeout=60)
+            if rem.returncode != 0 and os.path.exists(self.path):
+                shutil.rmtree(self.path, ignore_errors=True)
+                _run_git(self.main_repo, "worktree", "prune")
+        else:
+            _run_git(self.main_repo, "worktree", "prune")
+        flag = "-D" if force_branch else "-d"
+        _run_git(self.main_repo, "branch", flag, self.work_branch)
+
+
 def execute_job(
     agent: str,
     job: dict,
@@ -4039,6 +4268,136 @@ def execute_job(
     sandbox_backend: str | SandboxBackend = "auto",
     state_dir: str | None = None,
     protect_control_paths: bool | None = None,
+    worktree_isolate: bool = False,
+    verify_cmd: str = "",
+    verify_timeout: int = DEFAULT_VERIFY_TIMEOUT,
+) -> tuple[str, str, list[dict]]:
+    eff_sandbox = resolve_job_sandbox(sandbox, job, allow_elevated=allow_elevated)
+    wt: WorktreeSession | None = None
+    exec_workdir = workdir
+    extra_env: dict[str, str] = {}
+
+    if worktree_isolate and eff_sandbox != "readonly":
+        try:
+            wt = WorktreeSession.prepare(workdir, str(job.get("task_id") or ""), state_dir=state_dir)
+        except WorktreeSetupError as exc:
+            return "failed", str(exc), []
+        if wt is not None:
+            exec_workdir = wt.path
+            if meta_out is not None:
+                meta_out["worktree_branch"] = wt.work_branch
+            if not os.environ.get("CARGO_TARGET_DIR") and os.path.isfile(
+                os.path.join(wt.main_repo, "hub", "Cargo.toml")
+            ):
+                extra_env["CARGO_TARGET_DIR"] = os.path.join(wt.main_repo, "hub", "target")
+
+    verify_str = (verify_cmd or "").strip()
+    landed_ok = False
+    try:
+        status, content, attachments = _execute_job_inner(
+            agent,
+            job,
+            exec_workdir,
+            sandbox,
+            timeout,
+            cancel_event,
+            progress_cb,
+            meta_out=meta_out,
+            idle_timeout=idle_timeout,
+            codex_tmux=codex_tmux,
+            exec_backend=exec_backend,
+            allow_elevated=allow_elevated,
+            sandbox_backend=sandbox_backend,
+            state_dir=state_dir,
+            protect_control_paths=protect_control_paths,
+            extra_env=extra_env,
+        )
+        if wt is not None:
+            if status == "completed":
+                changed = wt.changed_files()
+                if not changed:
+                    return status, content, attachments
+                verify_note = ""
+                if verify_str:
+                    ok_gate, gate_msg = _run_external_verify_gate(
+                        verify_str,
+                        wt.path,
+                        main_repo=wt.main_repo,
+                        timeout=verify_timeout,
+                        progress_cb=progress_cb,
+                    )
+                    if not ok_gate:
+                        if meta_out is not None:
+                            meta_out["verify_failed"] = True
+                        return (
+                            "failed",
+                            truncate_utf8(
+                                f"{content}\n\n[verify-gate-failed] {gate_msg}\n[worktree] 隔离工作区已销毁，主工作区未受影响。"
+                            ),
+                            attachments,
+                        )
+                    verify_note = f"\n[verify-gate] {gate_msg}"
+                ok_land, land_info = wt.land_changes(str(job.get("title") or ""))
+                if not ok_land:
+                    return (
+                        "failed",
+                        truncate_utf8(f"{content}{verify_note}\n\n[worktree-merge-failed] {land_info}"),
+                        attachments,
+                    )
+                landed_ok = True
+                if land_info:
+                    if meta_out is not None:
+                        meta_out["worktree_commit"] = land_info
+                    content = truncate_utf8(
+                        f"{content}{verify_note}\n\n[worktree] 已合入 {wt.base_branch}@{land_info}（{len(changed)} 个文件，未推送远端）。"
+                    )
+                elif verify_note:
+                    content = truncate_utf8(f"{content}{verify_note}")
+                return status, content, attachments
+            # Non-completed status: worktree will be discarded in finally.
+            return (
+                status,
+                truncate_utf8(f"{content}\n\n[worktree] 任务未完成，隔离工作区已销毁，主工作区未受影响。"),
+                attachments,
+            )
+
+        # Non-worktree mode with an explicit verify_cmd: still enforce host-side verification on writable runs.
+        if verify_str and eff_sandbox != "readonly" and status == "completed":
+            ok_gate, gate_msg = _run_external_verify_gate(
+                verify_str,
+                exec_workdir,
+                main_repo=exec_workdir,
+                timeout=verify_timeout,
+                progress_cb=progress_cb,
+            )
+            if not ok_gate:
+                if meta_out is not None:
+                    meta_out["verify_failed"] = True
+                return "failed", truncate_utf8(f"{content}\n\n[verify-gate-failed] {gate_msg}"), attachments
+            content = truncate_utf8(f"{content}\n\n[verify-gate] {gate_msg}")
+        return status, content, attachments
+    finally:
+        if wt is not None:
+            wt.cleanup(force_branch=not landed_ok)
+
+
+def _execute_job_inner(
+    agent: str,
+    job: dict,
+    workdir: str,
+    sandbox: str,
+    timeout: int,
+    cancel_event: threading.Event,
+    progress_cb,
+    meta_out: dict | None = None,
+    idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
+    codex_tmux: bool = False,
+    exec_backend: str | ExecBackend = "auto",
+    allow_elevated: bool = False,
+    sandbox_backend: str | SandboxBackend = "auto",
+    state_dir: str | None = None,
+    protect_control_paths: bool | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[str, str, list[dict]]:
     eff_sandbox = resolve_job_sandbox(sandbox, job, allow_elevated=allow_elevated)
     eff_protect_control = (
@@ -4091,6 +4450,8 @@ def execute_job(
             os_isolated=os_isolated,
         )
         env = _build_child_base_env(sandbox=eff_sandbox)
+        if extra_env:
+            env.update(extra_env)
         env["AGENCT_WORKDIR"] = workdir
         env["AGENCT_EVIDENCE_DIR"] = evidence_dir
         env["AGENCT_PROMPT"] = prompt
@@ -4414,6 +4775,9 @@ def run_node_loop(args: argparse.Namespace) -> int:
     state_dir = os.path.abspath(args.state_dir or os.path.join(os.path.expanduser("~"), ".agenct"))
     os.makedirs(state_dir, mode=0o700, exist_ok=True)
     journal = ExecutionJournal(state_dir)
+    worktree_isolate = bool(getattr(args, "worktree_isolate", False))
+    verify_cmd = str(getattr(args, "verify_cmd", "") or "").strip()
+    verify_timeout = int(getattr(args, "verify_timeout", DEFAULT_VERIFY_TIMEOUT) or DEFAULT_VERIFY_TIMEOUT)
     env_header = build_env_header(
         args.kind,
         agent,
@@ -4423,12 +4787,15 @@ def run_node_loop(args: argparse.Namespace) -> int:
         isolation=node_isolation,
         allow_elevated=allow_elevated,
         codex_tmux=codex_tmux,
+        worktree_isolate=worktree_isolate,
     )
     agents_disp = ",".join("custom" if a.startswith("custom:") else a for a in allowed_agents)
     elev_note = " elevated=1" if allow_elevated else ""
+    wt_note = " worktree=1" if worktree_isolate else ""
+    verify_note = " verify=1" if verify_cmd else ""
     print(
         f"[agenct-node] hub={hub} kind={args.kind} agent={agent} agents={agents_disp} "
-        f"sandbox={sandbox}({node_isolation}){elev_note} "
+        f"sandbox={sandbox}({node_isolation}){elev_note}{wt_note}{verify_note} "
         f"exec_backend={exec_backend_spec}({initial_backend.name}) "
         f"idle_timeout={args.idle_timeout}s workdir={workdir}",
         flush=True,
@@ -4552,6 +4919,9 @@ def run_node_loop(args: argparse.Namespace) -> int:
                     exec_backend=exec_backend_spec, allow_elevated=allow_elevated,
                     sandbox_backend=os_sandbox_backend, state_dir=state_dir,
                     protect_control_paths=getattr(args, "protect_control_paths", None),
+                    worktree_isolate=worktree_isolate,
+                    verify_cmd=verify_cmd,
+                    verify_timeout=verify_timeout,
                 )
             finally:
                 stop_heartbeat.set()
@@ -4772,6 +5142,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_false",
         default=None,
         help="Disable read-only overlays on workspace .git/hooks, .git/config, and agent control paths in workspace-write",
+    )
+    p.add_argument(
+        "--worktree-isolate",
+        action="store_true",
+        default=_env_flag(NODE_WORKTREE_ISOLATE_ENV),
+        help="Run writable git-repo tasks in an isolated temporary git worktree; fast-forward merge on success, discard on failure",
+    )
+    p.add_argument(
+        "--verify-cmd",
+        default=os.environ.get(NODE_VERIFY_CMD_ENV, ""),
+        help="Host-side verification command run after writable tasks complete (non-zero fails the job and discards worktree)",
+    )
+    p.add_argument(
+        "--verify-timeout",
+        type=positive_timeout,
+        default=DEFAULT_VERIFY_TIMEOUT,
+        help=f"Timeout in seconds for --verify-cmd (default: {DEFAULT_VERIFY_TIMEOUT})",
     )
     p.add_argument(
         "--codex-tmux",

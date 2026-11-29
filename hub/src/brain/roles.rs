@@ -25,6 +25,14 @@ pub struct AgentRole {
     pub updated_at: i64,
 }
 
+/// Prepends a squad role's discipline prompt to a task instruction when configured.
+pub fn format_role_instruction(role: Option<&AgentRole>, base: &str) -> String {
+    match role.filter(|r| !r.prompt.trim().is_empty()) {
+        Some(r) => format!("【角色规范 · {}】\n{}\n\n{base}", r.name, r.prompt.trim()),
+        None => base.to_owned(),
+    }
+}
+
 /// Validates and normalizes a squad role identifier (`1..32` chars, not starting with `-`).
 pub fn normalize_role_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim().to_lowercase();

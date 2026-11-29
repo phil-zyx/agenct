@@ -2548,6 +2548,118 @@ time.sleep(10)
             self.assertEqual(res_off.returncode, 0, msg=res_off.stdout + res_off.stderr)
             self.assertTrue(os.path.exists(os.path.join(repo_dir, ".git", "hooks", "pre-commit")))
 
+    def test_worktree_isolation_and_external_verify_gate(self) -> None:
+        if not node.shutil.which("git"):
+            self.skipTest("git unavailable in this environment")
+        with tempfile.TemporaryDirectory() as base:
+            repo_dir = os.path.join(base, "repo")
+            os.makedirs(repo_dir, exist_ok=True)
+            subprocess.run(["git", "init", "-b", "master"], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True, capture_output=True)
+            with open(os.path.join(repo_dir, "app.txt"), "w", encoding="utf-8") as fh:
+                fh.write("v1\n")
+            subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+            hdr = node.build_env_header("pc", "codex", repo_dir, ["codex"], worktree_isolate=True)
+            self.assertIn("worktree:1", hdr)
+
+            # 1. Verify gate failure discards isolated worktree and leaves main repo untouched.
+            write_cmd = shlex.join([sys.executable, "-c", "open('app.txt', 'w').write('bad\\n'); print('edited')"])
+            fail_gate = shlex.join([sys.executable, "-c", "import sys; sys.stderr.write('clippy fail\\n'); sys.exit(1)"])
+            meta_fail: dict = {}
+            st_fail, out_fail, _ = node.execute_job(
+                f"custom:{write_cmd}",
+                {"task_id": "t_wt_fail", "title": "Break build", "instruction": "Edit"},
+                repo_dir,
+                "workspace-write",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                meta_out=meta_fail,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+                verify_cmd=fail_gate,
+            )
+            self.assertEqual(st_fail, "failed")
+            self.assertIn("[verify-gate-failed]", out_fail)
+            self.assertIn("clippy fail", out_fail)
+            self.assertTrue(meta_fail.get("verify_failed"))
+            with open(os.path.join(repo_dir, "app.txt"), "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "v1\n")
+            wt_list = subprocess.run(
+                ["git", "-C", repo_dir, "worktree", "list", "--porcelain"],
+                check=True, text=True, capture_output=True,
+            ).stdout
+            self.assertEqual(wt_list.count("worktree "), 1)
+
+            # 2. Verify gate pass lands a single fast-forward commit on master and cleans up worktree.
+            ok_cmd = shlex.join([sys.executable, "-c", "open('app.txt', 'w').write('v2\\n'); print('fixed')"])
+            ok_gate = shlex.join([sys.executable, "-c", "assert open('app.txt').read() == 'v2\\n'; print('gates green')"])
+            meta_ok: dict = {}
+            st_ok, out_ok, _ = node.execute_job(
+                f"custom:{ok_cmd}",
+                {"task_id": "t_wt_ok", "title": "Fix feature", "instruction": "Edit"},
+                repo_dir,
+                "workspace-write",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                meta_out=meta_ok,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+                verify_cmd=ok_gate,
+            )
+            self.assertEqual(st_ok, "completed", msg=out_ok)
+            self.assertIn("gates green", out_ok)
+            self.assertTrue(meta_ok.get("worktree_commit"))
+            with open(os.path.join(repo_dir, "app.txt"), "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "v2\n")
+            commits = subprocess.run(
+                ["git", "-C", repo_dir, "log", "--oneline"],
+                check=True, text=True, capture_output=True,
+            ).stdout.strip().splitlines()
+            self.assertEqual(len(commits), 2)
+            self.assertIn("auto: Fix feature", commits[0])
+
+            # 3. Readonly jobs skip worktree isolation even when worktree_isolate=True, while dirty main blocks writable jobs.
+            with open(os.path.join(repo_dir, "app.txt"), "w", encoding="utf-8") as fh:
+                fh.write("dirty\n")
+            ro_cmd = shlex.join([sys.executable, "-c", "print(open('app.txt').read().strip())"])
+            st_ro, out_ro, _ = node.execute_job(
+                f"custom:{ro_cmd}",
+                {"task_id": "t_wt_ro", "title": "Inspect", "instruction": "Read", "sandbox": "readonly"},
+                repo_dir,
+                "workspace-write",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+                verify_cmd=fail_gate,
+            )
+            self.assertEqual(st_ro, "completed", msg=out_ro)
+            self.assertIn("dirty", out_ro)
+
+            st_dirty, out_dirty, _ = node.execute_job(
+                f"custom:{ok_cmd}",
+                {"task_id": "t_wt_dirty", "title": "Dirty check", "instruction": "Edit"},
+                repo_dir,
+                "workspace-write",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+            )
+            self.assertEqual(st_dirty, "failed")
+            self.assertIn("[worktree-dirty]", out_dirty)
+
 
 if __name__ == "__main__":
     unittest.main()

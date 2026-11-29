@@ -81,6 +81,7 @@ fn side_effect_key(call: &ToolCall) -> Option<String> {
             },
             call.peer.as_deref().unwrap_or(""),
             call.keyword.as_deref().unwrap_or(""),
+            call.on_complete.as_deref().unwrap_or("").trim(),
             call.instruction.as_deref().unwrap_or("").trim(),
         ]
         .join("\u{1f}")
@@ -255,14 +256,7 @@ async fn run_tool(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result<ToolOutc
                 None
             };
 
-            let instr = match role_opt.as_ref().filter(|r| !r.prompt.trim().is_empty()) {
-                Some(role) => format!(
-                    "【角色规范 · {}】\n{}\n\n{base_instr}",
-                    role.name,
-                    role.prompt.trim()
-                ),
-                None => base_instr,
-            };
+            let instr = roles::format_role_instruction(role_opt.as_ref(), &base_instr);
 
             let explicit_agent = match call
                 .agent
@@ -613,7 +607,9 @@ async fn apply_manage_cron(hub: &Hub, user_id: &str, call: &ToolCall) -> Result<
                 interval_minutes: call.interval_minutes.unwrap_or(60),
                 daily_time_cst: call.daily_time_cst.clone(),
                 instruction: call.instruction.clone().unwrap_or_default(),
-                target: call.target.clone().unwrap_or_else(|| "cloud".into()),
+                target: call.target.clone(),
+                role: call.role.clone().unwrap_or_default(),
+                on_complete: call.on_complete.clone().unwrap_or_default(),
             };
             match automation::create_cron_service(hub, user_id, input).await {
                 Ok(job) => Ok(ToolOutcome::done(
