@@ -53,7 +53,27 @@ in_progress (执行中 —— 单工作区串行，全局同时只允许 1 项)
 3. 建议按优先级自上而下排列；自动推进每次仅消费本节第一条 `ready` 项（且当前无 `in_progress` 项时才启动）。
 -->
 
-*(当前为空，等待人工确认并提升候选条目)*
+### RF-008: 【节点调度】活跃死循环（Stuck Loop）检测
+- **ID**: `RF-008`
+- **标题**: 【节点调度】活跃死循环（Stuck Loop）检测
+- **证据**: `node/agenct-node.py:2417-2428`（当前仅在进程完全无输出达 `idle_timeout` 时杀进程；若 CLI 持续输出日志但在同一报错命令/重复工具调用上原地打转，会一直空烧到总 `timeout`）
+- **收益**: 在输出流上做滑动窗口检测（同类命令或错误重复 N 次、连续 Action-Error、长时间无有效进展），命中后先注入一次强提示，仍未改善则优雅终止并回传结构化失败原因，避免死循环空耗配额与节点占用。
+- **风险**: `low`（局限于节点输出流监控路径；需控制触发阈值并保证正常长任务不被误杀）
+- **工作量**: `S`
+- **依赖**: 无
+- **验收命令**: `python3 -m unittest discover -s node -p 'test_*.py' -v && python3 -m py_compile node/agenct-node.py scripts/backup.py`（补充单测覆盖重复调用/连续报错两类样本，验证正常长任务不被误杀）
+- **状态**: `ready`
+
+### RF-009: 【沙箱安全】workspace-write 下仓库控制面子路径只读保护
+- **ID**: `RF-009`
+- **标题**: 【沙箱安全】`workspace-write` 下仓库控制面子路径只读保护
+- **证据**: `node/agenct-node.py:2639-2663`、`node/agenct-node.py:2722-2731`（在 `workspace-write` 下将整个 `workdir` 绑为可写并传 `--dangerously-skip-permissions`，未把工作区内 `.git/hooks`、`.git/config`、`.claude`、`.codex` 等控制面路径强制覆盖为只读，存在篡改 Git Hooks 或本地配置逃逸风险；参考 `openai/codex` 的 `WorkspaceWrite` 做法）
+- **收益**: 在 `bwrap` 参数构造阶段对上述控制面路径追加只读覆盖绑定，保持其余工作区可写并提供开关便于回退，阻断沙箱内篡改 Git Hooks 或本地配置的风险。
+- **风险**: `low`（仅影响 `workspace-write` 沙箱的控制面子路径只读覆盖且提供回退开关；需确认正常改代码与 `git commit` 不受影响）
+- **工作量**: `S`
+- **依赖**: 无
+- **验收命令**: `python3 -m unittest discover -s node -p 'test_*.py' -v && python3 -m py_compile node/agenct-node.py scripts/backup.py`（新增单测校验生成的 `bwrap` 参数包含这些只读绑定，且正常改代码与 `git commit` 不受影响）
+- **状态**: `ready`
 
 ---
 
