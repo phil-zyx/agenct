@@ -123,7 +123,7 @@ in_progress (执行中 —— 单工作区串行，全局同时只允许 1 项)
 - **工作量**: `M`（建议拆为 `drawer.js` 与 `chat.js` 两次独立提交）
 - **依赖**: 无
 - **验收命令**: `npm run check && cargo test --manifest-path hub/Cargo.toml`（涉及交互回归时补跑 `npm run test:e2e`）
-- **状态**: `candidate`
+- **状态**: `done`（基线 `ccbe09b`：`drawer.js` 拆分为 `drawer-{helpers,tasks,soul,settings}.js`+门面，`chat.js` 拆分为 `chat-{helpers,suggest,attachments,engine,deck}.js`+协调器，更新 `package.json` `check`/`test:web` 并新增 `scripts/test_web_helpers.mjs`；8 道门禁含 Playwright E2E 全绿，总耗时 26.92s）
 
 ### RF-007: 补齐关键回归单测并按领域拆分 hub/tests/v2_core.rs
 - **ID**: `RF-007`

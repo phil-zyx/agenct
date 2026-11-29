@@ -1,14 +1,19 @@
-// Chat stream, typing indicator, attachment uploads, and floating pill composer.
+// Chat stream, typing indicator, dynamic work island, and floating pill composer coordinator.
 import { api, esc, fmtTime, renderMarkdown, showToast } from './api.js';
-import { playDone, playSend, playTap, playToggle, playWarn } from './sound.js';
+import { playDone, playSend, playTap, playWarn } from './sound.js';
 import { renderStepTrailHtml } from './triage.js';
-import { bindHoldAction, closeContextMenu, fmtBytes, initDelegatedCopy, openContextMenu, writeClipboard } from './ui.js';
-
-function randomId() {
-  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
-  const b = crypto.getRandomValues(new Uint8Array(16));
-  return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
-}
+import { bindHoldAction, closeContextMenu, initDelegatedCopy, openContextMenu, writeClipboard } from './ui.js';
+import { createAttachmentsController } from './chat-attachments.js';
+import { createActionDeckController } from './chat-deck.js';
+import { createEngineController } from './chat-engine.js';
+import {
+  fmtCompactDuration,
+  fmtDuration,
+  humanizeStage,
+  mergeById,
+  randomId,
+} from './chat-helpers.js';
+import { createSuggestController } from './chat-suggest.js';
 
 export function initChat({ state, onRefresh, onActivityChange }) {
   const scrollerEl = document.getElementById('scroller');
@@ -50,7 +55,6 @@ export function initChat({ state, onRefresh, onActivityChange }) {
   const threadFilterTitle = document.getElementById('thread-filter-title');
   const clearThreadFilterBtn = document.getElementById('clear-thread-filter');
 
-  let pendingAtts = [];
   let lastFailed = null;
   let submitting = false;
   let activeTurn = null;
@@ -81,11 +85,6 @@ export function initChat({ state, onRefresh, onActivityChange }) {
   let donePulseTimer = null;
   let activeCancellableTaskId = null;
   let lastRenderedTail = '';
-  let isComposingInput = false;
-  let suggestOpen = false;
-  let suggestItems = [];
-  let suggestIdx = 0;
-  let suggestRange = null;
   const renderedContents = new Map();
   const renderedMsgs = new Map();
 
@@ -217,40 +216,6 @@ export function initChat({ state, onRefresh, onActivityChange }) {
     scrollBottomBtn.classList.remove('has-unread');
     scrollerEl.scrollTo({ top: scrollerEl.scrollHeight, behavior: 'smooth' });
   });
-
-  const stageLabels = new Map([
-    ['connecting', '正在连接'],
-    ['executing', '正在执行'],
-    ['summarizing', '正在整理结果'],
-    ['queued', '等待节点接单'],
-    ['claimed by node', '节点已接单'],
-    ['starting execution', '正在启动执行'],
-  ]);
-
-  function fmtDuration(secs) {
-    const s = Math.max(0, Math.floor(secs));
-    if (s < 60) return `${s} 秒`;
-    if (s < 3600) return `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
-    return `${Math.floor(s / 3600)} 小时 ${Math.floor((s % 3600) / 60)} 分`;
-  }
-
-  function fmtCompactDuration(secs) {
-    const s = Math.max(0, Math.floor(secs));
-    if (s < 60) return `${s}s`;
-    if (s < 3600) return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
-    return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`;
-  }
-
-  function humanizeStage(rawStage, status) {
-    const st = String(rawStage || '').trim();
-    const mapped = stageLabels.get(st.toLowerCase());
-    if (mapped) return mapped;
-    if (/^running\s+/i.test(st)) {
-      const quiet = st.match(/（(已静默\s*[^）]+)）/);
-      return quiet ? `正在执行 · ${quiet[1]}` : '正在执行';
-    }
-    return st || (status === 'queued' ? '等待节点接单' : '正在执行');
-  }
 
   function emitActivity() {
     if (!onActivityChange) return;
@@ -437,464 +402,62 @@ export function initChat({ state, onRefresh, onActivityChange }) {
       inputEl.style.height = 'auto';
       inputEl.style.height = `${Math.min(Math.max(inputEl.scrollHeight, 36), 180)}px`;
     }
-    const active = inputEl.value.trim().length > 0 || pendingAtts.length > 0;
+    const active = inputEl.value.trim().length > 0 || attachments.hasPending();
     pillEl?.classList.toggle('has-content', active);
     syncOrbitGeometry();
   }
 
-  function attachmentBadgeLabel(att) {
-    const mime = String(att.mime_type || '').toLowerCase();
-    const name = String(att.name || '').toLowerCase();
-    if (mime.startsWith('image/')) return 'IMG';
-    if (mime === 'application/pdf' || name.endsWith('.pdf')) return 'PDF';
-    if (mime.includes('zip') || name.endsWith('.zip')) return 'ZIP';
-    if (mime === 'application/json' || name.endsWith('.json')) return 'JSON';
-    if (mime === 'text/markdown' || name.endsWith('.md')) return 'MD';
-    if (mime === 'text/csv' || name.endsWith('.csv')) return 'CSV';
-    if (mime.startsWith('text/') || name.endsWith('.txt')) return 'TXT';
-    return 'FILE';
-  }
 
-  function revokeAttachmentPreview(att) {
-    if (att?.previewUrl) {
-      try {
-        URL.revokeObjectURL(att.previewUrl);
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  function renderPendingAtts() {
-    if (!pendingAtts.length) {
-      attsEl.classList.add('hide');
-      attsEl.innerHTML = '';
-      syncComposerState();
-      return;
-    }
-    attsEl.classList.remove('hide');
-    const ringCirc = 2 * Math.PI * 15;
-    attsEl.innerHTML = pendingAtts
-      .map((a, i) => {
-        const badge = attachmentBadgeLabel(a);
-        const visualHtml = a.previewUrl
-          ? `<img class="att-thumb" src="${esc(a.previewUrl)}" alt=""><span class="att-badge">${esc(badge)}</span>`
-          : `<span class="att-badge">${esc(badge)}</span>`;
-        const pct = Math.max(0, Math.min(100, Number(a.progress) || 0));
-        const metaText = a.uploading ? '上传中…' : fmtBytes(a.size_bytes);
-        return `
-          <div class="att-tile${a.uploading ? ' is-uploading' : ''}${a.previewUrl ? ' has-thumb' : ''}" data-att-idx="${i}">
-            <span class="att-visual">
-              ${visualHtml}
-              <svg class="att-ring" viewBox="0 0 36 36" aria-hidden="true">
-                <circle class="att-ring-track" cx="18" cy="18" r="15"/>
-                <circle class="att-ring-fill" cx="18" cy="18" r="15" data-att-pct="${pct}"/>
-              </svg>
-            </span>
-            <span class="att-info">
-              <span class="att-name">${esc(a.name)}</span>
-              <span class="att-meta">${esc(metaText)}</span>
-            </span>
-            <button type="button" class="att-rm-btn" data-rm="${i}" aria-label="移除附件">×</button>
-          </div>`;
-      })
-      .join('');
-    attsEl.querySelectorAll('.att-ring-fill').forEach((circle) => {
-      const pct = Number(circle.dataset.attPct || 100);
-      circle.style.setProperty('--att-circ', String(ringCirc));
-      circle.style.setProperty('--att-dashoffset', String(ringCirc * (1 - pct / 100)));
-    });
-    attsEl.querySelectorAll('.att-thumb').forEach((img) => {
-      img.addEventListener('error', () => {
-        img.closest('.att-tile')?.classList.add('is-thumb-fallback');
-      });
-    });
-    attsEl.querySelectorAll('[data-rm]').forEach((btn) => {
-      btn.onclick = () => {
-        const idx = Number(btn.dataset.rm);
-        const [removed] = pendingAtts.splice(idx, 1);
-        revokeAttachmentPreview(removed);
-        renderPendingAtts();
-      };
-    });
-    syncComposerState();
-  }
-
-  async function uploadFile(file, name = file.name) {
-    if (file.size > 5 * 1024 * 1024) {
-      showToast('附件不能超过 5 MiB');
-      return;
-    }
-    const localId = randomId();
-    const mime = file.type || 'text/plain';
-    const previewUrl = mime.startsWith('image/') && typeof URL?.createObjectURL === 'function'
-      ? URL.createObjectURL(file)
-      : '';
-    const entry = {
-      localId,
-      id: '',
-      name,
-      mime_type: mime,
-      size_bytes: file.size || 0,
-      previewUrl,
-      uploading: true,
-      progress: 28,
-    };
-    pendingAtts.push(entry);
-    renderPendingAtts();
-
-    try {
-      const buf = await file.arrayBuffer();
-      const stillQueued = pendingAtts.find((a) => a.localId === localId);
-      if (!stillQueued) {
-        revokeAttachmentPreview(entry);
-        return;
-      }
-      stillQueued.progress = 68;
-      renderPendingAtts();
-      let binary = '';
-      const bytes = new Uint8Array(buf);
-      for (let i = 0; i < bytes.length; i += 8192) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-      }
-      const meta = await api('/api/attachments', {
-        method: 'POST',
-        body: {
-          name,
-          mime_type: mime,
-          data_base64: btoa(binary),
-        },
-      });
-      const target = pendingAtts.find((a) => a.localId === localId);
-      if (!target) {
-        revokeAttachmentPreview(entry);
-        return;
-      }
-      target.id = meta.id;
-      target.name = meta.name || name;
-      target.mime_type = meta.mime_type || mime;
-      target.size_bytes = meta.size_bytes || file.size || 0;
-      target.progress = 100;
-      target.uploading = false;
-      renderPendingAtts();
-      showToast(`已上传：${target.name}`);
-    } catch (err) {
-      const idx = pendingAtts.findIndex((a) => a.localId === localId);
-      if (idx >= 0) {
-        const [removed] = pendingAtts.splice(idx, 1);
-        revokeAttachmentPreview(removed);
-        renderPendingAtts();
-      } else {
-        revokeAttachmentPreview(entry);
-      }
-      showToast(`上传失败：${err.message}`);
-    }
-  }
-
-  fileEl.onchange = async () => {
-    const file = fileEl.files?.[0];
-    fileEl.value = '';
-    if (file) await uploadFile(file);
-  };
-
-  // Paste screenshots / copied images straight into the composer. Plain-text paste is untouched.
-  const PASTE_IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
-  inputEl.addEventListener('paste', async (ev) => {
-    const images = Array.from(ev.clipboardData?.items || [])
-      .filter((it) => it.kind === 'file' && PASTE_IMAGE_TYPES[it.type])
-      .map((it) => it.getAsFile())
-      .filter(Boolean);
-    if (!images.length) return;
-    ev.preventDefault();
-    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-    for (const [i, file] of images.entries()) {
-      const suffix = images.length > 1 ? `-${i + 1}` : '';
-      await uploadFile(file, `paste-${stamp}${suffix}.${PASTE_IMAGE_TYPES[file.type]}`);
-    }
+  const attachments = createAttachmentsController({
+    pillEl,
+    inputEl,
+    fileEl,
+    attsEl,
+    syncComposerState,
   });
+  const suggest = createSuggestController({
+    state,
+    inputEl,
+    suggestEl,
+    syncComposerState,
+  });
+  const { closeSuggest } = suggest;
 
-  function closeSuggest() {
-    if (!suggestOpen && suggestEl?.classList.contains('hide')) return;
-    suggestOpen = false;
-    suggestItems = [];
-    suggestRange = null;
-    suggestEl?.classList.add('hide');
-    if (suggestEl) suggestEl.innerHTML = '';
+  function clearActiveThread() {
+    activeThread = null;
+    threadMessages = [];
+    threadHasMore = false;
+    switchingThread = true;
+    scrollAfterRender = true;
+    render();
   }
 
-  function syncSuggestSelection() {
-    if (!suggestEl) return;
-    const opts = Array.from(suggestEl.querySelectorAll('.suggest-item'));
-    if (!opts.length) return;
-    if (suggestIdx < 0 || suggestIdx >= opts.length) suggestIdx = 0;
-    opts.forEach((el, i) => {
-      const on = i === suggestIdx;
-      el.classList.toggle('is-selected', on);
-      el.setAttribute('aria-selected', String(on));
-      if (on) el.scrollIntoView({ block: 'nearest' });
-    });
-  }
-
-  function applySuggest(idx) {
-    const item = suggestItems[idx];
-    if (!item || !suggestRange) return;
-    const val = inputEl.value;
-    const next = val.slice(0, suggestRange.start) + item.insert + val.slice(suggestRange.end);
-    const nextCaret = suggestRange.start + item.insert.length;
-    inputEl.value = next;
-    closeSuggest();
-    syncComposerState();
-    inputEl.focus();
-    inputEl.setSelectionRange(nextCaret, nextCaret);
-    playTap();
-  }
-
-  function buildSuggestCandidates(kind, query) {
-    const q = query.toLowerCase();
-    const groups = [];
-    if (kind === '/') {
-      const cmds = [];
-      const myUid = state.user?.id;
-      const hasElev = (state.tasks || []).some(
-        (t) => (!myUid || t.owner_id === myUid) && t.status === 'pending' && t.sandbox === 'elevated',
-      );
-      if (hasElev) {
-        cmds.push({
-          title: '/approve',
-          sub: '输入 6 位审批码单次放行挂起任务',
-          badge: '待放行',
-          icon: '#ic-shield',
-          insert: '/approve ',
-          search: 'approve 放行 审批',
-        });
-      }
-      cmds.push({
-        title: '/node',
-        sub: '直接派发任务给在线执行节点',
-        badge: '节点',
-        icon: '#ic-bolt',
-        insert: '/node ',
-        search: 'node 节点 执行',
-      });
-      for (const r of state.roles || []) {
-        cmds.push({
-          title: `/node --role ${r.name}`,
-          sub: r.description || `按 ${r.name} 角色规范派发（${r.agent || '默认'}）`,
-          badge: r.sandbox === 'readonly' ? '只读角色' : '角色',
-          icon: '#ic-spark',
-          insert: `/node --role ${r.name} `,
-          search: `node role ${r.name} ${r.description || ''}`,
-        });
-      }
-      cmds.push(
-        {
-          title: '/role',
-          sub: '通过对话新建或调整军团角色分工',
-          badge: '军团',
-          icon: '#ic-tuning',
-          insert: '/role ',
-          search: 'role 角色 军团',
-        },
-        {
-          title: '/cron',
-          sub: '插入每日定时汇报指令模板',
-          badge: '定时',
-          icon: '#ic-tasks',
-          insert: '每天 18:30 帮我汇总今日进展并汇报：',
-          search: 'cron 定时 汇报',
-        },
-        {
-          title: '/memory',
-          sub: '让管家整理并精简长期记忆',
-          badge: '记忆',
-          icon: '#ic-avatar',
-          insert: '帮我整理并精简长期记忆，剔除已过时条目。',
-          search: 'memory 记忆',
-        },
-      );
-      const matched = q
-        ? cmds.filter((c) => c.title.toLowerCase().includes(q) || c.search.toLowerCase().includes(q))
-        : cmds;
-      if (matched.length) groups.push({ label: '快捷指令', items: matched.slice(0, 7) });
-      return groups;
-    }
-
-    const contacts = (state.contacts || [])
-      .filter((c) => !q || `${c.username} ${c.display_name}`.toLowerCase().includes(q))
-      .slice(0, 5)
-      .map((c) => ({
-        title: `@${c.username}`,
-        sub: `${c.display_name} · 发起团队协作`,
-        badge: '同事',
-        icon: '#ic-contacts',
-        insert: `@${c.username} `,
-      }));
-    if (contacts.length) groups.push({ label: '同事协作', items: contacts });
-
-    const roles = (state.roles || [])
-      .filter((r) => !q || `${r.name} ${r.description || ''}`.toLowerCase().includes(q))
-      .slice(0, 5)
-      .map((r) => ({
-        title: r.name,
-        sub: r.description || `${r.agent || '节点默认'}${r.sandbox === 'readonly' ? ' · 只读' : ''}`,
-        badge: '角色',
-        icon: '#ic-spark',
-        insert: `请用 ${r.name} 角色处理：`,
-      }));
-    if (roles.length) groups.push({ label: '军团角色', items: roles });
-
-    const nodes = (state.nodes || [])
-      .filter((n) => !q || `${n.name} ${n.id}`.toLowerCase().includes(q))
-      .slice(0, 4)
-      .map((n) => ({
-        title: n.name,
-        sub: `${n.online ? '在线' : '离线'} · ${n.effective_default_agent || n.default_agent || 'auto'}`,
-        badge: n.online ? '在线节点' : '离线节点',
-        icon: '#ic-bolt',
-        insert: `在节点 ${n.name} 上：`,
-      }));
-    if (nodes.length) groups.push({ label: '执行节点', items: nodes });
-    return groups;
-  }
-
-  function updateSuggest() {
-    if (!suggestEl || isComposingInput) return;
-    const caret = inputEl.selectionStart ?? inputEl.value.length;
-    if ((inputEl.selectionEnd ?? caret) !== caret) {
-      closeSuggest();
-      return;
-    }
-    const before = inputEl.value.slice(0, caret);
-    let kind = '';
-    let query = '';
-    let start = 0;
-
-    const slashMatch = before.match(/^\/([a-zA-Z0-9_-]*)$/);
-    if (slashMatch) {
-      kind = '/';
-      query = slashMatch[1];
-      start = 0;
-    } else {
-      const atMatch = before.match(/(?:^|[\s(（])@([^\s@]*)$/);
-      if (atMatch) {
-        kind = '@';
-        query = atMatch[1];
-        start = before.length - query.length - 1;
-      }
-    }
-
-    if (!kind) {
-      closeSuggest();
-      return;
-    }
-    const groups = buildSuggestCandidates(kind, query);
-    const flat = [];
-    const htmlParts = [];
-    for (const g of groups) {
-      if (!g.items.length) continue;
-      htmlParts.push(`<div class="suggest-group-title">${esc(g.label)}</div>`);
-      for (const item of g.items) {
-        const idx = flat.length;
-        flat.push(item);
-        htmlParts.push(`
-          <button type="button" class="suggest-item${idx === 0 ? ' is-selected' : ''}" data-suggest-idx="${idx}" role="option" aria-selected="${idx === 0 ? 'true' : 'false'}">
-            <span class="suggest-item-ic"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="${esc(item.icon)}"/></svg></span>
-            <span class="suggest-item-body">
-              <span class="suggest-item-title">${esc(item.title)}</span>
-              ${item.sub ? `<span class="suggest-item-sub">${esc(item.sub)}</span>` : ''}
-            </span>
-            ${item.badge ? `<span class="badge">${esc(item.badge)}</span>` : ''}
-          </button>`);
-      }
-    }
-    if (!flat.length) {
-      closeSuggest();
-      return;
-    }
-    suggestOpen = true;
-    suggestItems = flat;
-    suggestIdx = 0;
-    suggestRange = { start, end: caret };
-    suggestEl.innerHTML = htmlParts.join('');
-    suggestEl.classList.remove('hide');
-  }
-
-  suggestEl?.addEventListener('mousedown', (ev) => {
-    ev.preventDefault();
+  const { primaryNode, switchEngine, renderEnginePill, closeEngineMenu } = createEngineController({
+    state,
+    engineWrap,
+    engineBtn,
+    engineLabel,
+    engineMenu,
+    onRefresh,
   });
-  suggestEl?.addEventListener('click', (ev) => {
-    const btn = ev.target?.closest?.('.suggest-item');
-    if (!btn) return;
-    applySuggest(Number(btn.dataset.suggestIdx));
+  const { closeThreadMenu, renderStatusTab, renderActionDeck } = createActionDeckController({
+    state,
+    actionDeckEl,
+    statusThreadWrap,
+    statusThreadBtn,
+    threadMenuEl,
+    statusSandboxChip,
+    threadFilterTitle,
+    clearThreadFilterBtn,
+    getActiveThread: () => activeThread,
+    clearActiveThread,
+    setThreadFilter,
+    primaryNode,
+    onRefresh,
   });
-  suggestEl?.addEventListener('pointermove', (ev) => {
-    const btn = ev.target?.closest?.('.suggest-item');
-    if (!btn) return;
-    const idx = Number(btn.dataset.suggestIdx);
-    if (Number.isFinite(idx) && idx !== suggestIdx) {
-      suggestIdx = idx;
-      syncSuggestSelection();
-    }
-  });
-
-  inputEl.addEventListener('compositionstart', () => {
-    isComposingInput = true;
-  });
-  inputEl.addEventListener('compositionend', () => {
-    isComposingInput = false;
-    updateSuggest();
-  });
-  inputEl.addEventListener('input', () => {
-    syncComposerState();
-    updateSuggest();
-  });
-  inputEl.addEventListener('click', updateSuggest);
-
-  if (pillEl) {
-    pillEl.addEventListener('dragover', (ev) => {
-      if (ev.dataTransfer?.types?.includes('Files')) {
-        ev.preventDefault();
-        pillEl.classList.add('is-dragover');
-      }
-    });
-    pillEl.addEventListener('dragleave', (ev) => {
-      if (!pillEl.contains(ev.relatedTarget)) pillEl.classList.remove('is-dragover');
-    });
-    pillEl.addEventListener('drop', async (ev) => {
-      pillEl.classList.remove('is-dragover');
-      const files = Array.from(ev.dataTransfer?.files || []);
-      if (!files.length) return;
-      ev.preventDefault();
-      for (const file of files.slice(0, 4)) await uploadFile(file);
-    });
-  }
 
   inputEl.addEventListener('keydown', (ev) => {
-    if (suggestOpen) {
-      if (ev.key === 'ArrowDown') {
-        ev.preventDefault();
-        suggestIdx = (suggestIdx + 1) % suggestItems.length;
-        syncSuggestSelection();
-        return;
-      }
-      if (ev.key === 'ArrowUp') {
-        ev.preventDefault();
-        suggestIdx = (suggestIdx - 1 + suggestItems.length) % suggestItems.length;
-        syncSuggestSelection();
-        return;
-      }
-      if ((ev.key === 'Tab' || (ev.key === 'Enter' && !ev.shiftKey)) && !ev.isComposing) {
-        ev.preventDefault();
-        applySuggest(suggestIdx);
-        return;
-      }
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        closeSuggest();
-        return;
-      }
-    }
+    if (suggest.handleKeydown(ev)) return;
     if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
       ev.preventDefault();
       formEl.requestSubmit();
@@ -904,21 +467,15 @@ export function initChat({ state, onRefresh, onActivityChange }) {
   formEl.onsubmit = async (ev) => {
     ev.preventDefault();
     if (submitting || activeTurn) return;
-    if (pendingAtts.some((a) => a.uploading)) {
+    if (attachments.hasUploading()) {
       showToast('附件仍在上传，请稍候');
       return;
     }
     closeSuggest();
     let text = inputEl.value.trim();
-    if (!text && !pendingAtts.length) return;
-    if (pendingAtts.length) {
-      const refs = pendingAtts
-        .map((a) =>
-          a.mime_type.startsWith('image/')
-            ? `![${a.name}](/api/attachments/${a.id})`
-            : `[${a.name}](/api/attachments/${a.id})`,
-        )
-        .join('\n');
+    if (!text && !attachments.hasPending()) return;
+    const refs = attachments.consumeMarkdownRefs();
+    if (refs) {
       text = text ? `${text}\n\n${refs}` : refs;
     }
     submitting = true;
@@ -943,9 +500,7 @@ export function initChat({ state, onRefresh, onActivityChange }) {
       created_at: Math.floor(Date.now() / 1000),
     };
     inputEl.value = '';
-    pendingAtts.forEach(revokeAttachmentPreview);
-    pendingAtts = [];
-    renderPendingAtts();
+    syncComposerState();
     clearStreaming();
     render();
     typingEl.classList.remove('hide');
@@ -1028,12 +583,6 @@ export function initChat({ state, onRefresh, onActivityChange }) {
     }
   };
 
-  function mergeById(older, newer) {
-    if (!older.length) return newer;
-    const seen = new Set(newer.map((m) => m.id));
-    const head = older.filter((m) => m.id && !seen.has(m.id));
-    return [...head, ...newer];
-  }
 
   function currentMessages() {
     if (activeThread) {
@@ -1047,20 +596,10 @@ export function initChat({ state, onRefresh, onActivityChange }) {
     clearThreadFilterBtn.onclick = (ev) => {
       ev.stopPropagation();
       closeThreadMenu();
-      activeThread = null;
-      threadMessages = [];
-      threadHasMore = false;
-      switchingThread = true;
-      scrollAfterRender = true;
-      render();
+      clearActiveThread();
     };
   }
 
-  function closeThreadMenu() {
-    if (!threadMenuEl || !statusThreadBtn) return;
-    threadMenuEl.classList.add('hide');
-    statusThreadBtn.setAttribute('aria-expanded', 'false');
-  }
 
   function clearThreadIfActive(threadId) {
     if (!activeThread || activeThread.id !== threadId) return;
@@ -1072,224 +611,6 @@ export function initChat({ state, onRefresh, onActivityChange }) {
     render();
   }
 
-  function renderStatusTab() {
-    const activeThreads = (state.threads || []).filter((t) => t.status !== 'archived');
-    if (threadFilterTitle) {
-      if (activeThread) {
-        threadFilterTitle.textContent = `话题：${activeThread.title}`;
-      } else {
-        threadFilterTitle.textContent = activeThreads.length
-          ? `全部对话 · ${activeThreads.length} 话题`
-          : '全部对话';
-      }
-    }
-    clearThreadFilterBtn?.classList.toggle('hide', !activeThread);
-    statusThreadWrap?.classList.toggle('is-filtered', Boolean(activeThread));
-
-    if (threadMenuEl) {
-      const opts = [
-        `<button type="button" class="engine-menu-opt${!activeThread ? ' on' : ''}" role="menuitemradio" aria-checked="${!activeThread ? 'true' : 'false'}" data-pick-thread=""><span>全部对话（全局流）</span><span class="engine-menu-check">${!activeThread ? '✓' : ''}</span></button>`,
-        ...activeThreads.slice(0, 8).map((t) => {
-          const on = activeThread?.id === t.id;
-          return `<button type="button" class="engine-menu-opt${on ? ' on' : ''}" role="menuitemradio" aria-checked="${on ? 'true' : 'false'}" data-pick-thread="${esc(t.id)}" data-thread-title="${esc(t.title)}"><span>${esc(t.title)}</span><span class="engine-menu-opt-meta"><span class="engine-menu-scope">${t.turn_count || 0}轮</span><span class="engine-menu-check">${on ? '✓' : ''}</span></span></button>`;
-        }),
-      ];
-      threadMenuEl.innerHTML = `<div class="engine-menu-head"><span>切换对话范围</span></div>${opts.join('')}`;
-      threadMenuEl.querySelectorAll('[data-pick-thread]').forEach((btn) => {
-        btn.onclick = (ev) => {
-          ev.stopPropagation();
-          const tid = btn.dataset.pickThread;
-          const title = btn.dataset.threadTitle || tid;
-          closeThreadMenu();
-          playTap();
-          if (!tid) {
-            activeThread = null;
-            threadMessages = [];
-            threadHasMore = false;
-            switchingThread = true;
-            scrollAfterRender = true;
-            render();
-          } else {
-            setThreadFilter(tid, title);
-          }
-        };
-      });
-    }
-
-    if (statusSandboxChip) {
-      const node = primaryNode();
-      if (!node) {
-        statusSandboxChip.classList.add('hide');
-        statusSandboxChip.textContent = '';
-      } else {
-        const caps = parseNodeCaps(node.capabilities);
-        const iso = nodeIsolationSummary(caps) || '工作区沙箱';
-        statusSandboxChip.textContent = iso;
-        statusSandboxChip.classList.toggle('is-warn', iso === '全宿主机权限');
-        statusSandboxChip.classList.remove('hide');
-      }
-    }
-  }
-
-  statusThreadBtn?.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    if (!threadMenuEl) return;
-    const open = threadMenuEl.classList.contains('hide');
-    threadMenuEl.classList.toggle('hide', !open);
-    statusThreadBtn.setAttribute('aria-expanded', String(open));
-    playToggle(open);
-  });
-
-  function renderActionDeck() {
-    if (!actionDeckEl) return;
-    const uid = state.user?.id;
-    if (!uid) {
-      actionDeckEl.classList.add('hide');
-      actionDeckEl.innerHTML = '';
-      return;
-    }
-    const nodes = state.nodes || [];
-    const elevatedNodeIds = new Set(
-      nodes.filter((n) => parseNodeCaps(n.capabilities).elevated === '1').map((n) => n.id),
-    );
-    const anyElevated = elevatedNodeIds.size > 0;
-    const tasks = (state.tasks || []).filter(
-      (t) => t.owner_id === uid && (!activeThread || t.thread_id === activeThread.id),
-    );
-
-    const actionable = [];
-    for (const t of tasks) {
-      const isElevPending = t.requester_id === uid && t.status === 'pending' && t.sandbox === 'elevated';
-      const isBlockedFail = t.requester_id === uid && t.status === 'failed' && Boolean(t.blocked_reason);
-      const isCollab = t.requester_id !== uid && (t.status === 'pending' || t.status === 'running');
-      if (isElevPending || isBlockedFail) {
-        actionable.push({ kind: 'elev', task: t });
-      } else if (isCollab) {
-        actionable.push({ kind: 'collab', task: t });
-      }
-      if (actionable.length >= 3) break;
-    }
-
-    if (!actionable.length) {
-      actionDeckEl.classList.add('hide');
-      actionDeckEl.innerHTML = '';
-      return;
-    }
-
-    actionDeckEl.innerHTML = actionable
-      .map(({ kind, task: t }) => {
-        if (kind === 'elev') {
-          const canElev = t.node_id ? elevatedNodeIds.has(t.node_id) : anyElevated;
-          const badgeText = t.status === 'pending' ? '待单次放行' : '沙箱受阻';
-          const reason = t.blocked_reason || t.instruction || '';
-          const elevLabel = t.status === 'pending' ? '单次放行执行' : '单次放行重试';
-          return `
-            <div class="decision-card is-warn" data-decision-id="${esc(t.id)}">
-              <div class="decision-head">
-                <span class="decision-title"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-shield"/></svg><span>${esc(t.title)}</span></span>
-                <span class="badge warn">${esc(badgeText)}</span>
-              </div>
-              ${reason ? `<div class="decision-sub">${esc(reason.slice(0, 140))}</div>` : ''}
-              <div class="row">
-                ${canElev ? `<button type="button" class="sm warn" data-deck-elevate="${esc(t.id)}">${esc(elevLabel)}</button>` : ''}
-                ${t.status === 'failed' ? `<button type="button" class="sm primary" data-deck-assign="${esc(t.id)}">普通重试</button>` : ''}
-                <button type="button" class="sm danger" data-deck-cancel="${esc(t.id)}">取消</button>
-              </div>
-            </div>`;
-        }
-        return `
-          <div class="decision-card is-info" data-decision-id="${esc(t.id)}">
-            <div class="decision-head">
-              <span class="decision-title"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-contacts"/></svg><span>${esc(t.title)}</span></span>
-              <span class="badge">${t.status === 'running' ? '执行中' : '同事协作'}</span>
-            </div>
-            ${t.instruction ? `<div class="decision-sub">${esc(t.instruction.slice(0, 140))}</div>` : ''}
-            <div class="decision-deliver-row">
-              <input type="text" class="decision-deliver-input" data-deck-deliver-input="${esc(t.id)}" placeholder="输入交付结论或处理结果…">
-              <button type="button" class="sm primary" data-deck-deliver="${esc(t.id)}">交付结果</button>
-            </div>
-            <div class="row">
-              ${t.status === 'pending' ? `<button type="button" class="sm" data-deck-assign="${esc(t.id)}">派给节点</button>` : ''}
-              <button type="button" class="sm danger" data-deck-cancel="${esc(t.id)}">取消</button>
-            </div>
-          </div>`;
-      })
-      .join('');
-    actionDeckEl.classList.remove('hide');
-
-    actionDeckEl.querySelectorAll('[data-deck-elevate]').forEach((b) => {
-      bindHoldAction(
-        b,
-        async () => {
-          try {
-            await api(`/api/tasks/${encodeURIComponent(b.dataset.deckElevate)}/action`, {
-              method: 'POST',
-              body: { action: 'retry_elevated' },
-            });
-            showToast('已批准单次放行');
-            await onRefresh();
-          } catch (err) {
-            showToast(err.message);
-          }
-        },
-        { shortHint: '请长按确认仅本次放行' },
-      );
-    });
-    actionDeckEl.querySelectorAll('[data-deck-cancel]').forEach((b) => {
-      bindHoldAction(
-        b,
-        async () => {
-          try {
-            await api(`/api/tasks/${encodeURIComponent(b.dataset.deckCancel)}/action`, {
-              method: 'POST',
-              body: { action: 'cancel' },
-            });
-            showToast('任务已取消');
-            await onRefresh();
-          } catch (err) {
-            showToast(err.message);
-          }
-        },
-        { shortHint: '请长按「取消」确认中止任务' },
-      );
-    });
-    actionDeckEl.querySelectorAll('[data-deck-assign]').forEach((b) => {
-      b.onclick = async () => {
-        try {
-          await api(`/api/tasks/${encodeURIComponent(b.dataset.deckAssign)}/action`, {
-            method: 'POST',
-            body: { action: 'assign_node' },
-          });
-          showToast('已派发给节点');
-          await onRefresh();
-        } catch (err) {
-          showToast(err.message);
-        }
-      };
-    });
-    actionDeckEl.querySelectorAll('[data-deck-deliver]').forEach((b) => {
-      b.onclick = async () => {
-        const tid = b.dataset.deckDeliver;
-        const input = actionDeckEl.querySelector(`[data-deck-deliver-input="${CSS.escape(tid)}"]`);
-        const result = String(input?.value || '').trim();
-        if (!result) {
-          showToast('请先填写交付结果内容', { tone: 'warn' });
-          input?.focus();
-          return;
-        }
-        try {
-          await api(`/api/tasks/${encodeURIComponent(tid)}/action`, {
-            method: 'POST',
-            body: { action: 'deliver', result },
-          });
-          showToast('协作结果已交付');
-          await onRefresh();
-        } catch (err) {
-          showToast(err.message);
-        }
-      };
-    });
-  }
 
   if (loadOlderBtn) {
     loadOlderBtn.onclick = async () => {
@@ -1594,127 +915,7 @@ export function initChat({ state, onRefresh, onActivityChange }) {
     inputEl.focus();
   }
 
-  function closeEngineMenu() {
-    if (!engineMenu || !engineBtn) return;
-    engineMenu.classList.add('hide');
-    engineBtn.setAttribute('aria-expanded', 'false');
-  }
 
-  function primaryNode() {
-    const nodes = state.nodes || [];
-    return (
-      nodes.find((n) => n.online && n.kind === 'pc') ||
-      nodes.find((n) => n.online) ||
-      nodes[0] ||
-      null
-    );
-  }
-
-  async function switchEngine(node, ag) {
-    if (!node || !ag || ag === node.default_agent) return;
-    try {
-      await api(`/api/nodes/${encodeURIComponent(node.id)}`, {
-        method: 'PUT',
-        body: { default_agent: ag },
-      });
-      playToggle(true);
-      showToast(`已将 ${node.name} 默认引擎切换为 ${ag}`);
-      await onRefresh();
-    } catch (err) {
-      playWarn();
-      showToast(err.message);
-    }
-  }
-
-  function parseNodeCaps(raw) {
-    const info = {};
-    for (const part of String(raw || '').split('|')) {
-      const idx = part.indexOf(':');
-      if (idx <= 0) continue;
-      info[part.slice(0, idx).trim().toLowerCase()] = part.slice(idx + 1).trim().toLowerCase();
-    }
-    return info;
-  }
-
-  function nodeIsolationSummary(caps) {
-    const sb = caps.sandbox || 'workspace-write';
-    const iso = caps.isolation || '';
-    if (sb === 'unsafe-full' || iso === 'direct') return '全宿主机权限';
-    if (iso === 'bwrap' || iso === 'seatbelt') {
-      return sb === 'readonly' ? `OS只读隔离 (${iso})` : `OS工作区隔离 (${iso})`;
-    }
-    if (sb === 'readonly') return '仅只读';
-    return '';
-  }
-
-  function engineScopeLabel(ag, caps) {
-    if (nodeIsolationSummary(caps)) return '';
-    if (ag === 'codex') return caps.codex_net === '1' ? 'OS沙箱·可联网' : 'OS沙箱·断网';
-    if (ag === 'agy') return 'CLI终端沙箱';
-    if (ag === 'claude') return 'CLI工具白名单';
-    if (ag === 'opencode') return 'CLI目录限制';
-    return '工作区沙箱';
-  }
-
-  function renderEnginePill() {
-    if (!engineWrap || !engineBtn || !engineLabel || !engineMenu) return;
-    const node = primaryNode();
-    if (!node) {
-      engineWrap.classList.add('hide');
-      closeEngineMenu();
-      return;
-    }
-    engineWrap.classList.remove('hide');
-    engineWrap.classList.toggle('is-online', Boolean(node.online));
-    const caps = parseNodeCaps(node.capabilities);
-    const curDefault = node.effective_default_agent || node.default_agent || 'auto';
-    engineLabel.innerHTML = `<span class="engine-node-name">${esc(node.name)} · </span><span>${esc(curDefault)}</span>`;
-
-    const candidates = Array.from(
-      new Set([
-        ...(node.effective_agents || []),
-        ...(node.detected_agents || []),
-        'agy',
-        'opencode',
-        'codex',
-        'claude',
-      ]),
-    ).filter(Boolean);
-    const isoSummary = nodeIsolationSummary(caps);
-
-    engineMenu.innerHTML = `
-      <div class="engine-menu-head">
-        <span>${esc(node.name)}</span>
-        <span class="badge ${node.online ? 'ok' : ''}">${node.online ? '在线' : '离线'}</span>
-      </div>
-      ${isoSummary ? `<div class="engine-menu-sub">${esc(isoSummary)}</div>` : ''}
-      ${candidates
-        .map((ag) => {
-          const active = ag === (node.default_agent || curDefault);
-          const scope = engineScopeLabel(ag, caps);
-          const scopeHtml = scope ? `<span class="engine-menu-scope">${esc(scope)}</span>` : '';
-          return `<button type="button" class="engine-menu-opt${active ? ' on' : ''}" role="menuitemradio" aria-checked="${active ? 'true' : 'false'}" data-pick-engine="${esc(ag)}"><span>${esc(ag)}</span><span class="engine-menu-opt-meta">${scopeHtml}<span class="engine-menu-check">${active ? '✓' : ''}</span></span></button>`;
-        })
-        .join('')}`;
-
-    engineMenu.querySelectorAll('[data-pick-engine]').forEach((btn) => {
-      btn.onclick = async (ev) => {
-        ev.stopPropagation();
-        const ag = btn.dataset.pickEngine;
-        closeEngineMenu();
-        await switchEngine(node, ag);
-      };
-    });
-  }
-
-  engineBtn?.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    if (!engineMenu) return;
-    const open = engineMenu.classList.contains('hide');
-    engineMenu.classList.toggle('hide', !open);
-    engineBtn.setAttribute('aria-expanded', String(open));
-    playToggle(open);
-  });
   document.addEventListener('click', (ev) => {
     if (engineWrap && !engineWrap.contains(ev.target)) closeEngineMenu();
     if (statusThreadWrap && !statusThreadWrap.contains(ev.target)) closeThreadMenu();
