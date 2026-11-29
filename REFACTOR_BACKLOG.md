@@ -53,17 +53,6 @@ in_progress (执行中 —— 单工作区串行，全局同时只允许 1 项)
 3. 建议按优先级自上而下排列；自动推进每次仅消费本节第一条 `ready` 项（且当前无 `in_progress` 项时才启动）。
 -->
 
-### RF-008: 【节点调度】活跃死循环（Stuck Loop）检测
-- **ID**: `RF-008`
-- **标题**: 【节点调度】活跃死循环（Stuck Loop）检测
-- **证据**: `node/agenct-node.py:2417-2428`（当前仅在进程完全无输出达 `idle_timeout` 时杀进程；若 CLI 持续输出日志但在同一报错命令/重复工具调用上原地打转，会一直空烧到总 `timeout`）
-- **收益**: 在输出流上做滑动窗口检测（同类命令或错误重复 N 次、连续 Action-Error、长时间无有效进展），命中后先注入一次强提示，仍未改善则优雅终止并回传结构化失败原因，避免死循环空耗配额与节点占用。
-- **风险**: `low`（局限于节点输出流监控路径；需控制触发阈值并保证正常长任务不被误杀）
-- **工作量**: `S`
-- **依赖**: 无
-- **验收命令**: `python3 -m unittest discover -s node -p 'test_*.py' -v && python3 -m py_compile node/agenct-node.py scripts/backup.py`（补充单测覆盖重复调用/连续报错两类样本，验证正常长任务不被误杀）
-- **状态**: `ready`
-
 ### RF-009: 【沙箱安全】workspace-write 下仓库控制面子路径只读保护
 - **ID**: `RF-009`
 - **标题**: 【沙箱安全】`workspace-write` 下仓库控制面子路径只读保护
@@ -155,6 +144,17 @@ in_progress (执行中 —— 单工作区串行，全局同时只允许 1 项)
 - **依赖**: 可独立先补测试，或与 `RF-001` / `RF-002` 配套推进
 - **验收命令**: `cargo fmt --manifest-path hub/Cargo.toml -- --check && cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path hub/Cargo.toml`
 - **状态**: `done`（`in_progress→done`，基线 `356993a`：拆分为 `hub/tests/v2_core/{main,common,auth,security,nodes_lease,routing_roles,brain_chat,threads_search,automation_cron,approval_sandbox,im_integrations}.rs` 单入口集成测试二进制并补 5 项关键路径回归单测 [子任务领取/并发互斥、心跳超时与租约过期回收、cron 失败重试计数与恢复归零、任务重试修订守卫、审批码状态机流转]；未触碰 RF-002 生产逻辑；全部门禁绿：fmt / clippy / cargo test [37+51=88] / py unittest [53] / py_compile / npm check / npm test:web [4]）
+
+### RF-008: 【节点调度】活跃死循环（Stuck Loop）检测
+- **ID**: `RF-008`
+- **标题**: 【节点调度】活跃死循环（Stuck Loop）检测
+- **证据**: `node/agenct-node.py:2417-2428`（当前仅在进程完全无输出达 `idle_timeout` 时杀进程；若 CLI 持续输出日志但在同一报错命令/重复工具调用上原地打转，会一直空烧到总 `timeout`）
+- **收益**: 在输出流上做滑动窗口检测（同类命令或错误重复 N 次、连续 Action-Error、长时间无有效进展），命中后先注入一次强提示，仍未改善则优雅终止并回传结构化失败原因，避免死循环空耗配额与节点占用。
+- **风险**: `low`（局限于节点输出流监控路径；需控制触发阈值并保证正常长任务不被误杀）
+- **工作量**: `S`
+- **依赖**: 无
+- **验收命令**: `python3 -m unittest discover -s node -p 'test_*.py' -v && python3 -m py_compile node/agenct-node.py scripts/backup.py`（补充单测覆盖重复调用/连续报错两类样本，验证正常长任务不被误杀）
+- **状态**: `done`（`in_progress→done`，基线 `59b5726`：新增 `StuckLoopDetector` / `StuckLoopDetected` 与 `AGENCT_STUCK_DETECTION` 开关，覆盖 4 种 CLI JSONL 及纯文本重复调用、重复报错、连续 Action-Error 与长时间无进展检测；`run_monitored` 实时监控并在二次触发时优雅终止进程，`execute_job` 命中后注入一次 `[SYSTEM STUCK-LOOP INTERVENTION]` 强提示恢复执行，仍循环则回传 `[stuck-loop]` 结构化失败诊断与 `meta_out["stuck_loop"]`；补 3 项单测覆盖 4 引擎循环、一次强提示恢复/失败及长 TDD/构建流防误杀；全部门禁绿：cargo fmt / cargo clippy / cargo test [38+54=92] / py unittest [56 in 6.434s] / py_compile / npm check / npm test:web [4]）
 
 ---
 

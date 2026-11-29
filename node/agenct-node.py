@@ -13,6 +13,7 @@ Security defaults:
 """
 from __future__ import annotations
 
+from collections import Counter, deque
 import argparse
 import base64
 import fnmatch
@@ -70,6 +71,13 @@ DEFAULT_IDLE_TIMEOUT = 300
 NODE_IDLE_TIMEOUT_ENV = "AGENCT_NODE_IDLE_TIMEOUT"
 NODE_ALLOW_ELEVATED_ENV = "AGENCT_ALLOW_ELEVATED"
 IDLE_WARN_SECS = 60
+NODE_STUCK_DETECTION_ENV = "AGENCT_STUCK_DETECTION"
+STUCK_WINDOW_SIZE = 12
+STUCK_REPEAT_THRESHOLD = 5
+STUCK_ACTION_ERROR_THRESHOLD = 5
+STUCK_PLAIN_REPEAT_THRESHOLD = 8
+STUCK_NO_PROGRESS_MIN_STEPS = 20
+DEFAULT_STUCK_NO_PROGRESS_SECS = 600
 MAX_EVIDENCE_BYTES = 5 * 1024 * 1024
 MAX_EVIDENCE_COUNT = 4
 _SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@][A-Za-z0-9._:/@-]{0,127}$")
@@ -1141,6 +1149,571 @@ def build_prompt(
 
 class IdleTimeoutExpired(subprocess.TimeoutExpired):
     """Raised when a child process produces no stdout/stderr output for `idle_timeout` seconds."""
+
+
+class StuckLoopDetected(Exception):
+    """Raised when a child process enters an active repetitive or consecutive-error loop."""
+
+    def __init__(
+        self,
+        cmd: list[str] | str,
+        elapsed: float,
+        stdout: bytes | None = None,
+        stderr: bytes | None = None,
+        *,
+        kind: str = "repeated_action",
+        reason: str = "",
+        sample: str = "",
+        count: int = 0,
+        window_size: int = STUCK_WINDOW_SIZE,
+    ) -> None:
+        self.cmd = cmd
+        self.elapsed = elapsed
+        self.stdout = stdout or b""
+        self.stderr = stderr or b""
+        self.kind = kind
+        self.reason = reason or f"active stuck loop ({kind})"
+        self.sample = sample
+        self.count = count
+        self.window_size = window_size
+        super().__init__(self.reason)
+
+    def to_dict(self, *, nudge_attempted: bool = False) -> dict:
+        return {
+            "kind": self.kind,
+            "reason": self.reason,
+            "sample": self.sample,
+            "count": self.count,
+            "window_size": self.window_size,
+            "nudge_attempted": bool(nudge_attempted),
+        }
+
+
+def is_stuck_detection_enabled(env: dict[str, str] | None = None) -> bool:
+    """Return True unless AGENCT_STUCK_DETECTION explicitly disables loop detection."""
+    eff_env = os.environ if env is None else env
+    raw = (eff_env.get(NODE_STUCK_DETECTION_ENV) or "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+_WRITE_TOOL_NAMES = frozenset({
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "edit",
+    "write",
+    "notebookedit",
+    "file_change",
+    "apply_patch",
+})
+_STUCK_RANGE_KEYS = ("StartLine", "EndLine", "ByteOffset", "offset", "limit", "start_line", "end_line")
+_STUCK_CONTENT_KEYS = (
+    "Target",
+    "Replacement",
+    "Content",
+    "content",
+    "old_string",
+    "new_string",
+    "oldString",
+    "newString",
+    "TargetContent",
+    "ReplacementContent",
+    "ReplacementChunks",
+    "patch",
+)
+_HEX_ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]{6,}\b")
+_ISO_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b")
+_PLAIN_TOOL_RE = re.compile(
+    r"^(read_file|view_file|read|edit_file|write_file|write_to_file|replace_file_content|"
+    r"multi_replace_file_content|edit|write|grep_search|grep|find_by_name|glob|list_dir|"
+    r"run_command|bash)\s*:\s*(.+)$",
+    re.IGNORECASE,
+)
+_PLAIN_ERROR_RE = re.compile(
+    r"(?:^(?:error(?:\[[A-Z0-9]+\])?|fatal|panic|traceback|exception|err!|failed|"
+    r"permission denied|operation not permitted|command not found)\b[:\s]|"
+    r"traceback \(most recent call last\):|"
+    r"\b(?:permission denied|operation not permitted|read-only file system|action denied|"
+    r"no such file or directory|command not found|eacces|enoent|econnrefused)\b|"
+    r"(?:syntaxerror|typeerror|valueerror|runtimeerror|assertionerror):|"
+    r"\bexit(?:ed with)? code [1-9]\d*)",
+    re.IGNORECASE,
+)
+_PLAIN_OK_SUFFIX_RE = re.compile(r"(?:\.\.\.\s*ok$|\b0\s+(?:errors?|failed)\b)", re.IGNORECASE)
+
+
+def _normalize_stuck_text(text: str) -> str:
+    collapsed = " ".join(strip_ansi(text).split())
+    if not collapsed:
+        return ""
+    masked = _ISO_TS_RE.sub("<TS>", collapsed)
+    return _HEX_ADDR_RE.sub("<HEX>", masked)
+
+
+def _build_tool_signature(tool_name: str, params: dict | None = None) -> tuple[str, str, bool]:
+    """Build (signature, display_sample, is_write) preserving range/edit diffs so sequential work stays distinct."""
+    norm_tool = tool_name.strip().lower() or "tool"
+    is_write = norm_tool in _WRITE_TOOL_NAMES
+    p = params if isinstance(params, dict) else {}
+    cmd_val = p.get("CommandLine") or p.get("command") or p.get("cmd") or ""
+    path_val = p.get("Path") or p.get("file_path") or p.get("path") or p.get("TargetFile") or ""
+    query_val = p.get("Query") or p.get("query") or p.get("pattern") or ""
+    primary = " ".join(strip_ansi(str(cmd_val or path_val or query_val or p.get("toolSummary") or "")).split())
+
+    extras: list[str] = []
+    for k in _STUCK_RANGE_KEYS:
+        if k in p and p[k] is not None and p[k] != "":
+            extras.append(f"{k}={p[k]}")
+    content_parts: list[str] = []
+    for k in _STUCK_CONTENT_KEYS:
+        if k in p and p[k] is not None and p[k] != "":
+            val = p[k]
+            raw_val = val if isinstance(val, str) else json.dumps(val, sort_keys=True, ensure_ascii=False)
+            if raw_val:
+                content_parts.append(f"{k}={raw_val}")
+    if content_parts:
+        digest = hashlib.sha1("\n".join(content_parts).encode("utf-8", errors="ignore")).hexdigest()[:10]
+        extras.append(f"c={digest}")
+    elif not primary and p:
+        digest = hashlib.sha1(
+            json.dumps(p, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", errors="ignore")
+        ).hexdigest()[:10]
+        extras.append(f"p={digest}")
+
+    sig = f"{norm_tool}|{primary[:200]}|{','.join(extras)}"
+    sample_body = primary[:140]
+    sample = f"{tool_name}: {sample_body}" if sample_body else tool_name
+    return sig, sample[:160], is_write
+
+
+def _extract_claude_tool_result_text(content_obj: object) -> str:
+    if isinstance(content_obj, str):
+        return content_obj
+    if isinstance(content_obj, list):
+        parts: list[str] = []
+        for item in content_obj:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            elif isinstance(item, str):
+                parts.append(item)
+        return " ".join(parts)
+    return ""
+
+
+class StuckLoopDetector:
+    """Sliding-window detector for active repetitive tool calls, errors, and zero-progress loops."""
+
+    def __init__(
+        self,
+        *,
+        agent: str = "",
+        window_size: int = STUCK_WINDOW_SIZE,
+        repeat_threshold: int = STUCK_REPEAT_THRESHOLD,
+        action_error_threshold: int = STUCK_ACTION_ERROR_THRESHOLD,
+        plain_repeat_threshold: int = STUCK_PLAIN_REPEAT_THRESHOLD,
+        no_progress_secs: float = DEFAULT_STUCK_NO_PROGRESS_SECS,
+        no_progress_min_steps: int = STUCK_NO_PROGRESS_MIN_STEPS,
+        started_at: float | None = None,
+    ) -> None:
+        self.agent = agent.strip().lower()
+        self.window_size = max(2, int(window_size))
+        self.repeat_threshold = max(2, int(repeat_threshold))
+        self.action_error_threshold = max(2, int(action_error_threshold))
+        self.plain_repeat_threshold = max(2, int(plain_repeat_threshold))
+        self.no_progress_secs = max(0.0, float(no_progress_secs))
+        self.no_progress_min_steps = max(1, int(no_progress_min_steps))
+        self._window: deque[tuple[str, str, str]] = deque(maxlen=self.window_size)
+        self._seen_dedup_ids: set[str] = set()
+        self._seen_targets: set[str] = set()
+        self._pending_action: tuple[str, str, bool] | None = None
+        self._pending_action_errored = False
+        self._action_error_streak = 0
+        self._steps_since_progress = 0
+        self._last_effective_progress = time.monotonic() if started_at is None else started_at
+        self._last_plain_sig = ""
+        self._plain_repeat_streak = 0
+        self._last_sample = ""
+
+    def reset_for_recovery(self, now: float | None = None) -> None:
+        """Reset sliding window and streaks after an in-band corrective prompt is injected."""
+        self._window.clear()
+        self._pending_action = None
+        self._pending_action_errored = False
+        self._action_error_streak = 0
+        self._steps_since_progress = 0
+        self._last_plain_sig = ""
+        self._plain_repeat_streak = 0
+        self._last_effective_progress = time.monotonic() if now is None else now
+
+    def _claim_dedup(self, dedup_id: str | None) -> bool:
+        if not dedup_id:
+            return True
+        if dedup_id in self._seen_dedup_ids:
+            return False
+        if len(self._seen_dedup_ids) >= 5000:
+            self._seen_dedup_ids.clear()
+        self._seen_dedup_ids.add(dedup_id)
+        return True
+
+    def _extract_json_observations(self, ev: dict) -> list[dict]:
+        obs: list[dict] = []
+        ev_name = ev.get("event")
+        ev_type = ev.get("type")
+
+        # 1. agy stream-json
+        if ev_name is not None:
+            if ev_name == "step_update":
+                su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else {}
+                if su.get("step_type") == "tool":
+                    state = str(su.get("state") or "").upper()
+                    info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                    name = str(su.get("tool_name") or info.get("name") or "tool")
+                    parms = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+                    step_idx = su.get("step_index")
+                    err_msg = _extract_error_message(su.get("error"), info.get("error"))
+                    is_err_state = state in ("ERROR", "FAILED") or bool(err_msg)
+                    if state != "DONE" or is_err_state:
+                        act_id = f"agy-act:{step_idx}" if step_idx is not None else None
+                        if self._claim_dedup(act_id):
+                            sig, sample, is_write = _build_tool_signature(name, parms)
+                            obs.append({"kind": "action", "sig": sig, "sample": sample, "is_write": is_write})
+                    if is_err_state:
+                        err_id = f"agy-err:{step_idx}" if step_idx is not None else None
+                        if self._claim_dedup(err_id):
+                            raw_err = err_msg or f"{name} {state.lower()}"
+                            norm_err = _normalize_stuck_text(raw_err)
+                            obs.append({
+                                "kind": "error",
+                                "sig": f"err|{norm_err[:200]}",
+                                "sample": raw_err[:160],
+                                "structured_err": True,
+                            })
+            elif ev_name == "result":
+                res = ev.get("result") if isinstance(ev.get("result"), dict) else {}
+                res_status = str(res.get("status") or "").strip().upper()
+                err_msg = _extract_error_message(res.get("error")) or _format_denied_actions(res.get("denied_actions"))
+                if not err_msg and res_status and res_status != "SUCCESS":
+                    err_msg = f"agy finished with status {res_status}"
+                if err_msg:
+                    norm_err = _normalize_stuck_text(err_msg)
+                    obs.append({
+                        "kind": "error",
+                        "sig": f"err|{norm_err[:200]}",
+                        "sample": err_msg[:160],
+                        "structured_err": True,
+                    })
+            elif ev_name == "error" or ev.get("error"):
+                err_msg = _extract_error_message(ev.get("error"), ev.get("message")) or "error"
+                norm_err = _normalize_stuck_text(err_msg)
+                obs.append({
+                    "kind": "error",
+                    "sig": f"err|{norm_err[:200]}",
+                    "sample": err_msg[:160],
+                    "structured_err": True,
+                })
+            return obs
+
+        # 2. claude / codex / opencode stream-json
+        if ev_type == "assistant":
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+            content = msg.get("content") if isinstance(msg.get("content"), list) else []
+            for blk in content:
+                if not isinstance(blk, dict) or blk.get("type") != "tool_use":
+                    continue
+                cid = blk.get("id")
+                act_id = f"cl-act:{cid}" if cid else None
+                if not self._claim_dedup(act_id):
+                    continue
+                name = str(blk.get("name") or "tool")
+                inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                sig, sample, is_write = _build_tool_signature(name, inp)
+                obs.append({"kind": "action", "sig": sig, "sample": sample, "is_write": is_write})
+        elif ev_type == "user":
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+            content = msg.get("content") if isinstance(msg.get("content"), list) else []
+            for blk in content:
+                if not isinstance(blk, dict) or blk.get("type") != "tool_result" or not blk.get("is_error"):
+                    continue
+                cid = blk.get("tool_use_id")
+                err_id = f"cl-err:{cid}" if cid else None
+                if not self._claim_dedup(err_id):
+                    continue
+                err_msg = _extract_claude_tool_result_text(blk.get("content")) or "tool error"
+                norm_err = _normalize_stuck_text(err_msg)
+                obs.append({
+                    "kind": "error",
+                    "sig": f"err|{norm_err[:200]}",
+                    "sample": strip_ansi(err_msg).strip()[:160],
+                    "structured_err": True,
+                })
+        elif ev_type == "result":
+            is_err = bool(ev.get("is_error")) or str(ev.get("subtype") or "").strip().lower().startswith("error")
+            err_msg = ""
+            if isinstance(ev.get("errors"), list) and ev["errors"]:
+                err_msg = _extract_error_message(ev["errors"][0])
+            elif ev.get("error"):
+                err_msg = _extract_error_message(ev.get("error"))
+            elif ev.get("permission_denials"):
+                err_msg = _format_denied_actions(ev.get("permission_denials"))
+            elif is_err:
+                err_msg = str(ev.get("result") or "result error")
+            if err_msg:
+                norm_err = _normalize_stuck_text(err_msg)
+                obs.append({
+                    "kind": "error",
+                    "sig": f"err|{norm_err[:200]}",
+                    "sample": strip_ansi(err_msg).strip()[:160],
+                    "structured_err": True,
+                })
+        elif ev_type in ("item.started", "item.completed"):
+            item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+            itype = item.get("type")
+            item_id = item.get("id")
+            if itype == "command_execution":
+                cmd = str(item.get("command") or "")
+                act_id = f"cx-act:{item_id}" if item_id else None
+                if self._claim_dedup(act_id):
+                    sig, sample, is_write = _build_tool_signature("bash", {"command": cmd})
+                    obs.append({"kind": "action", "sig": sig, "sample": sample, "is_write": is_write})
+                if ev_type == "item.completed":
+                    exit_code = item.get("exit_code")
+                    status = str(item.get("status") or "").strip().lower()
+                    item_err = _extract_error_message(item.get("error"))
+                    if (isinstance(exit_code, int) and exit_code != 0) or status in ("failed", "error") or item_err:
+                        err_id = f"cx-err:{item_id}" if item_id else None
+                        if self._claim_dedup(err_id):
+                            raw_err = item_err or str(item.get("aggregated_output") or "").strip() or (
+                                f"command failed (exit={exit_code}): {cmd}"
+                            )
+                            norm_err = _normalize_stuck_text(raw_err)
+                            obs.append({
+                                "kind": "error",
+                                "sig": f"err|{norm_err[:200]}",
+                                "sample": strip_ansi(raw_err).strip()[:160],
+                                "structured_err": True,
+                            })
+            elif itype == "mcp_tool_call":
+                tool = str(item.get("tool") or item.get("server") or "mcp")
+                args_obj = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
+                act_id = f"cx-act:{item_id}" if item_id else None
+                if self._claim_dedup(act_id):
+                    sig, sample, is_write = _build_tool_signature(tool, args_obj)
+                    obs.append({"kind": "action", "sig": sig, "sample": sample, "is_write": is_write})
+                if ev_type == "item.completed":
+                    status = str(item.get("status") or "").strip().lower()
+                    item_err = _extract_error_message(item.get("error"))
+                    if status in ("failed", "error") or item_err:
+                        err_id = f"cx-err:{item_id}" if item_id else None
+                        if self._claim_dedup(err_id):
+                            raw_err = item_err or f"{tool} failed"
+                            norm_err = _normalize_stuck_text(raw_err)
+                            obs.append({
+                                "kind": "error",
+                                "sig": f"err|{norm_err[:200]}",
+                                "sample": strip_ansi(raw_err).strip()[:160],
+                                "structured_err": True,
+                            })
+            elif itype == "file_change" and ev_type == "item.completed":
+                act_id = f"cx-act:{item_id}" if item_id else None
+                if self._claim_dedup(act_id):
+                    changes = item.get("changes") if isinstance(item.get("changes"), list) else []
+                    paths = [str(c.get("path") or "") for c in changes if isinstance(c, dict) and c.get("path")]
+                    sig, sample, _ = _build_tool_signature(
+                        "file_change", {"path": ", ".join(paths), "Content": json.dumps(changes, sort_keys=True)}
+                    )
+                    obs.append({"kind": "action", "sig": sig, "sample": sample, "is_write": True})
+        elif ev_type == "tool_use":
+            part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+            tool = str(part.get("tool") or "tool")
+            state = part.get("state") if isinstance(part.get("state"), dict) else {}
+            inp = state.get("input") if isinstance(state.get("input"), dict) else {}
+            call_id = part.get("callID") or part.get("id")
+            act_id = f"oc-act:{call_id}" if call_id else None
+            if self._claim_dedup(act_id):
+                sig, sample, is_write = _build_tool_signature(tool, inp)
+                obs.append({"kind": "action", "sig": sig, "sample": sample, "is_write": is_write})
+            st_status = str(state.get("status") or "").strip().lower()
+            st_err = _extract_error_message(state.get("error"))
+            if st_status in ("error", "failed") or st_err:
+                err_id = f"oc-err:{call_id}" if call_id else None
+                if self._claim_dedup(err_id):
+                    raw_err = st_err or f"{tool} {st_status}"
+                    norm_err = _normalize_stuck_text(raw_err)
+                    obs.append({
+                        "kind": "error",
+                        "sig": f"err|{norm_err[:200]}",
+                        "sample": strip_ansi(raw_err).strip()[:160],
+                        "structured_err": True,
+                    })
+        elif ev_type in ("error", "turn.failed"):
+            err_msg = _extract_error_message(ev.get("error"), ev.get("message")) or "error"
+            norm_err = _normalize_stuck_text(err_msg)
+            obs.append({
+                "kind": "error",
+                "sig": f"err|{norm_err[:200]}",
+                "sample": strip_ansi(err_msg).strip()[:160],
+                "structured_err": True,
+            })
+        return obs
+
+    def _record_observation(self, obs: dict, now: float) -> dict | None:
+        kind = obs["kind"]
+        sig = obs["sig"]
+        sample = obs["sample"]
+        if sample:
+            self._last_sample = sample
+
+        if kind == "action":
+            self._last_plain_sig = ""
+            self._plain_repeat_streak = 0
+            if self._pending_action is not None and not self._pending_action_errored:
+                self._action_error_streak = 0
+                if self._pending_action[2]:
+                    kept = [item for item in self._window if item[0] != "action"]
+                    self._window.clear()
+                    self._window.extend(kept)
+            is_novel = sig not in self._seen_targets
+            if is_novel:
+                if len(self._seen_targets) >= 10_000:
+                    self._seen_targets.clear()
+                self._seen_targets.add(sig)
+                self._steps_since_progress = 0
+                self._last_effective_progress = now
+            else:
+                self._steps_since_progress += 1
+            is_novel_write = bool(obs.get("is_write")) and is_novel
+            self._pending_action = (sig, sample, is_novel_write)
+            self._pending_action_errored = False
+            self._window.append(("action", sig, sample))
+        else:
+            if obs.get("structured_err"):
+                self._pending_action_errored = True
+                self._action_error_streak += 1
+            elif not self._pending_action_errored:
+                self._pending_action_errored = True
+                self._action_error_streak += 1
+            self._steps_since_progress += 1
+            self._window.append(("error", sig, sample))
+
+        return self._evaluate_window(now)
+
+    def _evaluate_window(self, now: float) -> dict | None:
+        action_counts = Counter(sig for kind, sig, _ in self._window if kind == "action")
+        if action_counts:
+            top_sig, top_count = action_counts.most_common(1)[0]
+            if top_count >= self.repeat_threshold:
+                top_sample = next((s for k, sg, s in reversed(self._window) if k == "action" and sg == top_sig), "")
+                return {
+                    "kind": "repeated_action",
+                    "reason": f"same tool/command repeated {top_count} times within last {self.window_size} events",
+                    "sample": top_sample,
+                    "count": top_count,
+                    "window_size": self.window_size,
+                }
+
+        error_counts = Counter(sig for kind, sig, _ in self._window if kind == "error")
+        if error_counts:
+            top_sig, top_count = error_counts.most_common(1)[0]
+            if top_count >= self.repeat_threshold:
+                top_sample = next((s for k, sg, s in reversed(self._window) if k == "error" and sg == top_sig), "")
+                return {
+                    "kind": "repeated_error",
+                    "reason": f"same error repeated {top_count} times within last {self.window_size} events",
+                    "sample": top_sample,
+                    "count": top_count,
+                    "window_size": self.window_size,
+                }
+
+        if self._action_error_streak >= self.action_error_threshold:
+            return {
+                "kind": "consecutive_action_error",
+                "reason": f"{self._action_error_streak} consecutive failing actions/errors without recovery",
+                "sample": self._last_sample,
+                "count": self._action_error_streak,
+                "window_size": self.window_size,
+            }
+
+        return self.check_time(now)
+
+    def check_time(self, now: float | None = None) -> dict | None:
+        if self.no_progress_secs <= 0 or self._steps_since_progress < self.no_progress_min_steps:
+            return None
+        ts = time.monotonic() if now is None else now
+        stalled_for = ts - self._last_effective_progress
+        if stalled_for >= self.no_progress_secs:
+            return {
+                "kind": "no_progress",
+                "reason": (
+                    f"no effective progress across {self._steps_since_progress} steps "
+                    f"for {int(stalled_for)}s"
+                ),
+                "sample": self._last_sample,
+                "count": self._steps_since_progress,
+                "window_size": self.window_size,
+            }
+        return None
+
+    def feed_line(self, raw_line: str, *, is_stderr: bool = False, now: float | None = None) -> dict | None:
+        """Ingest one stdout/stderr line and return stuck metadata dict when a loop threshold triggers."""
+        ts = time.monotonic() if now is None else now
+        stripped = raw_line.strip()
+        if not stripped:
+            return self.check_time(ts)
+
+        if stripped.startswith("{"):
+            try:
+                ev = json.loads(stripped)
+            except json.JSONDecodeError:
+                ev = None
+            if isinstance(ev, dict) and ("type" in ev or "event" in ev):
+                for item in self._extract_json_observations(ev):
+                    hit = self._record_observation(item, ts)
+                    if hit is not None:
+                        return hit
+                return self.check_time(ts)
+
+        plain_clean = " ".join(strip_ansi(raw_line).split())
+        if not plain_clean:
+            return self.check_time(ts)
+
+        m_tool = _PLAIN_TOOL_RE.match(plain_clean)
+        if m_tool:
+            tool_name, detail = m_tool.group(1), m_tool.group(2).strip()
+            sig, sample, is_write = _build_tool_signature(tool_name, {"command": detail})
+            return self._record_observation({"kind": "action", "sig": sig, "sample": sample, "is_write": is_write}, ts)
+
+        if _PLAIN_ERROR_RE.search(plain_clean) and not _PLAIN_OK_SUFFIX_RE.search(plain_clean):
+            norm_err = _normalize_stuck_text(plain_clean)
+            return self._record_observation(
+                {
+                    "kind": "error",
+                    "sig": f"err|{norm_err[:200]}",
+                    "sample": plain_clean[:160],
+                    "structured_err": False,
+                },
+                ts,
+            )
+
+        _ = is_stderr
+        if len(plain_clean) > 4:
+            norm_plain = _normalize_stuck_text(plain_clean)
+            if norm_plain and norm_plain == self._last_plain_sig:
+                self._plain_repeat_streak += 1
+            else:
+                self._last_plain_sig = norm_plain
+                self._plain_repeat_streak = 1 if norm_plain else 0
+            if self._plain_repeat_streak >= self.plain_repeat_threshold:
+                self._last_sample = plain_clean[:160]
+                return {
+                    "kind": "repeated_action",
+                    "reason": f"identical output line repeated {self._plain_repeat_streak} times",
+                    "sample": plain_clean[:160],
+                    "count": self._plain_repeat_streak,
+                    "window_size": self.window_size,
+                }
+        return self.check_time(ts)
 
 
 def _kill_process_group(pid: int, sig: int) -> None:
@@ -2334,6 +2907,8 @@ def run_monitored(
     backend: ExecBackend | None = None,
     task_id: str = "",
     meta_out: dict | None = None,
+    stuck_detector: StuckLoopDetector | bool | None = None,
+    stuck_nudge_cb: Callable[[StuckLoopDetected], bool] | None = None,
 ) -> tuple[int, bytes, bytes, bool]:
     if started_at is None:
         started_at = time.monotonic()
@@ -2354,6 +2929,18 @@ def run_monitored(
         if active_backend.name == "tmux" and handle.session_id:
             meta_out["tmux_session"] = handle.session_id
 
+    detector: StuckLoopDetector | None
+    if stuck_detector is False:
+        detector = None
+    elif isinstance(stuck_detector, StuckLoopDetector):
+        detector = stuck_detector
+    elif is_stuck_detection_enabled(env):
+        detector = StuckLoopDetector(agent=agent_hint, started_at=started_at)
+    else:
+        detector = None
+    pending_stuck: dict | None = None
+    nudge_used = False
+
     log_stream = active_backend.log(handle)
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
@@ -2364,7 +2951,7 @@ def run_monitored(
     last_tail = ""
 
     def ingest(out_delta: bytes, err_delta: bytes, *, flush_partial: bool = False) -> None:
-        nonlocal last_activity, last_idle_notice, last_tail
+        nonlocal last_activity, last_idle_notice, last_tail, pending_stuck
         now = time.monotonic()
         for idx, (delta, sink) in enumerate(((out_delta, out_chunks), (err_delta, err_chunks))):
             if delta:
@@ -2381,7 +2968,12 @@ def run_monitored(
                     lines = [p + b"\n" for p in parts[:-1]]
                     line_bufs[idx] = parts[-1]
                 for raw_line in lines:
-                    text = summarize_progress_line(agent_hint, decode_bytes(raw_line))
+                    decoded_line = decode_bytes(raw_line)
+                    if detector is not None and not flush_partial and pending_stuck is None:
+                        hit = detector.feed_line(decoded_line, is_stderr=(idx == 1), now=now)
+                        if hit is not None:
+                            pending_stuck = hit
+                    text = summarize_progress_line(agent_hint, decoded_line)
                     entry = format_progress_entry(text, workdir=cwd) if text else ""
                     if entry:
                         if recent and recent[-1] == entry:
@@ -2425,6 +3017,33 @@ def run_monitored(
                 if idle_for >= IDLE_WARN_SECS and (now - last_idle_notice) >= 15.0:
                     last_idle_notice = now
                     progress_cb(f"{stage_label}（已静默 {int(idle_for)}s）", last_tail)
+            if detector is not None:
+                stuck_hit = pending_stuck or detector.check_time(now)
+                if stuck_hit is not None:
+                    pending_stuck = None
+                    exc = StuckLoopDetected(
+                        argv,
+                        now - started_at,
+                        b"".join(out_chunks),
+                        b"".join(err_chunks),
+                        kind=stuck_hit["kind"],
+                        reason=stuck_hit["reason"],
+                        sample=stuck_hit["sample"],
+                        count=stuck_hit["count"],
+                        window_size=stuck_hit["window_size"],
+                    )
+                    if stuck_nudge_cb is not None and not nudge_used:
+                        nudge_used = True
+                        if stuck_nudge_cb(exc):
+                            detector.reset_for_recovery(now=now)
+                            progress_cb(f"{stage_label}（检测到循环，已注入纠偏提示）", last_tail)
+                            continue
+                    active_backend.cleanup(handle, terminate=True, force=False)
+                    rem_out, rem_err = log_stream.wait_drain(timeout=1.0)
+                    ingest(rem_out, rem_err, flush_partial=True)
+                    exc.stdout = b"".join(out_chunks)
+                    exc.stderr = b"".join(err_chunks)
+                    raise exc
             log_stream.wait_event(0.05)
 
         rem_out, rem_err = log_stream.wait_drain(timeout=2.0)
@@ -3146,6 +3765,86 @@ def build_cli_argv(
     )
 
 
+def build_stuck_recovery_prompt(
+    original_prompt: str,
+    exc: StuckLoopDetected,
+    *,
+    resumed: bool,
+) -> str:
+    """Build a strong one-shot corrective prompt after breaking an active stuck loop."""
+    sample_line = f"\nRepeated sample: {exc.sample}" if exc.sample else ""
+    directive = (
+        "[SYSTEM STUCK-LOOP INTERVENTION]\n"
+        f"Your previous execution was interrupted because it entered an active loop "
+        f"({exc.kind}: {exc.reason}).{sample_line}\n"
+        "STOP repeating the same tool call, command, or failing approach.\n"
+        "1. Diagnose WHY the previous attempt failed or looped.\n"
+        "2. Choose a genuinely different strategy, command, or file target, OR if blocked by missing "
+        "permissions, environment, or files, stop immediately and report the exact blocker clearly."
+    )
+    if resumed:
+        return directive
+    return f"{directive}\n\nOriginal task:\n{original_prompt}"
+
+
+def _append_failure_diagnostics(
+    header: str,
+    raw_out: str,
+    raw_err: str,
+    *,
+    session_id: str,
+    job: dict,
+    meta_out: dict | None,
+) -> str:
+    content = header
+    if session_id:
+        if meta_out is not None:
+            meta_out["agent_session_id"] = session_id
+        content += f"\nAgent session: {session_id}"
+    tmux_session = (
+        job.get("tmux_session")
+        or job.get("tmux_session_name")
+        or ((meta_out or {}).get("tmux_session") if isinstance(meta_out, dict) else None)
+    )
+    if isinstance(tmux_session, str) and tmux_session.strip():
+        content += f"\nTmux session: {strip_ansi(tmux_session).strip()[:128]}"
+    streams = [
+        (f"\n\n{label}:\n", output)
+        for label, raw in (("stdout", raw_out), ("stderr", raw_err))
+        if (output := strip_ansi(raw).strip())
+    ]
+    if streams:
+        budget = MAX_RESULT_BYTES - len(content.encode("utf-8")) - sum(len(lbl) for lbl, _ in streams)
+        for lbl, output in streams:
+            content += lbl + truncate_utf8(output, budget // len(streams))
+    return content
+
+
+def _format_stuck_loop_failure(
+    exc: StuckLoopDetected,
+    *,
+    nudge_attempted: bool,
+    session_id: str,
+    job: dict,
+    meta_out: dict | None,
+) -> str:
+    nudge_label = "yes" if nudge_attempted else "no"
+    header = (
+        f"[stuck-loop] Terminated active stuck loop "
+        f"(kind={exc.kind}, count={exc.count}, nudge_attempted={nudge_label}): {exc.reason}"
+    )
+    if exc.sample:
+        header += f"\nSample: {exc.sample[:160]}"
+    return _append_failure_diagnostics(
+        header,
+        decode_bytes(exc.stdout),
+        decode_bytes(exc.stderr),
+        session_id=session_id,
+        job=job,
+        meta_out=meta_out,
+    )
+
+
 def execute_job(
     agent: str,
     job: dict,
@@ -3186,6 +3885,9 @@ def execute_job(
     input_files, in_dir = materialize_attachments(job.get("attachments") or [], workdir, eff_sandbox)
     evidence_dir = make_scoped_tempdir("agenct-ev-", workdir, eff_sandbox)
     resume_sid = ""
+    nudge_attempted = False
+    nudge_sid = ""
+    stuck_captured_sid = ""
     home_dir = os.path.expanduser("~")
     adapter = CLI_ADAPTERS.get(agent)
     state_paths = (
@@ -3309,77 +4011,122 @@ def execute_job(
                 )
 
                 started_at = time.monotonic()
-                rc, out, err, cancelled = run_monitored(
-                    wrapped_argv,
-                    shell=wrapped_shell,
-                    cwd=wrapped_cwd,
-                    env=wrapped_env,
-                    timeout=timeout,
-                    cancel_event=cancel_event,
-                    progress_cb=progress_cb,
-                    stage_label=stage_label,
-                    agent_hint=agent,
-                    started_at=started_at,
-                    idle_timeout=idle_timeout,
-                    backend=resolved_backend,
-                    task_id=task_id_str,
-                    meta_out=meta_out,
-                )
-                if cancelled:
-                    return "failed", "Job cancelled because Hub lease expired or was revoked.", []
-                # If resuming a CLI session failed or produced empty output, fall back cleanly to a fresh session.
-                if resume_sid:
-                    probe_file = ""
-                    if out_file and os.path.exists(out_file):
-                        with open(out_file, "rb") as fh:
-                            probe_file = strip_ansi(decode_bytes(fh.read())).strip()
-                    raw_probe = decode_bytes(out)
-                    probe_parsed, _ = parse_cli_output(agent, raw_probe)
-                    probe_text = probe_file or (
-                        probe_parsed if probe_parsed is not None else strip_ansi(raw_probe).strip()
+                try:
+                    rc, out, err, cancelled = run_monitored(
+                        wrapped_argv,
+                        shell=wrapped_shell,
+                        cwd=wrapped_cwd,
+                        env=wrapped_env,
+                        timeout=timeout,
+                        cancel_event=cancel_event,
+                        progress_cb=progress_cb,
+                        stage_label=stage_label,
+                        agent_hint=agent,
+                        started_at=started_at,
+                        idle_timeout=idle_timeout,
+                        backend=resolved_backend,
+                        task_id=task_id_str,
+                        meta_out=meta_out,
                     )
-                    if rc != 0 or not probe_text.strip():
-                        if time.monotonic() - started_at >= timeout:
-                            raise subprocess.TimeoutExpired(wrapped_argv, timeout, out, err)
-                        resume_sid = ""
+                    if cancelled:
+                        return "failed", "Job cancelled because Hub lease expired or was revoked.", []
+                    # If resuming a CLI session failed or produced empty output, fall back cleanly to a fresh session.
+                    if resume_sid:
+                        probe_file = ""
                         if out_file and os.path.exists(out_file):
-                            open(out_file, "wb").close()
-                        fresh_argv = build_cli_argv(
-                            agent, exe, prompt, workdir, eff_sandbox, evidence_dir, in_dir, out_file, "",
-                            model=job_model, effort=job_effort, codex_tmux=eff_codex_tmux, os_isolated=os_isolated,
+                            with open(out_file, "rb") as fh:
+                                probe_file = strip_ansi(decode_bytes(fh.read())).strip()
+                        raw_probe = decode_bytes(out)
+                        probe_parsed, _ = parse_cli_output(agent, raw_probe)
+                        probe_text = probe_file or (
+                            probe_parsed if probe_parsed is not None else strip_ansi(raw_probe).strip()
                         )
-                        wrapped_fresh_argv, wrapped_fresh_shell, wrapped_fresh_cwd, wrapped_fresh_env = resolved_sb.wrap(
-                            fresh_argv,
-                            shell=False,
-                            cwd=cli_cwd,
-                            env=cli_env,
-                            policy=sb_policy,
-                        )
-                        rc, out, err, cancelled = run_monitored(
-                            wrapped_fresh_argv,
-                            shell=wrapped_fresh_shell,
-                            cwd=wrapped_fresh_cwd,
-                            env=wrapped_fresh_env,
-                            timeout=timeout,
-                            cancel_event=cancel_event,
-                            progress_cb=progress_cb,
-                            stage_label=stage_label,
-                            agent_hint=agent,
-                            started_at=started_at,
-                            idle_timeout=idle_timeout,
-                            backend=resolved_backend,
-                            task_id=task_id_str,
-                            meta_out=meta_out,
-                        )
-                        if cancelled:
-                            return "failed", "Job cancelled because Hub lease expired or was revoked.", []
+                        if rc != 0 or not probe_text.strip():
+                            if time.monotonic() - started_at >= timeout:
+                                raise subprocess.TimeoutExpired(wrapped_argv, timeout, out, err)
+                            resume_sid = ""
+                            if out_file and os.path.exists(out_file):
+                                open(out_file, "wb").close()
+                            fresh_argv = build_cli_argv(
+                                agent, exe, prompt, workdir, eff_sandbox, evidence_dir, in_dir, out_file, "",
+                                model=job_model, effort=job_effort, codex_tmux=eff_codex_tmux, os_isolated=os_isolated,
+                            )
+                            wrapped_fresh_argv, wrapped_fresh_shell, wrapped_fresh_cwd, wrapped_fresh_env = resolved_sb.wrap(
+                                fresh_argv,
+                                shell=False,
+                                cwd=cli_cwd,
+                                env=cli_env,
+                                policy=sb_policy,
+                            )
+                            rc, out, err, cancelled = run_monitored(
+                                wrapped_fresh_argv,
+                                shell=wrapped_fresh_shell,
+                                cwd=wrapped_fresh_cwd,
+                                env=wrapped_fresh_env,
+                                timeout=timeout,
+                                cancel_event=cancel_event,
+                                progress_cb=progress_cb,
+                                stage_label=stage_label,
+                                agent_hint=agent,
+                                started_at=started_at,
+                                idle_timeout=idle_timeout,
+                                backend=resolved_backend,
+                                task_id=task_id_str,
+                                meta_out=meta_out,
+                            )
+                            if cancelled:
+                                return "failed", "Job cancelled because Hub lease expired or was revoked.", []
+                except StuckLoopDetected as exc:
+                    _, sid_from_stuck = parse_cli_output(agent, decode_bytes(exc.stdout))
+                    if sid_from_stuck:
+                        stuck_captured_sid = sid_from_stuck
+                    nudge_sid = stuck_captured_sid or resume_sid
+                    if time.monotonic() - started_at >= timeout:
+                        raise subprocess.TimeoutExpired(wrapped_argv, timeout, exc.stdout, exc.stderr)
+                    nudge_attempted = True
+                    progress_cb(f"{stage_label}（检测到死循环，已注入强提示重试）", exc.sample[:120])
+                    if out_file and os.path.exists(out_file):
+                        open(out_file, "wb").close()
+                    recovery_prompt = build_stuck_recovery_prompt(prompt, exc, resumed=bool(nudge_sid))
+                    nudge_argv = build_cli_argv(
+                        agent, exe, recovery_prompt, workdir, eff_sandbox, evidence_dir, in_dir, out_file, nudge_sid,
+                        model=job_model, effort=job_effort, codex_tmux=eff_codex_tmux, os_isolated=os_isolated,
+                    )
+                    wrapped_nudge_argv, wrapped_nudge_shell, wrapped_nudge_cwd, wrapped_nudge_env = resolved_sb.wrap(
+                        nudge_argv,
+                        shell=False,
+                        cwd=cli_cwd,
+                        env=cli_env,
+                        policy=sb_policy,
+                    )
+                    rc, out, err, cancelled = run_monitored(
+                        wrapped_nudge_argv,
+                        shell=wrapped_nudge_shell,
+                        cwd=wrapped_nudge_cwd,
+                        env=wrapped_nudge_env,
+                        timeout=timeout,
+                        cancel_event=cancel_event,
+                        progress_cb=progress_cb,
+                        stage_label=stage_label,
+                        agent_hint=agent,
+                        started_at=started_at,
+                        idle_timeout=idle_timeout,
+                        backend=resolved_backend,
+                        task_id=task_id_str,
+                        meta_out=meta_out,
+                    )
+                    if cancelled:
+                        return "failed", "Job cancelled because Hub lease expired or was revoked.", []
+                    if meta_out is not None:
+                        meta_out["stuck_loop_recovered"] = True
                 file_text = ""
                 if out_file and os.path.exists(out_file):
                     with open(out_file, "rb") as fh:
                         file_text = strip_ansi(decode_bytes(fh.read())).strip()
                 raw_out = decode_bytes(out)
                 raw_err = decode_bytes(err)
-                parsed, captured_sid = parse_cli_output(agent, raw_out)
+                parsed, parsed_sid = parse_cli_output(agent, raw_out)
+                captured_sid = parsed_sid or nudge_sid
                 if captured_sid and meta_out is not None:
                     meta_out["agent_session_id"] = captured_sid
                 out_text = parsed if parsed is not None else strip_ansi(raw_out).strip()
@@ -3401,37 +4148,39 @@ def execute_job(
                         pass
 
         return "failed", f"Unsupported execution engine: {agent}", []
+    except StuckLoopDetected as exc:
+        raw_out = decode_bytes(exc.stdout)
+        _, sid_from_out = parse_cli_output(agent, raw_out)
+        session_id = sid_from_out or stuck_captured_sid or nudge_sid or resume_sid
+        if meta_out is not None:
+            meta_out["stuck_loop"] = exc.to_dict(nudge_attempted=nudge_attempted)
+        content = _format_stuck_loop_failure(
+            exc,
+            nudge_attempted=nudge_attempted,
+            session_id=session_id,
+            job=job,
+            meta_out=meta_out,
+        )
+        return "failed", content, collect_evidence(evidence_dir)
     except subprocess.TimeoutExpired as exc:
         raw_out = decode_bytes(exc.stdout)
         _, captured_sid = parse_cli_output(agent, raw_out)
-        session_id = captured_sid or resume_sid
+        session_id = captured_sid or stuck_captured_sid or nudge_sid or resume_sid
         if isinstance(exc, IdleTimeoutExpired):
-            content = (
+            header = (
                 f"[idle-timeout] No output for {idle_timeout}s; terminated hung process to unblock queue. "
                 f"Adjust {NODE_IDLE_TIMEOUT_ENV} or --idle-timeout (0 disables)."
             )
         else:
-            content = f"[timeout] Execution timed out after {timeout}s. Adjust {NODE_TIMEOUT_ENV} or --timeout."
-        if session_id:
-            if meta_out is not None:
-                meta_out["agent_session_id"] = session_id
-            content += f"\nAgent session: {session_id}"
-        tmux_session = (
-            job.get("tmux_session")
-            or job.get("tmux_session_name")
-            or ((meta_out or {}).get("tmux_session") if isinstance(meta_out, dict) else None)
+            header = f"[timeout] Execution timed out after {timeout}s. Adjust {NODE_TIMEOUT_ENV} or --timeout."
+        content = _append_failure_diagnostics(
+            header,
+            raw_out,
+            decode_bytes(exc.stderr),
+            session_id=session_id,
+            job=job,
+            meta_out=meta_out,
         )
-        if isinstance(tmux_session, str) and tmux_session.strip():
-            content += f"\nTmux session: {strip_ansi(tmux_session).strip()[:128]}"
-        streams = [
-            (f"\n\n{label}:\n", output)
-            for label, raw in (("stdout", raw_out), ("stderr", decode_bytes(exc.stderr)))
-            if (output := strip_ansi(raw).strip())
-        ]
-        if streams:
-            budget = MAX_RESULT_BYTES - len(content.encode("utf-8")) - sum(len(header) for header, _ in streams)
-            for header, output in streams:
-                content += header + truncate_utf8(output, budget // len(streams))
         return "timeout", content, collect_evidence(evidence_dir)
     except Exception as exc:
         return "failed", f"Execution error: {type(exc).__name__}", []

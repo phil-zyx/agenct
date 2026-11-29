@@ -2051,6 +2051,310 @@ class TestUnifiedNode(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_stuck_loop_detector_repeated_calls_errors_and_no_progress(self) -> None:
+        # 1. Repeated identical tool calls across agy / claude / codex / opencode
+        agy_ev = json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "state": "ACTIVE",
+                "tool_name": "run_command",
+                "tool_info": {"parameters": {"CommandLine": "cargo test --broken"}},
+            },
+        })
+        cl_ev = json.dumps({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q"}}]},
+        })
+        cx_ev = json.dumps({
+            "type": "item.started",
+            "item": {"type": "command_execution", "command": "git status"},
+        })
+        oc_ev = json.dumps({
+            "type": "tool_use",
+            "part": {"tool": "bash", "state": {"input": {"command": "ls -la"}}},
+        })
+        for label, line in (("agy", agy_ev), ("claude", cl_ev), ("codex", cx_ev), ("opencode", oc_ev)):
+            with self.subTest(agent=label):
+                det = node.StuckLoopDetector(agent=label)
+                hit = None
+                for idx in range(5):
+                    hit = det.feed_line(line, now=10.0 + idx)
+                    if idx < 4:
+                        self.assertIsNone(hit)
+                self.assertIsNotNone(hit)
+                assert hit is not None
+                self.assertEqual(hit["kind"], "repeated_action")
+                self.assertEqual(hit["count"], 5)
+
+        # 2. Repeated identical plain/structured error lines trigger repeated_error
+        err_det = node.StuckLoopDetector(agent="custom")
+        err_hit = None
+        for idx in range(5):
+            err_hit = err_det.feed_line("Error: connection refused to 127.0.0.1:9999", is_stderr=True, now=1.0 + idx)
+            if idx < 4:
+                self.assertIsNone(err_hit)
+        self.assertIsNotNone(err_hit)
+        assert err_hit is not None
+        self.assertEqual(err_hit["kind"], "repeated_error")
+
+        # 3. 5 consecutive Action-Error pairs across distinct commands trigger consecutive_action_error
+        ae_det = node.StuckLoopDetector(agent="claude")
+        ae_hit = None
+        for idx in range(5):
+            self.assertIsNone(ae_det.feed_line(json.dumps({
+                "type": "assistant",
+                "message": {"content": [{"type": "tool_use", "id": f"tu_{idx}", "name": "Bash", "input": {"command": f"cmd_{idx}"}}]},
+            }), now=20.0 + idx))
+            ae_hit = ae_det.feed_line(json.dumps({
+                "type": "user",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": f"tu_{idx}", "is_error": True, "content": f"err_{idx}"}]},
+            }), now=20.5 + idx)
+            if idx < 4:
+                self.assertIsNone(ae_hit)
+        self.assertIsNotNone(ae_hit)
+        assert ae_hit is not None
+        self.assertEqual(ae_hit["kind"], "consecutive_action_error")
+        self.assertEqual(ae_hit["count"], 5)
+
+        # 4. Cycling over already-seen targets without progress triggers no_progress after threshold + duration
+        np_det = node.StuckLoopDetector(
+            agent="agy",
+            repeat_threshold=10,
+            no_progress_secs=5.0,
+            no_progress_min_steps=8,
+            started_at=100.0,
+        )
+        # First pass visits 3 distinct files (all novel -> resets steps_since_progress)
+        for idx, name in enumerate(("a.py", "b.py", "c.py")):
+            self.assertIsNone(np_det.feed_line(json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": idx,
+                    "step_type": "tool",
+                    "state": "ACTIVE",
+                    "tool_name": "read_file",
+                    "tool_info": {"parameters": {"Path": f"/w/{name}"}},
+                },
+            }), now=101.0 + idx))
+        # Cycling the same 3 files without novel progress eventually hits no_progress once >= 5s elapsed
+        np_hit = None
+        for step in range(12):
+            target = ("a.py", "b.py", "c.py")[step % 3]
+            np_hit = np_det.feed_line(json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 10 + step,
+                    "step_type": "tool",
+                    "state": "ACTIVE",
+                    "tool_name": "read_file",
+                    "tool_info": {"parameters": {"Path": f"/w/{target}"}},
+                },
+            }), now=104.0 + step)
+            if np_hit is not None:
+                break
+        self.assertIsNotNone(np_hit)
+        assert np_hit is not None
+        self.assertEqual(np_hit["kind"], "no_progress")
+
+    def test_execute_job_stuck_loop_injects_strong_prompt_once_then_recovers_or_fails(self) -> None:
+        fake_agy_script = """#!/usr/bin/env python3
+import json, os, sys, time
+
+argv = sys.argv[1:]
+mode = os.environ.get("FAKE_AGY_MODE", "recover")
+prompt = argv[argv.index("-p") + 1] if "-p" in argv else ""
+resumed = "--conversation" in argv
+sid = "agy-ses-stuck-1001"
+
+print(json.dumps({"event": "init", "conversation_id": sid}), flush=True)
+if not resumed:
+    for i in range(1, 6):
+        print(json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": sid,
+                "step_index": i,
+                "state": "ACTIVE",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {"parameters": {"CommandLine": "cargo test --loop"}},
+            },
+        }), flush=True)
+    time.sleep(10)
+    sys.exit(0)
+
+if "[SYSTEM STUCK-LOOP INTERVENTION]" not in prompt:
+    print(json.dumps({"event": "error", "error": "missing intervention prompt"}), flush=True)
+    sys.exit(1)
+
+if mode == "recover":
+    print(json.dumps({
+        "event": "result",
+        "result": {"conversation_id": sid, "status": "SUCCESS", "response": "Recovered with different approach."},
+    }), flush=True)
+    sys.exit(0)
+
+for i in range(10, 15):
+    print(json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": sid,
+            "step_index": i,
+            "state": "ERROR",
+            "step_type": "tool",
+            "tool_name": "run_command",
+            "tool_info": {"parameters": {"CommandLine": f"broken_{i}"}, "error": f"cmd_{i} failed"},
+        },
+    }), flush=True)
+time.sleep(10)
+"""
+        with tempfile.TemporaryDirectory() as workdir:
+            fake_bin = os.path.join(workdir, "fake-agy")
+            with open(fake_bin, "w", encoding="utf-8") as fh:
+                fh.write(fake_agy_script)
+            os.chmod(fake_bin, 0o755)
+
+            stages: list[str] = []
+            meta_ok: dict = {}
+            with (
+                mock.patch.object(node.shutil, "which", return_value=fake_bin),
+                mock.patch.dict(os.environ, {"FAKE_AGY_MODE": "recover"}),
+            ):
+                t0 = node.time.monotonic()
+                st_ok, out_ok, _ = node.execute_job(
+                    "agy",
+                    {"task_id": "t_stuck_ok", "title": "Loop Recover", "instruction": "Fix build"},
+                    workdir,
+                    "workspace-write",
+                    15,
+                    threading.Event(),
+                    lambda st, _tail: stages.append(st),
+                    meta_out=meta_ok,
+                    idle_timeout=10,
+                    exec_backend="pipe",
+                    sandbox_backend="cli-native",
+                )
+                dt_ok = node.time.monotonic() - t0
+            self.assertLess(dt_ok, 5.0)
+            self.assertEqual(st_ok, "completed")
+            self.assertEqual(out_ok, "Recovered with different approach.")
+            self.assertTrue(meta_ok.get("stuck_loop_recovered"))
+            self.assertEqual(meta_ok.get("agent_session_id"), "agy-ses-stuck-1001")
+            self.assertTrue(any("已注入强提示重试" in s for s in stages))
+
+            meta_fail: dict = {}
+            with (
+                mock.patch.object(node.shutil, "which", return_value=fake_bin),
+                mock.patch.dict(os.environ, {"FAKE_AGY_MODE": "fail"}),
+            ):
+                t1 = node.time.monotonic()
+                st_fail, out_fail, _ = node.execute_job(
+                    "agy",
+                    {"task_id": "t_stuck_fail", "title": "Loop Fail", "instruction": "Fix build"},
+                    workdir,
+                    "workspace-write",
+                    15,
+                    threading.Event(),
+                    lambda _st, _tail: None,
+                    meta_out=meta_fail,
+                    idle_timeout=10,
+                    exec_backend="pipe",
+                    sandbox_backend="cli-native",
+                )
+                dt_fail = node.time.monotonic() - t1
+            self.assertLess(dt_fail, 5.0)
+            self.assertEqual(st_fail, "failed")
+            self.assertIn("[stuck-loop]", out_fail)
+            self.assertIn("nudge_attempted=yes", out_fail)
+            self.assertIn("Sample:", out_fail)
+            self.assertIn("Agent session: agy-ses-stuck-1001", out_fail)
+            self.assertNotIn("blocked_reason", meta_fail)
+            self.assertEqual(meta_fail["stuck_loop"]["kind"], "consecutive_action_error")
+            self.assertTrue(meta_fail["stuck_loop"]["nudge_attempted"])
+
+    def test_stuck_loop_ignores_normal_long_tdd_and_verbose_build_streams(self) -> None:
+        det = node.StuckLoopDetector(agent="agy")
+        step = 0
+        # 1. Reading 15 distinct files
+        for idx in range(15):
+            step += 1
+            self.assertIsNone(det.feed_line(json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": step,
+                    "step_type": "tool",
+                    "state": "ACTIVE",
+                    "tool_name": "read_file",
+                    "tool_info": {"parameters": {"Path": f"/repo/src/mod_{idx}.rs"}},
+                },
+            }), now=10.0 + step))
+
+        # 2. Reading 6 sequential line ranges of the same large file
+        for rng in range(6):
+            step += 1
+            self.assertIsNone(det.feed_line(json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": step,
+                    "step_type": "tool",
+                    "state": "ACTIVE",
+                    "tool_name": "read_file",
+                    "tool_info": {"parameters": {"Path": "/repo/src/big.rs", "StartLine": rng * 100 + 1, "EndLine": (rng + 1) * 100}},
+                },
+            }), now=10.0 + step))
+
+        # 3. Normal TDD cycle: 6 distinct edits on the same file interspersed with cargo test
+        for hunk in range(6):
+            step += 1
+            self.assertIsNone(det.feed_line(json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": step,
+                    "step_type": "tool",
+                    "state": "ACTIVE",
+                    "tool_name": "edit_file",
+                    "tool_info": {"parameters": {"Path": "/repo/src/big.rs", "Target": f"old_{hunk}", "Replacement": f"new_{hunk}"}},
+                },
+            }), now=10.0 + step))
+            step += 1
+            self.assertIsNone(det.feed_line(json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": step,
+                    "step_type": "tool",
+                    "state": "ACTIVE",
+                    "tool_name": "run_command",
+                    "tool_info": {"parameters": {"CommandLine": "cargo test --manifest-path hub/Cargo.toml"}},
+                },
+            }), now=10.0 + step))
+            if hunk == 2:
+                # One build failure dumping 10 distinct compiler error lines coalesces into 1 streak step
+                for err_i in range(10):
+                    self.assertIsNone(det.feed_line(
+                        f"error[E0{300 + err_i}]: mismatched types at src/big.rs:{10 + err_i}",
+                        is_stderr=True,
+                        now=10.5 + step,
+                    ))
+
+        # 4. Verbose test stream (200 distinct passing test lines) in real run_monitored completes cleanly
+        test_lines = "".join(f"print('test case_{i} ... ok', flush=True)\n" for i in range(200))
+        cmd = shlex.join([sys.executable, "-c", test_lines])
+        with tempfile.TemporaryDirectory() as workdir:
+            status, content, _ = node.execute_job(
+                f"custom:{cmd}",
+                {"task_id": "t_long_ok", "title": "Long test stream", "instruction": "Run"},
+                workdir,
+                "workspace-write",
+                15,
+                threading.Event(),
+                lambda _s, _t: None,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+            )
+        self.assertEqual(status, "completed")
+        self.assertIn("test case_199 ... ok", content)
+
 
 if __name__ == "__main__":
     unittest.main()
