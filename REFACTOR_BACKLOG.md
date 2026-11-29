@@ -134,7 +134,7 @@ in_progress (执行中 —— 单工作区串行，全局同时只允许 1 项)
 - **工作量**: `M`
 - **依赖**: 可独立先补测试，或与 `RF-001` / `RF-002` 配套推进
 - **验收命令**: `cargo fmt --manifest-path hub/Cargo.toml -- --check && cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path hub/Cargo.toml`
-- **状态**: `candidate`
+- **状态**: `done`（`in_progress→done`，基线 `356993a`：拆分为 `hub/tests/v2_core/{main,common,auth,security,nodes_lease,routing_roles,brain_chat,threads_search,automation_cron,approval_sandbox,im_integrations}.rs` 单入口集成测试二进制并补 5 项关键路径回归单测 [子任务领取/并发互斥、心跳超时与租约过期回收、cron 失败重试计数与恢复归零、任务重试修订守卫、审批码状态机流转]；未触碰 RF-002 生产逻辑；全部门禁绿：fmt / clippy / cargo test [37+51=88] / py unittest [53] / py_compile / npm check / npm test:web [4]）
 
 ---
 
