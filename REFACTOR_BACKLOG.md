@@ -1,0 +1,161 @@
+# REFACTOR_BACKLOG.md
+
+## 用途与原则
+
+- **唯一任务队列来源**：本文件是 `agenct` 自动化迭代与重构推进的唯一任务队列来源（Single Source of Truth）。
+- **人工闸门原则**：AI（含巡检、planner、executor）**只允许**向「候选区」追加或补充证据；**只有人工审阅确认**后，才可将条目移入「ready 队列」交由自动流程执行。
+- **最小提交原则**：每个条目对应清晰边界、独立可验收、可一键回滚的本地提交；严禁在无审批情况下扩大范围或直接推送远端主分支。
+
+---
+
+## 状态机说明
+
+```text
+candidate (候选，默认)
+   │  [人工确认并移入 ready 队列]
+   ▼
+ready (可执行)
+   │  [自动调度器领取 ready 首项]
+   ▼
+in_progress (执行中 —— 单工作区串行，全局同时只允许 1 项)
+   ├──▶ done (三道门禁全绿，提交落盘)
+   └──▶ blocked (门禁失败已回滚，记录原因；同项连续失败 3 次暂停并通知人工)
+```
+
+- **串行约束**：同一时刻整个仓库只允许 **1 个** `in_progress` 条目，避免单工作区并发改动冲突。
+- **状态合法值**：`candidate` | `ready` | `in_progress` | `done` | `blocked`。
+
+---
+
+## 条目字段模板
+
+```markdown
+### RF-XXX: <标题>
+- **ID**: `RF-XXX`
+- **标题**: <简明重构目标>
+- **证据**: `<path>:<line>-<line>`（真实源码定位）
+- **收益**: <可验证的架构/维护/正确性收益>
+- **风险**: <回归面或兼容性注意点>
+- **工作量**: `S` / `M` / `L`（建议单次提交拆分粒度）
+- **依赖**: 无 / `RF-XXX`
+- **验收命令**: <可执行的门禁与定向回归命令>
+- **状态**: `candidate`
+```
+
+---
+
+## ready 队列
+
+<!--
+如何从候选区提升到 ready 队列：
+1. 人工评估候选条目的收益、风险与依赖（涉及架构变更的条目，先由 planner 只读输出设计方案并获人工批准）。
+2. 将目标条目完整剪切粘贴到本节下方，并把「状态」字段从 `candidate` 改为 `ready`。
+3. 建议按优先级自上而下排列；自动推进每次仅消费本节第一条 `ready` 项（且当前无 `in_progress` 项时才启动）。
+-->
+
+*(当前为空，等待人工确认并提升候选条目)*
+
+---
+
+## 候选区
+
+### RF-001: 统一 Hub 领域写服务，消除 HTTP 层与 brain/tools.rs 双轨 SQL/校验漂移
+- **ID**: `RF-001`
+- **标题**: 统一 Hub 领域写服务，消除 HTTP 层与 `brain/tools.rs` 双轨 SQL/校验漂移
+- **证据**: `hub/src/brain/tools.rs:606-710`（直写 `agent_profiles` L618、`cron_jobs` L655-L660、`automation_rules` L687-L692）；对照 HTTP 写入口 `hub/src/brain/mod.rs:600-669`（`save_profile`）、`hub/src/automation.rs:254-325`（`create_rule`/`delete_rule`）、`hub/src/automation.rs:340-415`（`create_cron`/`delete_cron`）
+- **收益**: 收口 Profile、Cron、Automation Rule 的校验、写库、审计与 SSE 推送逻辑到单一领域函数，避免 Web UI 与大脑 Tool Calling 行为漂移。
+- **风险**: 需保持现有 HTTP 响应 JSON 结构、错误状态码及工具返回文本兼容，避免破坏 `v2_core.rs` 断言。
+- **工作量**: `M`（可按 Profile / Cron / Rule 分步或单次干净收敛）
+- **依赖**: 无
+- **验收命令**: `cargo fmt --manifest-path hub/Cargo.toml -- --check && cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path hub/Cargo.toml`
+- **状态**: `candidate`
+
+### RF-002: 拆分 hub/src/nodes.rs 为 hub/src/nodes/ 子模块并收拢任务/租约状态机
+- **ID**: `RF-002`
+- **标题**: 拆分 `hub/src/nodes.rs` 为 `hub/src/nodes/` 并收拢任务状态机（拆 `submit_result`、修普通重试丢失 `role/model/effort`、加同节点串行互斥守卫）
+- **证据**: `hub/src/nodes.rs:1-2350`（2,350 行巨型单文件）；`hub/src/nodes.rs:1635-2142`（`submit_result` 超 500 行，耦合租约校验/附件落盘/状态转移/回调/通知）；`hub/src/nodes.rs:1246-1323`（`try_claim_work` 未检查同 `(user_id, node_id)` 是否已存在活跃租约，缺少同节点串行互斥守卫）；`hub/src/collab.rs:487-533`（`assign_node` 重试/指派重写 `agent` 为节点默认引擎且未保留原 `role`/`model`/`effort`，与 `elevate_task_once` `hub/src/collab.rs:195-270` 不一致）
+- **收益**: 明确节点注册、路由选点、Protocol 2 租约认领/续期/提交与任务状态机边界；消除普通重试丢失角色与模型配置的隐蔽 Bug；防止同一节点并发认领冲突任务。
+- **风险**: 涉及核心调度与租约协议路径（Protocol 2），需先由 `planner` 出拆分子模块与状态迁移方案，再分提交实施并补强回归测试。
+- **工作量**: `L`（建议拆为：子模块拆分 → 状态机/重试修复 → 串行互斥守卫）
+- **依赖**: 建议先完成 `RF-001` 或由 `planner` 明确模块边界
+- **验收命令**: `cargo fmt --manifest-path hub/Cargo.toml -- --check && cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path hub/Cargo.toml`
+- **状态**: `candidate`
+
+### RF-003: 拆解 hub/src/brain/mod.rs（入口接口、回合驱动、异步回调与搜索分层）
+- **ID**: `RF-003`
+- **标题**: 拆解 `hub/src/brain/mod.rs` 为职责单一的内部子模块
+- **证据**: `hub/src/brain/mod.rs:1-2292`（2,292 行）；包含 `bootstrap`（L115-L375）、`list_messages`/`search`（L376-L599）、`save_profile`/thread CRUD（L600-L786）、`chat`/turn 启动与驱动（L787-L1556）、`run_task_callback`（L1616-L1876）、`agent_loop`（L1909-L2106）与 `persist_turn`/`prepare_images`（L2107-L2292）
+- **收益**: 降低单文件认知负荷，清晰隔离 HTTP Handler、FTS5 搜索、LLM 循环与任务异步回调闭环，便于独立单测。
+- **风险**: `hub/src/lib.rs` 及其他模块直接引用 `brain::*` 公开项，需通过 `pub use` 保持对外符号兼容。
+- **工作量**: `M`
+- **依赖**: 建议在 `RF-001` 之后进行，减少合并冲突
+- **验收命令**: `cargo fmt --manifest-path hub/Cargo.toml -- --check && cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path hub/Cargo.toml`
+- **状态**: `candidate`
+
+### RF-004: 按通道拆解 hub/src/integrations/im.rs（企微 / 钉钉 / Webhook 与通用配对层）
+- **ID**: `RF-004`
+- **标题**: 将 `hub/src/integrations/im.rs` 拆分为 `integrations/im/` 目录（通用配置与绑定 + 企微 + 钉钉 + 群 Webhook）
+- **证据**: `hub/src/integrations/im.rs:1-2047`（2,047 行）；配置保存与 SSRF 校验 `save_config`（L740-L897）、Webhook 签名与卡片（L898-L1004）、通用配对 `resolve_or_bind_im_sender`（L1296-L1410）、企微长连接 `run_wecom_once`/`handle_wecom_callback`（L1495-L1716）、钉钉 Stream `run_dingtalk_once`/`handle_dingtalk_callback`（L1732-L2047）混杂于单文件
+- **收益**: 隔离不同 IM 平台协议演进与故障面，保持 SSRF 校验与静态加密（`SecretCipher`）统一收口。
+- **风险**: 需确保 `im::maybe_notify`、WebSocket/Stream 断线重连 supervisor 生命周期及 `SecretCipher` AAD 绑定完全不变。
+- **工作量**: `M`
+- **依赖**: 无
+- **验收命令**: `cargo fmt --manifest-path hub/Cargo.toml -- --check && cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path hub/Cargo.toml`
+- **状态**: `candidate`
+
+### RF-005: 拆解 node/agenct-node.py 并明确单文件分发兼容策略
+- **ID**: `RF-005`
+- **标题**: 拆解 `node/agenct-node.py` 巨型函数与模块职责（流解析、执行后端、沙箱、CLI 适配器、主循环）
+- **证据**: `node/agenct-node.py:1-3908`（3,908 行单文件）；流解析（L200-L647）、执行后端 `Pipe/Tmux/ConPty/WtTail`（L1742-L2320）、沙箱后端 `Bubblewrap/Seatbelt`（L2464-L2834）、CLI 适配器（L2835-L3148）、`execute_job`（L3149-L3443，295 行）、`run_node_loop`（L3444-L3656，213 行）；同时 `hub/src/nodes.rs:2191-2224` 通过 `agent_script()` / `install_sh()` 分发单文件脚本
+- **收益**: 降低节点端维护与新增 CLI 引擎成本，缩短 `execute_job` / `run_node_loop` 单函数复杂度，提高各子系统可测性。
+- **风险**: 涉及节点分发架构（单文件直下 vs 打包/zipapp 或保持单文件内聚重构），**必须先由 `planner` 只读出方案并经人工批准**，防止破坏远程节点一键安装链路。
+- **工作量**: `L`
+- **依赖**: 需 `planner` 架构方案审批
+- **验收命令**: `python3 -m unittest discover -s node -p 'test_*.py' -v && python3 -m py_compile node/agenct-node.py scripts/backup.py`
+- **状态**: `candidate`
+
+### RF-006: 拆解前端巨型闭包 hub/web/js/drawer.js 与 hub/web/js/chat.js（保持零构建原生 ESM）
+- **ID**: `RF-006`
+- **标题**: 将 `drawer.js` 与 `chat.js` 按子视图/交互职责拆分为原生 ESM 子模块
+- **证据**: `hub/web/js/drawer.js:8-1951`（1,951 行单一 `initDrawer` 闭包）；`hub/web/js/chat.js:13-1846`（1,846 行单一 `initChat` 闭包）；`package.json:9` 通过显式清单执行 `npm run check`
+- **收益**: 消除近两千行闭包内的隐式共享可变状态，隔离聊天流渲染/输入区/附件与右侧抽屉各 Tab 面板，减少 UI 回归。
+- **风险**: 必须严格遵守零构建原生 ESM 约定、XSS 安全（`esc()` / `renderMarkdown()`）、以及同步更新 `package.json` 的 `check` 脚本列表覆盖所有新增 `.js` 文件。
+- **工作量**: `M`（建议拆为 `drawer.js` 与 `chat.js` 两次独立提交）
+- **依赖**: 无
+- **验收命令**: `npm run check && cargo test --manifest-path hub/Cargo.toml`（涉及交互回归时补跑 `npm run test:e2e`）
+- **状态**: `candidate`
+
+### RF-007: 补齐关键回归单测并按领域拆分 hub/tests/v2_core.rs
+- **ID**: `RF-007`
+- **标题**: 补齐状态机/重试/串行互斥/双轨一致性关键回归单测，并按领域拆分 `hub/tests/v2_core.rs`
+- **证据**: `hub/tests/v2_core.rs:1-6929`（6,929 行单集成测试文件）；结合 `hub/src/collab.rs:487-533`、`hub/src/nodes.rs:1246-1323`、`hub/src/nodes.rs:1635-2142`、`hub/src/brain/tools.rs:606-710`，尚缺针对「普通重试保留 `role`/`model`/`effort`」「同节点串行 claim 互斥」「HTTP 与 `brain/tools.rs` 领域写一致性」「`submit_result` 终态/重复提交边界」的定向回归用例
+- **收益**: 在大规模重构前建立高信噪比安全网，加速测试定位并防止核心调度与权限边界回退。
+- **风险**: 拆分集成测试文件时需共享通用测试夹具模块（`hub/tests/common/mod.rs`），避免重复编译过多独立测试二进制导致 `cargo test` 编译时间显著上升。
+- **工作量**: `M`
+- **依赖**: 可独立先补测试，或与 `RF-001` / `RF-002` 配套推进
+- **验收命令**: `cargo fmt --manifest-path hub/Cargo.toml -- --check && cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path hub/Cargo.toml`
+- **状态**: `candidate`
+
+---
+
+## 自动推进规则
+
+1. **定时领取（Cron 触发）**
+   - 定时任务触发后，检查工作区干净（与基线无未提交脏改动）且本文件中无 `in_progress` 项，再读取「ready 队列」第一条状态为 `ready` 的条目。
+   - 若「ready 队列」为空或存在 `in_progress` 项，立即结束本次轮询，不修改仓库。
+2. **架构变更前置审批**
+   - 涉及跨模块架构调整、存储 Schema 迁移、协议/分发形态变更（如 `RF-002`、`RF-005`）的条目，必须先由 `planner` 以只读模式产出实施方案，等待**人工明确批准**后再进入执行。
+3. **受控执行（Executor）**
+   - `executor` 在 `workspace-write` 沙箱下将目标条目标记为 `in_progress`，按已确认范围做最小必要实现，并在本地形成**单个清晰提交**（仅包含该条目改动与状态更新）。
+4. **三道门禁验收**
+   - 提交后依次执行仓库官方三道门禁（与 `.github/workflows/ci.yml` 对齐）：
+     1. **Rust 门禁**：`cargo fmt --manifest-path hub/Cargo.toml -- --check`、`cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings`、`cargo test --manifest-path hub/Cargo.toml`
+     2. **Python 门禁**：`python3 -m unittest discover -s node -p 'test_*.py' -v`、`python3 -m py_compile node/agenct-node.py scripts/backup.py`
+     3. **前端 ESM 门禁**：`npm run check`
+   - 涉及 UI / 登录 / 核心对话链路时按需追加 `npm run test:e2e`。
+5. **结果处置与回滚熔断**
+   - **全绿**：将条目标记为 `done`，保留本地提交并向人工回传基线、commit hash、改动文件与各门禁结果。
+   - **任一门禁失败**：立即执行 `git reset --hard` 回滚至执行前基线，仅在本文件中将该条目标记为 `blocked` 并记录失败门禁与首行报错原因。
+   - **熔断机制**：同一条目连续失败 **3 次** 时，自动推进暂停并通知人工介入排查，不再继续自动重试。
+6. **远端推送审批**
+   - 自动推进全流程**仅做本地提交**，严禁自动 `git push`；推送至远端仓库必须由人工逐次审批放行。
