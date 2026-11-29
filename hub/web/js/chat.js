@@ -10,7 +10,7 @@ function randomId() {
   return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 }
 
-export function initChat({ state, onRefresh, onActivityChange, onOpenSoulMeter }) {
+export function initChat({ state, onRefresh, onActivityChange }) {
   const scrollerEl = document.getElementById('scroller');
   const startersEl = document.getElementById('chat-starters');
   const listEl = document.getElementById('messages');
@@ -23,9 +23,6 @@ export function initChat({ state, onRefresh, onActivityChange, onOpenSoulMeter }
   const statusThreadBtn = document.getElementById('status-thread-btn');
   const threadMenuEl = document.getElementById('composer-thread-menu');
   const statusSandboxChip = document.getElementById('status-sandbox-chip');
-  const statusCtxBtn = document.getElementById('status-ctx-btn');
-  const statusCtxFill = document.getElementById('status-ctx-fill');
-  const statusCtxLabel = document.getElementById('status-ctx-label');
   const engineWrap = document.getElementById('composer-engine-wrap');
   const engineBtn = document.getElementById('composer-engine-btn');
   const engineLabel = document.getElementById('composer-engine-label');
@@ -1132,17 +1129,6 @@ export function initChat({ state, onRefresh, onActivityChange, onOpenSoulMeter }
         statusSandboxChip.classList.remove('hide');
       }
     }
-
-    if (statusCtxLabel && statusCtxFill) {
-      const cs = state.context_stats || {};
-      const uncompacted = Number.isFinite(cs.uncompacted_messages)
-        ? cs.uncompacted_messages
-        : (state.messages || []).length;
-      const trigger = Number.isFinite(cs.compact_trigger_messages) ? cs.compact_trigger_messages : 18;
-      const pct = Math.min(100, Math.round((uncompacted / Math.max(1, trigger)) * 100));
-      statusCtxLabel.textContent = `${uncompacted}/${trigger}`;
-      statusCtxFill.style.strokeDashoffset = String(100 - pct);
-    }
   }
 
   statusThreadBtn?.addEventListener('click', (ev) => {
@@ -1152,10 +1138,6 @@ export function initChat({ state, onRefresh, onActivityChange, onOpenSoulMeter }
     threadMenuEl.classList.toggle('hide', !open);
     statusThreadBtn.setAttribute('aria-expanded', String(open));
     playToggle(open);
-  });
-  statusCtxBtn?.addEventListener('click', () => {
-    playTap();
-    onOpenSoulMeter?.();
   });
 
   function renderActionDeck() {

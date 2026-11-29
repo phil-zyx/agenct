@@ -1743,16 +1743,6 @@ label.toggle input[type="checkbox"]:focus-visible { outline: 2px solid var(--bra
   white-space: nowrap; flex: none;
 }
 .status-tab-meta.is-warn { background: var(--warn-soft); color: var(--warn); font-weight: 600; }
-.status-ctx-btn {
-  display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px 0 6px;
-  border-radius: 999px; border: 1px solid var(--line); background: var(--surface);
-  color: var(--muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; flex: none;
-}
-.status-ctx-btn:hover { border-color: var(--brand); color: var(--brand); }
-.status-ctx-ring { width: 15px; height: 15px; transform: rotate(-90deg); flex: none; }
-.status-ctx-ring circle { fill: none; stroke-width: 2.2; }
-.status-ctx-track { stroke: var(--soft); }
-.status-ctx-fill { stroke: var(--brand); stroke-linecap: round; stroke-dasharray: 100; stroke-dashoffset: 100; transition: stroke-dashoffset .3s var(--spring); }
 @media (max-width: 480px) {
   .status-tab-meta { display: none; }
 }

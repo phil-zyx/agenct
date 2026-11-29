@@ -107,7 +107,8 @@ try {
   await page.waitForFunction(() => document.getElementById('sse-pill')?.textContent?.includes('实时同步'));
 
   // 2a. Empty-state starter cards, hanging status tab, caret `/` suggest menu, and manual theme toggle (strict CSP safe).
-  await page.waitForSelector('#composer-status-tab #status-ctx-label');
+  await page.waitForSelector('#composer-status-tab #status-thread-btn');
+  assert.equal(await page.locator('#status-ctx-btn').count(), 0);
   await page.waitForSelector('#chat-starters:not(.hide) .starter-card');
   await page.focus('#chat-input');
   await page.fill('#chat-input', '/');

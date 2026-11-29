@@ -261,14 +261,6 @@ async function boot() {
     state,
     onRefresh: refresh,
     onActivityChange: (act) => avatarUI.setActivity(act),
-    onOpenSoulMeter: () => {
-      setSettingsOpen(false);
-      setTasksOpen(true);
-      drawerUI.openTab('soul');
-      setTimeout(() => {
-        document.getElementById('context-meter-card')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }, 60);
-    },
   });
   drawerUI = initDrawer({
     state,

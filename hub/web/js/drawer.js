@@ -1336,8 +1336,8 @@ export function initDrawer({ state, onRefresh, onMention, onPromptChat, onFilter
         </div>
         <div class="ctx-compact-row">
           <div class="ctx-compact-head">
-            <span>自动压缩水位</span>
-            <span>${uncompactedMsgs} / ${triggerMsgs} 条</span>
+            <span>近期原话（满 ${triggerMsgs} 条自动浓缩归档）</span>
+            <span>当前 ${uncompactedMsgs} 条</span>
           </div>
           <div class="ctx-compact-track">
             <span class="ctx-compact-fill" data-seg-pct="${compactPct}"></span>
