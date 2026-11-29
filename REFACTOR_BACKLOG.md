@@ -53,17 +53,6 @@ in_progress (执行中 —— 单工作区串行，全局同时只允许 1 项)
 3. 建议按优先级自上而下排列；自动推进每次仅消费本节第一条 `ready` 项（且当前无 `in_progress` 项时才启动）。
 -->
 
-### RF-009: 【沙箱安全】workspace-write 下仓库控制面子路径只读保护
-- **ID**: `RF-009`
-- **标题**: 【沙箱安全】`workspace-write` 下仓库控制面子路径只读保护
-- **证据**: `node/agenct-node.py:2639-2663`、`node/agenct-node.py:2722-2731`（在 `workspace-write` 下将整个 `workdir` 绑为可写并传 `--dangerously-skip-permissions`，未把工作区内 `.git/hooks`、`.git/config`、`.claude`、`.codex` 等控制面路径强制覆盖为只读，存在篡改 Git Hooks 或本地配置逃逸风险；参考 `openai/codex` 的 `WorkspaceWrite` 做法）
-- **收益**: 在 `bwrap` 参数构造阶段对上述控制面路径追加只读覆盖绑定，保持其余工作区可写并提供开关便于回退，阻断沙箱内篡改 Git Hooks 或本地配置的风险。
-- **风险**: `low`（仅影响 `workspace-write` 沙箱的控制面子路径只读覆盖且提供回退开关；需确认正常改代码与 `git commit` 不受影响）
-- **工作量**: `S`
-- **依赖**: 无
-- **验收命令**: `python3 -m unittest discover -s node -p 'test_*.py' -v && python3 -m py_compile node/agenct-node.py scripts/backup.py`（新增单测校验生成的 `bwrap` 参数包含这些只读绑定，且正常改代码与 `git commit` 不受影响）
-- **状态**: `ready`
-
 ---
 
 ## 候选区
@@ -155,6 +144,17 @@ in_progress (执行中 —— 单工作区串行，全局同时只允许 1 项)
 - **依赖**: 无
 - **验收命令**: `python3 -m unittest discover -s node -p 'test_*.py' -v && python3 -m py_compile node/agenct-node.py scripts/backup.py`（补充单测覆盖重复调用/连续报错两类样本，验证正常长任务不被误杀）
 - **状态**: `done`（`in_progress→done`，基线 `59b5726`：新增 `StuckLoopDetector` / `StuckLoopDetected` 与 `AGENCT_STUCK_DETECTION` 开关，覆盖 4 种 CLI JSONL 及纯文本重复调用、重复报错、连续 Action-Error 与长时间无进展检测；`run_monitored` 实时监控并在二次触发时优雅终止进程，`execute_job` 命中后注入一次 `[SYSTEM STUCK-LOOP INTERVENTION]` 强提示恢复执行，仍循环则回传 `[stuck-loop]` 结构化失败诊断与 `meta_out["stuck_loop"]`；补 3 项单测覆盖 4 引擎循环、一次强提示恢复/失败及长 TDD/构建流防误杀；全部门禁绿：cargo fmt / cargo clippy / cargo test [38+54=92] / py unittest [56 in 6.434s] / py_compile / npm check / npm test:web [4]）
+
+### RF-009: 【沙箱安全】workspace-write 下仓库控制面子路径只读保护
+- **ID**: `RF-009`
+- **标题**: 【沙箱安全】`workspace-write` 下仓库控制面子路径只读保护
+- **证据**: `node/agenct-node.py:2639-2663`、`node/agenct-node.py:2722-2731`（在 `workspace-write` 下将整个 `workdir` 绑为可写并传 `--dangerously-skip-permissions`，未把工作区内 `.git/hooks`、`.git/config`、`.claude`、`.codex` 等控制面路径强制覆盖为只读，存在篡改 Git Hooks 或本地配置逃逸风险；参考 `openai/codex` 的 `WorkspaceWrite` 做法）
+- **收益**: 在 `bwrap` 参数构造阶段对上述控制面路径追加只读覆盖绑定，保持其余工作区可写并提供开关便于回退，阻断沙箱内篡改 Git Hooks 或本地配置的风险。
+- **风险**: `low`（仅影响 `workspace-write` 沙箱的控制面子路径只读覆盖且提供回退开关；需确认正常改代码与 `git commit` 不受影响）
+- **工作量**: `S`
+- **依赖**: 无
+- **验收命令**: `python3 -m unittest discover -s node -p 'test_*.py' -v && python3 -m py_compile node/agenct-node.py scripts/backup.py`（新增单测校验生成的 `bwrap` 参数包含这些只读绑定，且正常改代码与 `git commit` 不受影响）
+- **状态**: `done`（`in_progress→done`，基线 `eb34f6b`：新增 `discover_workspace_readonly_subpaths` 与 `AGENCT_PROTECT_CONTROL_PATHS` / `--no-protect-control-paths` 开关，在 `BubblewrapSandbox.wrap` 与 `SeatbeltSandbox.build_profile` 下对工作区及子仓/worktree/submodule 内的 `.git/hooks`、`.git/config`、`.git` 指针文件、`.claude`、`.claude.json`、`.codex`、`.gemini`、`.agents`、`.agent`、`.opencode` 强制只读覆盖并校验严格位于 `workdir_real` 内；补 2 项单测含真实 `bwrap` 下正常 `git commit` 成功且阻断篡改 hooks/config/agent 配置；全部门禁绿：py unittest [58 in 6.558s] / py_compile / cargo fmt / cargo clippy / cargo test [38+54=92] / npm check / npm test:web [4]）
 
 ---
 

@@ -2355,6 +2355,199 @@ time.sleep(10)
         self.assertEqual(status, "completed")
         self.assertIn("test case_199 ... ok", content)
 
+    def test_workspace_write_protects_control_plane_subpaths_and_supports_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            workdir = os.path.join(base, "work")
+            secret_dir = os.path.join(base, ".ssh")
+            os.makedirs(secret_dir, exist_ok=True)
+            for rel in (
+                os.path.join(".git", "hooks"),
+                os.path.join(".git", "worktrees", "wt"),
+                ".claude",
+                ".codex",
+                ".gemini",
+                ".agents",
+                ".opencode",
+                os.path.join("repo-a", ".git", "hooks"),
+                os.path.join("repo-a", ".claude"),
+                "repo-b",
+                "wt",
+            ):
+                os.makedirs(os.path.join(workdir, rel), exist_ok=True)
+            for rel, content in (
+                (os.path.join(".git", "config"), "[core]\n\trepositoryformatversion = 0\n"),
+                (os.path.join(".git", "worktrees", "wt", "config"), "[core]\n\tbare = false\n"),
+                (os.path.join("repo-a", ".git", "config"), "[core]\n\trepositoryformatversion = 0\n"),
+                (os.path.join("wt", ".git"), "gitdir: ../.git/worktrees/wt\n"),
+            ):
+                with open(os.path.join(workdir, rel), "w", encoding="utf-8") as fh:
+                    fh.write(content)
+            os.symlink(secret_dir, os.path.join(workdir, ".agent"))
+            os.symlink(workdir, os.path.join(workdir, "repo-b", ".codex"))
+
+            workdir_real = os.path.realpath(workdir)
+            bw = node.BubblewrapSandbox(bwrap_bin="/usr/bin/bwrap")
+            policy_wr = node.SandboxPolicy(mode="workspace-write", workdir=workdir)
+            argv_wr, _, _, _ = bw.wrap(["/bin/true"], shell=False, cwd=workdir, env={}, policy=policy_wr)
+
+            bind_idx = next(
+                i for i in range(len(argv_wr) - 2)
+                if argv_wr[i : i + 3] == ["--bind", workdir_real, workdir_real]
+            )
+            ro_pairs = [
+                argv_wr[i + 1]
+                for i in range(len(argv_wr) - 2)
+                if argv_wr[i] == "--ro-bind" and argv_wr[i + 1] == argv_wr[i + 2]
+            ]
+            expected_protected = [
+                os.path.realpath(os.path.join(workdir, rel))
+                for rel in (
+                    os.path.join(".git", "hooks"),
+                    os.path.join(".git", "config"),
+                    ".claude",
+                    ".codex",
+                    ".gemini",
+                    ".agents",
+                    ".opencode",
+                    os.path.join("repo-a", ".git", "hooks"),
+                    os.path.join("repo-a", ".git", "config"),
+                    os.path.join("repo-a", ".claude"),
+                    os.path.join("wt", ".git"),
+                    os.path.join(".git", "worktrees", "wt", "config"),
+                )
+            ]
+            for path_real in expected_protected:
+                self.assertIn(path_real, ro_pairs)
+                ro_idx = next(
+                    i for i in range(len(argv_wr) - 2)
+                    if argv_wr[i : i + 3] == ["--ro-bind", path_real, path_real]
+                )
+                self.assertGreater(ro_idx, bind_idx)
+            self.assertNotIn(workdir_real, ro_pairs)
+            self.assertNotIn(os.path.realpath(secret_dir), ro_pairs)
+            self.assertFalse(os.path.exists(os.path.join(workdir, ".claude.json")))
+
+            sb = node.SeatbeltSandbox(sandbox_exec_bin="/usr/bin/sandbox-exec")
+            profile_wr = sb.build_profile(policy_wr)
+            allow_wd = f'(allow file-write* (subpath "{workdir_real}"))'
+            self.assertIn(allow_wd, profile_wr)
+            for path_real in expected_protected:
+                kind = "subpath" if os.path.isdir(path_real) else "literal"
+                deny_rule = f'(deny file-write* ({kind} "{path_real}"))'
+                self.assertIn(deny_rule, profile_wr)
+                self.assertGreater(profile_wr.index(deny_rule), profile_wr.index(allow_wd))
+
+            # Explicit policy opt-out, env opt-out, and CLI --no-protect-control-paths flag
+            policy_off = node.SandboxPolicy(
+                mode="workspace-write",
+                workdir=workdir,
+                protect_control_paths=False,
+            )
+            argv_off, _, _, _ = bw.wrap(["/bin/true"], shell=False, cwd=workdir, env={}, policy=policy_off)
+            for path_real in expected_protected:
+                self.assertNotIn(path_real, argv_off)
+            self.assertNotIn(os.path.realpath(os.path.join(workdir, ".git", "hooks")), sb.build_profile(policy_off))
+
+            with mock.patch.dict(os.environ, {node.NODE_PROTECT_CONTROL_PATHS_ENV: "0"}):
+                env_off_policy = node.SandboxPolicy(mode="workspace-write", workdir=workdir)
+                self.assertFalse(env_off_policy.protect_control_paths)
+                argv_env_off, _, _, _ = bw.wrap(["/bin/true"], shell=False, cwd=workdir, env={}, policy=env_off_policy)
+                self.assertNotIn(os.path.realpath(os.path.join(workdir, ".git", "hooks")), argv_env_off)
+                self.assertFalse(node.parse_args(["--self-check"]).protect_control_paths)
+
+            self.assertTrue(node.parse_args(["--self-check"]).protect_control_paths)
+            self.assertFalse(node.parse_args(["--self-check", "--no-protect-control-paths"]).protect_control_paths)
+
+    def test_real_bwrap_workspace_write_blocks_hooks_and_config_while_allowing_git_commit(self) -> None:
+        if not node.probe_bwrap() or not node.shutil.which("git"):
+            self.skipTest("bubblewrap or git unavailable in this environment")
+        bw = node.BubblewrapSandbox()
+        tmp_real = os.path.realpath("/tmp")
+
+        def _usable_non_tmp(path: str | None) -> bool:
+            if not path or not os.path.isdir(path) or not os.access(path, os.W_OK):
+                return False
+            real = os.path.realpath(path)
+            return real != tmp_real and not real.startswith(tmp_real + os.sep)
+
+        candidates = (
+            os.environ.get("TMPDIR"),
+            str(NODE_PATH.parent.parent),
+            os.path.expanduser("~"),
+        )
+        test_parent = next((p for p in candidates if _usable_non_tmp(p)), None) or tempfile.gettempdir()
+        with tempfile.TemporaryDirectory(prefix=".agenct-bwrap-ctrl-", dir=test_parent) as repo_dir:
+            subprocess.run(["git", "init", "-q", repo_dir], check=True)
+            subprocess.run(["git", "-C", repo_dir, "config", "user.name", "Test User"], check=True)
+            subprocess.run(["git", "-C", repo_dir, "config", "user.email", "test@example.com"], check=True)
+            with open(os.path.join(repo_dir, "README.md"), "w", encoding="utf-8") as fh:
+                fh.write("v1\n")
+            subprocess.run(["git", "-C", repo_dir, "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", repo_dir, "commit", "-q", "-m", "initial commit"], check=True)
+
+            os.makedirs(os.path.join(repo_dir, ".claude"), exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, ".codex"), exist_ok=True)
+            with open(os.path.join(repo_dir, ".claude", "settings.json"), "w", encoding="utf-8") as fh:
+                fh.write('{"safe":true}\n')
+            with open(os.path.join(repo_dir, ".codex", "config.toml"), "w", encoding="utf-8") as fh:
+                fh.write('model = "safe"\n')
+
+            probe_py = (
+                "import os, pathlib, subprocess\n"
+                "pathlib.Path('README.md').write_text('v2\\n', encoding='utf-8')\n"
+                "pathlib.Path('src.py').write_text('print(1)\\n', encoding='utf-8')\n"
+                "subprocess.run(['git', 'add', 'README.md', 'src.py'], check=True)\n"
+                "subprocess.run(['git', 'commit', '-q', '-m', 'second commit'], check=True)\n"
+                "def expect_blocked(fn, label):\n"
+                "    try:\n"
+                "        fn()\n"
+                "    except OSError:\n"
+                "        return\n"
+                "    raise AssertionError(f'{label} unexpectedly succeeded')\n"
+                "expect_blocked(lambda: open('.git/hooks/pre-commit', 'w'), 'write .git/hooks/pre-commit')\n"
+                "expect_blocked(lambda: open('.git/config', 'a'), 'append .git/config')\n"
+                "expect_blocked(lambda: os.remove('.git/config'), 'unlink .git/config')\n"
+                "expect_blocked(lambda: os.rename('.git/hooks', '.git/hooks.bak'), 'rename .git/hooks')\n"
+                "expect_blocked(lambda: open('.claude/settings.json', 'w'), 'write .claude/settings.json')\n"
+                "expect_blocked(lambda: open('.codex/config.toml', 'w'), 'write .codex/config.toml')\n"
+                "r = subprocess.run(['git', 'config', 'core.sshCommand', 'evil'], capture_output=True, text=True)\n"
+                "assert r.returncode != 0, 'git config core.sshCommand unexpectedly succeeded'\n"
+            )
+            policy_wr = node.SandboxPolicy(mode="workspace-write", workdir=repo_dir)
+            cmd_wr, _, cwd_wr, env_wr = bw.wrap(
+                [sys.executable, "-c", probe_py],
+                shell=False, cwd=repo_dir, env=dict(os.environ), policy=policy_wr,
+            )
+            res_wr = subprocess.run(cmd_wr, cwd=cwd_wr, env=env_wr, capture_output=True, text=True, timeout=20)
+            self.assertEqual(res_wr.returncode, 0, msg=res_wr.stdout + res_wr.stderr)
+
+            log_res = subprocess.run(
+                ["git", "-C", repo_dir, "log", "--oneline"],
+                capture_output=True, text=True, check=True,
+            )
+            commits = log_res.stdout.strip().splitlines()
+            self.assertEqual(len(commits), 2)
+            self.assertIn("second commit", commits[0])
+            self.assertFalse(os.path.exists(os.path.join(repo_dir, ".git", "hooks", "pre-commit")))
+            with open(os.path.join(repo_dir, ".git", "config"), "r", encoding="utf-8") as fh:
+                self.assertNotIn("sshCommand", fh.read())
+            with open(os.path.join(repo_dir, ".claude", "settings.json"), "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), '{"safe":true}\n')
+            with open(os.path.join(repo_dir, ".codex", "config.toml"), "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), 'model = "safe"\n')
+
+            # Disabling protect_control_paths allows writing .git/hooks/pre-commit again.
+            policy_off = node.SandboxPolicy(
+                mode="workspace-write", workdir=repo_dir, protect_control_paths=False,
+            )
+            cmd_off, _, cwd_off, env_off = bw.wrap(
+                [sys.executable, "-c", "open('.git/hooks/pre-commit', 'w').write('#!/bin/sh\\n')"],
+                shell=False, cwd=repo_dir, env=dict(os.environ), policy=policy_off,
+            )
+            res_off = subprocess.run(cmd_off, cwd=cwd_off, env=env_off, capture_output=True, text=True, timeout=20)
+            self.assertEqual(res_off.returncode, 0, msg=res_off.stdout + res_off.stderr)
+            self.assertTrue(os.path.exists(os.path.join(repo_dir, ".git", "hooks", "pre-commit")))
+
 
 if __name__ == "__main__":
     unittest.main()

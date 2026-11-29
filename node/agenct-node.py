@@ -72,6 +72,20 @@ NODE_IDLE_TIMEOUT_ENV = "AGENCT_NODE_IDLE_TIMEOUT"
 NODE_ALLOW_ELEVATED_ENV = "AGENCT_ALLOW_ELEVATED"
 IDLE_WARN_SECS = 60
 NODE_STUCK_DETECTION_ENV = "AGENCT_STUCK_DETECTION"
+NODE_PROTECT_CONTROL_PATHS_ENV = "AGENCT_PROTECT_CONTROL_PATHS"
+_WORKSPACE_CONTROL_SUBPATHS = (
+    ".claude",
+    ".claude.json",
+    ".codex",
+    ".gemini",
+    ".agents",
+    ".agent",
+    ".opencode",
+)
+_GIT_CONTROL_SUBPATHS = (
+    "hooks",
+    "config",
+)
 STUCK_WINDOW_SIZE = 12
 STUCK_REPEAT_THRESHOLD = 5
 STUCK_ACTION_ERROR_THRESHOLD = 5
@@ -1193,6 +1207,13 @@ def is_stuck_detection_enabled(env: dict[str, str] | None = None) -> bool:
     """Return True unless AGENCT_STUCK_DETECTION explicitly disables loop detection."""
     eff_env = os.environ if env is None else env
     raw = (eff_env.get(NODE_STUCK_DETECTION_ENV) or "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def is_protect_control_paths_enabled(env: dict[str, str] | None = None) -> bool:
+    """Return True unless AGENCT_PROTECT_CONTROL_PATHS explicitly disables control-path ro overlays."""
+    eff_env = os.environ if env is None else env
+    raw = (eff_env.get(NODE_PROTECT_CONTROL_PATHS_ENV) or "").strip().lower()
     return raw not in ("0", "false", "no", "off")
 
 
@@ -3080,6 +3101,108 @@ def default_masked_paths(
     return tuple(out)
 
 
+def _collect_git_dir_control_paths(git_dir: str, out: list[str]) -> None:
+    for sub in _GIT_CONTROL_SUBPATHS:
+        cand = os.path.join(git_dir, sub)
+        if os.path.exists(cand):
+            out.append(cand)
+    commondir_file = os.path.join(git_dir, "commondir")
+    if os.path.isfile(commondir_file):
+        try:
+            with open(commondir_file, "r", encoding="utf-8", errors="ignore") as fh:
+                raw_common = fh.read(4096).strip()
+        except OSError:
+            raw_common = ""
+        if raw_common:
+            common_dir = raw_common if os.path.isabs(raw_common) else os.path.join(git_dir, raw_common)
+            if os.path.isdir(common_dir):
+                for sub in _GIT_CONTROL_SUBPATHS:
+                    cand = os.path.join(common_dir, sub)
+                    if os.path.exists(cand):
+                        out.append(cand)
+    modules_dir = os.path.join(git_dir, "modules")
+    if os.path.isdir(modules_dir) and not os.path.islink(modules_dir):
+        try:
+            mod_entries = sorted(os.listdir(modules_dir))[:64]
+        except OSError:
+            mod_entries = []
+        for entry in mod_entries:
+            mod_dir = os.path.join(modules_dir, entry)
+            if os.path.isdir(mod_dir) and not os.path.islink(mod_dir):
+                for sub in _GIT_CONTROL_SUBPATHS:
+                    cand = os.path.join(mod_dir, sub)
+                    if os.path.exists(cand):
+                        out.append(cand)
+
+
+def _collect_root_control_paths(root_dir: str, out: list[str]) -> None:
+    dot_git = os.path.join(root_dir, ".git")
+    if os.path.isdir(dot_git):
+        _collect_git_dir_control_paths(dot_git, out)
+    elif os.path.isfile(dot_git):
+        out.append(dot_git)
+        try:
+            with open(dot_git, "r", encoding="utf-8", errors="ignore") as fh:
+                first_line = fh.readline(4096).strip()
+        except OSError:
+            first_line = ""
+        if first_line.startswith("gitdir:"):
+            raw_target = first_line[len("gitdir:"):].strip()
+            if raw_target:
+                target_gitdir = (
+                    raw_target if os.path.isabs(raw_target) else os.path.join(root_dir, raw_target)
+                )
+                if os.path.isdir(target_gitdir):
+                    _collect_git_dir_control_paths(target_gitdir, out)
+    for rel in _WORKSPACE_CONTROL_SUBPATHS:
+        cand = os.path.join(root_dir, rel)
+        if os.path.exists(cand):
+            out.append(cand)
+
+
+def discover_workspace_readonly_subpaths(workdir: str) -> tuple[str, ...]:
+    """Discover existing git/agent control-plane subpaths inside workdir to mount read-only."""
+    if not workdir or not os.path.isdir(workdir):
+        return ()
+    workdir_real = os.path.realpath(workdir)
+    candidates: list[str] = []
+    _collect_root_control_paths(workdir_real, candidates)
+    try:
+        entries = sorted(os.listdir(workdir_real))
+    except OSError:
+        entries = []
+    subdir_count = 0
+    for entry in entries:
+        if entry.startswith("."):
+            continue
+        child = os.path.join(workdir_real, entry)
+        if os.path.islink(child) or not os.path.isdir(child):
+            continue
+        _collect_root_control_paths(child, candidates)
+        subdir_count += 1
+        if subdir_count >= 200:
+            break
+
+    resolved: list[str] = []
+    for cand in candidates:
+        if not os.path.exists(cand):
+            continue
+        real = os.path.realpath(cand)
+        if not real.startswith(workdir_real + os.sep):
+            continue
+        resolved.append(real)
+
+    resolved.sort(key=lambda p: (p.count(os.sep), p))
+    result: list[str] = []
+    seen: set[str] = set()
+    for real in resolved:
+        if real in seen or any(_is_same_or_parent_dir(prev, real) for prev in seen):
+            continue
+        seen.add(real)
+        result.append(real)
+    return tuple(result)
+
+
 class SandboxPolicy:
     """Engine-agnostic declarative isolation policy enforced outside the CLI."""
 
@@ -3091,6 +3214,8 @@ class SandboxPolicy:
         "out_file",
         "state_paths",
         "masked_paths",
+        "protect_control_paths",
+        "readonly_subpaths",
     )
 
     def __init__(
@@ -3103,6 +3228,8 @@ class SandboxPolicy:
         out_file: str | None = None,
         state_paths: tuple[str, ...] = (),
         masked_paths: tuple[str, ...] = (),
+        protect_control_paths: bool | None = None,
+        readonly_subpaths: tuple[str, ...] = (),
     ) -> None:
         self.mode = mode if mode in _SANDBOX_RANK else "workspace-write"
         self.workdir = workdir
@@ -3111,6 +3238,12 @@ class SandboxPolicy:
         self.out_file = out_file
         self.state_paths = state_paths
         self.masked_paths = masked_paths
+        self.protect_control_paths = (
+            is_protect_control_paths_enabled()
+            if protect_control_paths is None
+            else bool(protect_control_paths)
+        )
+        self.readonly_subpaths = tuple(readonly_subpaths)
 
 
 class SandboxBackend:
@@ -3253,6 +3386,7 @@ class BubblewrapSandbox(SandboxBackend):
                 masked_real.add(real)
 
         bound_real: set[str] = set()
+        writable_exempt_real: set[str] = set()
         # 2. Workspace mount: writable only in workspace-write, explicit ro-bind in readonly
         # so temp workdirs under /tmp remain readable even after --tmpfs /tmp.
         if workdir_real and os.path.isdir(workdir_real):
@@ -3268,6 +3402,8 @@ class BubblewrapSandbox(SandboxBackend):
                 return
             cmd.extend(["--ro-bind" if ro else "--bind", real, real])
             bound_real.add(real)
+            if not ro:
+                writable_exempt_real.add(real)
 
         # 3. Task I/O mounts (must come after --tmpfs /tmp so evidence/inputs/output remain visible).
         _overlay_bind(policy.evidence_dir, ro=False)
@@ -3277,6 +3413,33 @@ class BubblewrapSandbox(SandboxBackend):
         # 4. Engine session/cache state paths required for headless execution & session resume.
         for state_p in policy.state_paths:
             _overlay_bind(state_p, ro=False)
+
+        # 5. Control-plane read-only overlays inside workspace-write (blocks hook/config tampering).
+        if (
+            policy.mode == "workspace-write"
+            and policy.protect_control_paths
+            and workdir_real
+            and os.path.isdir(workdir_real)
+        ):
+            ro_overlays = list(discover_workspace_readonly_subpaths(workdir_real))
+            for extra_ro in policy.readonly_subpaths:
+                if extra_ro and os.path.exists(extra_ro):
+                    extra_real = os.path.realpath(extra_ro)
+                    if extra_real.startswith(workdir_real + os.sep) and extra_real not in ro_overlays:
+                        ro_overlays.append(extra_real)
+            applied_ro: set[str] = set()
+            for ro_real in ro_overlays:
+                if ro_real in applied_ro:
+                    continue
+                if any(_is_same_or_parent_dir(m, ro_real) for m in masked_real):
+                    continue
+                if any(
+                    _is_same_or_parent_dir(w, ro_real) or _is_same_or_parent_dir(ro_real, w)
+                    for w in writable_exempt_real
+                ):
+                    continue
+                cmd.extend(["--ro-bind", ro_real, ro_real])
+                applied_ro.add(ro_real)
 
         cmd.extend(["--unshare-pid", "--die-with-parent", "--chdir", cwd, "--"])
         if shell:
@@ -3340,6 +3503,21 @@ class SeatbeltSandbox(SandboxBackend):
 
         if policy.mode == "workspace-write" and policy.workdir:
             _allow_write(policy.workdir)
+            if (
+                policy.protect_control_paths
+                and workdir_real
+                and os.path.isdir(workdir_real)
+            ):
+                ro_overlays = list(discover_workspace_readonly_subpaths(workdir_real))
+                for extra_ro in policy.readonly_subpaths:
+                    if extra_ro and os.path.exists(extra_ro):
+                        extra_real = os.path.realpath(extra_ro)
+                        if extra_real.startswith(workdir_real + os.sep) and extra_real not in ro_overlays:
+                            ro_overlays.append(extra_real)
+                for ro_real in ro_overlays:
+                    if any(_is_same_or_parent_dir(m, ro_real) for m in masked_real):
+                        continue
+                    lines.append(f"(deny file-write* {_sbpl_path_filter(ro_real)})")
         _allow_write(policy.evidence_dir)
         _allow_write(policy.out_file)
         for sp in policy.state_paths:
@@ -3860,8 +4038,14 @@ def execute_job(
     allow_elevated: bool = False,
     sandbox_backend: str | SandboxBackend = "auto",
     state_dir: str | None = None,
+    protect_control_paths: bool | None = None,
 ) -> tuple[str, str, list[dict]]:
     eff_sandbox = resolve_job_sandbox(sandbox, job, allow_elevated=allow_elevated)
+    eff_protect_control = (
+        is_protect_control_paths_enabled()
+        if protect_control_paths is None
+        else bool(protect_control_paths)
+    )
     if eff_sandbox == "unsafe-full":
         resolved_sb: SandboxBackend = DirectSandbox()
     else:
@@ -3929,6 +4113,7 @@ def execute_job(
                 in_dir=in_dir,
                 state_paths=(),
                 masked_paths=masked_paths,
+                protect_control_paths=eff_protect_control,
             )
             wrapped_argv, wrapped_shell, wrapped_cwd, wrapped_env = resolved_sb.wrap(
                 custom_cmd,
@@ -4001,6 +4186,7 @@ def execute_job(
                     out_file=out_file,
                     state_paths=state_paths,
                     masked_paths=masked_paths,
+                    protect_control_paths=eff_protect_control,
                 )
                 wrapped_argv, wrapped_shell, wrapped_cwd, wrapped_env = resolved_sb.wrap(
                     argv,
@@ -4365,6 +4551,7 @@ def run_node_loop(args: argparse.Namespace) -> int:
                     meta_out=meta_out, idle_timeout=args.idle_timeout, codex_tmux=codex_tmux,
                     exec_backend=exec_backend_spec, allow_elevated=allow_elevated,
                     sandbox_backend=os_sandbox_backend, state_dir=state_dir,
+                    protect_control_paths=getattr(args, "protect_control_paths", None),
                 )
             finally:
                 stop_heartbeat.set()
@@ -4471,6 +4658,7 @@ def run_self_check(args: argparse.Namespace) -> int:
                 codex_tmux=codex_tmux,
                 exec_backend=exec_backend_spec,
                 sandbox_backend=resolved_sb,
+                protect_control_paths=getattr(args, "protect_control_paths", None),
             )
             ro_dt = time.monotonic() - t0
             dir_clean = sorted(os.listdir(probe_dir)) == ["probe.txt"]
@@ -4507,6 +4695,7 @@ def run_self_check(args: argparse.Namespace) -> int:
                     codex_tmux=codex_tmux,
                     exec_backend=exec_backend_spec,
                     sandbox_backend=resolved_sb,
+                    protect_control_paths=getattr(args, "protect_control_paths", None),
                 )
                 wr_dt = time.monotonic() - t1
                 wr_ok = wr_status == "completed" and wr_token in wr_out
@@ -4578,6 +4767,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="OS sandbox backend: auto, bwrap, seatbelt, or cli-native (default: auto)",
     )
     p.add_argument(
+        "--no-protect-control-paths",
+        dest="protect_control_paths",
+        action="store_false",
+        default=None,
+        help="Disable read-only overlays on workspace .git/hooks, .git/config, and agent control paths in workspace-write",
+    )
+    p.add_argument(
         "--codex-tmux",
         action="store_true",
         help="Allow Codex workspace-write network access (needed for Linux tmux AF_UNIX sockets; ignored outside workspace-write)",
@@ -4644,6 +4840,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     f"Warning: invalid {NODE_IDLE_TIMEOUT_ENV}: {exc}; using {DEFAULT_IDLE_TIMEOUT}s.",
                     file=sys.stderr,
                 )
+    if parsed.protect_control_paths is None:
+        parsed.protect_control_paths = is_protect_control_paths_enabled()
     if not parsed.self_check and not parsed.hub:
         p.error("the following arguments are required: --hub")
     return parsed
