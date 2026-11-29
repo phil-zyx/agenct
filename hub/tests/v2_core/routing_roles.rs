@@ -941,7 +941,7 @@ async fn dispatch_node_engine_override_does_not_leak_role_model() {
     assert_eq!(st, StatusCode::OK);
 
     let mut polled = Vec::new();
-    for _ in 0..3 {
+    for idx in 0..3 {
         let resp = router
             .clone()
             .oneshot(
@@ -964,6 +964,20 @@ async fn dispatch_node_engine_override_does_not_leak_role_model() {
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         let job = body["job"].clone();
         assert!(!job.is_null());
+        let (st_sub, _) = node_submit_result(
+            &router,
+            &node_token,
+            job["task_id"].as_str().unwrap(),
+            json!({
+                "lease_token": job["lease_token"],
+                "request_id": format!("override-done-{idx}"),
+                "expected_revision": job["task_revision"],
+                "status": "completed",
+                "content": "ok"
+            }),
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK);
         polled.push(job);
     }
 
@@ -1102,4 +1116,312 @@ async fn visual_role_put_api_and_bootstrap_context_stats() {
     assert!(heatmap["total_chats"].as_u64().unwrap() >= 1);
     assert!(heatmap["active_days"].as_u64().unwrap() >= 1);
     assert!(heatmap["streak_days"].as_u64().unwrap() >= 1);
+}
+
+#[tokio::test]
+async fn normal_and_elevated_retry_preserve_agent_role_model_effort_and_role_defaults() {
+    let hub = Hub::open(test_config("https://git.example.com")).unwrap();
+    let (cookie, csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let router = app(hub.clone());
+
+    // Node default_agent is `codex`, while role `reviewer` uses `claude` + model + effort + readonly.
+    let (st, created) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "id": "pc-retry-params",
+            "name": "PC Retry Params",
+            "kind": "pc",
+            "default_agent": "codex",
+            "allowed_agents": ["codex", "claude", "opencode"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{created}");
+    let node_token = created["token"].as_str().unwrap().to_owned();
+    let env_hdr = "kind:pc | os:linux | host:lab | agent:codex | agents:codex,claude,opencode | sandbox:workspace-write | elevated:1";
+    let (st_hb, _) = node_poll_work(&router, &node_token, Some(env_hdr)).await;
+    assert_eq!(st_hb, StatusCode::OK);
+
+    let (st_role, _) = req_json(
+        &router,
+        "PUT",
+        "/api/roles/reviewer",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "description": "Strict code reviewer",
+            "agent": "claude",
+            "model": "claude-opus-4-6",
+            "effort": "high",
+            "sandbox": "readonly",
+            "prompt": "Read-only review"
+        })),
+    )
+    .await;
+    assert_eq!(st_role, StatusCode::OK);
+
+    // 1. Dispatch with --role reviewer -> fail -> normal retry (`assign_node`) must preserve
+    // agent="claude" (not clobber to node default "codex"), role, model, effort, and sandbox.
+    let (st_chat, chat) = req_json(
+        &router,
+        "POST",
+        "/api/chat",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"message": "/node --role reviewer audit auth changes"})),
+    )
+    .await;
+    assert_eq!(st_chat, StatusCode::OK, "{chat}");
+    let task_id = chat["tasks"][0]["task_id"].as_str().unwrap().to_owned();
+
+    let (st_w1, w1) = node_poll_work(&router, &node_token, Some(env_hdr)).await;
+    assert_eq!(st_w1, StatusCode::OK);
+    assert_eq!(w1["job"]["agent"], "claude");
+    assert_eq!(w1["job"]["role"], "reviewer");
+    assert_eq!(w1["job"]["model"], "claude-opus-4-6");
+    assert_eq!(w1["job"]["effort"], "high");
+    assert_eq!(w1["job"]["sandbox"], "readonly");
+
+    let (st_f1, _) = node_submit_result(
+        &router,
+        &node_token,
+        &task_id,
+        json!({
+            "lease_token": w1["job"]["lease_token"],
+            "request_id": "retry-params-fail-1",
+            "expected_revision": w1["job"]["task_revision"],
+            "status": "failed",
+            "content": "transient timeout"
+        }),
+    )
+    .await;
+    assert_eq!(st_f1, StatusCode::OK);
+
+    let (st_r1, _) = req_json(
+        &router,
+        "POST",
+        &format!("/api/tasks/{task_id}/action"),
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"action": "assign_node"})),
+    )
+    .await;
+    assert_eq!(st_r1, StatusCode::OK);
+
+    let (st_w2, w2) = node_poll_work(&router, &node_token, Some(env_hdr)).await;
+    assert_eq!(st_w2, StatusCode::OK);
+    assert_eq!(w2["job"]["task_id"], task_id);
+    assert_eq!(w2["job"]["agent"], "claude");
+    assert_eq!(w2["job"]["role"], "reviewer");
+    assert_eq!(w2["job"]["model"], "claude-opus-4-6");
+    assert_eq!(w2["job"]["effort"], "high");
+    assert_eq!(w2["job"]["sandbox"], "readonly");
+
+    // 2. Fail again -> `retry_elevated` keeps agent/role/model/effort with sandbox="elevated",
+    // then a subsequent normal `assign_node` resets sandbox back to role's "readonly".
+    let (st_f2, _) = node_submit_result(
+        &router,
+        &node_token,
+        &task_id,
+        json!({
+            "lease_token": w2["job"]["lease_token"],
+            "request_id": "retry-params-fail-2",
+            "expected_revision": w2["job"]["task_revision"],
+            "status": "failed",
+            "content": "blocked by sandbox"
+        }),
+    )
+    .await;
+    assert_eq!(st_f2, StatusCode::OK);
+
+    let (st_elev, _) = req_json(
+        &router,
+        "POST",
+        &format!("/api/tasks/{task_id}/action"),
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"action": "retry_elevated"})),
+    )
+    .await;
+    assert_eq!(st_elev, StatusCode::OK);
+
+    let (st_w3, w3) = node_poll_work(&router, &node_token, Some(env_hdr)).await;
+    assert_eq!(st_w3, StatusCode::OK);
+    assert_eq!(w3["job"]["agent"], "claude");
+    assert_eq!(w3["job"]["role"], "reviewer");
+    assert_eq!(w3["job"]["model"], "claude-opus-4-6");
+    assert_eq!(w3["job"]["effort"], "high");
+    assert_eq!(w3["job"]["sandbox"], "elevated");
+
+    let (st_f3, _) = node_submit_result(
+        &router,
+        &node_token,
+        &task_id,
+        json!({
+            "lease_token": w3["job"]["lease_token"],
+            "request_id": "retry-params-fail-3",
+            "expected_revision": w3["job"]["task_revision"],
+            "status": "failed",
+            "content": "failed again"
+        }),
+    )
+    .await;
+    assert_eq!(st_f3, StatusCode::OK);
+
+    let (st_r3, _) = req_json(
+        &router,
+        "POST",
+        &format!("/api/tasks/{task_id}/action"),
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"action": "assign_node"})),
+    )
+    .await;
+    assert_eq!(st_r3, StatusCode::OK);
+
+    let (st_w4, w4) = node_poll_work(&router, &node_token, Some(env_hdr)).await;
+    assert_eq!(st_w4, StatusCode::OK);
+    assert_eq!(w4["job"]["agent"], "claude");
+    assert_eq!(w4["job"]["role"], "reviewer");
+    assert_eq!(w4["job"]["model"], "claude-opus-4-6");
+    assert_eq!(w4["job"]["effort"], "high");
+    assert_eq!(w4["job"]["sandbox"], "readonly");
+
+    let (st_ok4, _) = node_submit_result(
+        &router,
+        &node_token,
+        &task_id,
+        json!({
+            "lease_token": w4["job"]["lease_token"],
+            "request_id": "retry-params-ok-4",
+            "expected_revision": w4["job"]["task_revision"],
+            "status": "completed",
+            "content": "done"
+        }),
+    )
+    .await;
+    assert_eq!(st_ok4, StatusCode::OK);
+
+    // 3. A failed task whose node_jobs row only stored `role` (empty agent/model/effort/sandbox)
+    // inherits the role's configured engine/model/effort/sandbox on retry.
+    let role_only_tid = hub
+        .db
+        .write(|conn| {
+            let (tid, _) = agenct_hub::nodes::create_task_and_enqueue_with_options_sync(
+                conn,
+                "u-alice",
+                "u-alice",
+                "pc-retry-params",
+                "role-backfill",
+                "inspect diff",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    role: "reviewer",
+                    ..Default::default()
+                },
+            )?;
+            conn.execute("UPDATE tasks SET status='failed' WHERE id=?1", [&tid])?;
+            conn.execute(
+                "UPDATE node_jobs SET status='failed' WHERE task_id=?1",
+                [&tid],
+            )?;
+            Ok(tid)
+        })
+        .await
+        .unwrap();
+
+    let (st_rb, _) = req_json(
+        &router,
+        "POST",
+        &format!("/api/tasks/{role_only_tid}/action"),
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"action": "assign_node"})),
+    )
+    .await;
+    assert_eq!(st_rb, StatusCode::OK);
+
+    let (st_wb, wb) = node_poll_work(&router, &node_token, Some(env_hdr)).await;
+    assert_eq!(st_wb, StatusCode::OK);
+    assert_eq!(wb["job"]["task_id"], role_only_tid);
+    assert_eq!(wb["job"]["agent"], "claude");
+    assert_eq!(wb["job"]["role"], "reviewer");
+    assert_eq!(wb["job"]["model"], "claude-opus-4-6");
+    assert_eq!(wb["job"]["effort"], "high");
+    assert_eq!(wb["job"]["sandbox"], "readonly");
+
+    let (st_okb, _) = node_submit_result(
+        &router,
+        &node_token,
+        &role_only_tid,
+        json!({
+            "lease_token": wb["job"]["lease_token"],
+            "request_id": "retry-role-backfill-ok",
+            "expected_revision": wb["job"]["task_revision"],
+            "status": "completed",
+            "content": "done"
+        }),
+    )
+    .await;
+    assert_eq!(st_okb, StatusCode::OK);
+
+    // 4. Engine override (--role reviewer --agent opencode) keeps opencode + reviewer on retry
+    // without leaking reviewer's claude model/effort.
+    let (st_ov, chat_ov) = req_json(
+        &router,
+        "POST",
+        "/api/chat",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"message": "/node --role reviewer --agent opencode check logs"})),
+    )
+    .await;
+    assert_eq!(st_ov, StatusCode::OK, "{chat_ov}");
+    let ov_tid = chat_ov["tasks"][0]["task_id"].as_str().unwrap().to_owned();
+
+    let (st_wo1, wo1) = node_poll_work(&router, &node_token, Some(env_hdr)).await;
+    assert_eq!(st_wo1, StatusCode::OK);
+    assert_eq!(wo1["job"]["agent"], "opencode");
+    assert_eq!(wo1["job"]["role"], "reviewer");
+    assert!(wo1["job"]["model"].is_null());
+    assert!(wo1["job"]["effort"].is_null());
+
+    let (st_fo1, _) = node_submit_result(
+        &router,
+        &node_token,
+        &ov_tid,
+        json!({
+            "lease_token": wo1["job"]["lease_token"],
+            "request_id": "retry-ov-fail",
+            "expected_revision": wo1["job"]["task_revision"],
+            "status": "failed",
+            "content": "transient error"
+        }),
+    )
+    .await;
+    assert_eq!(st_fo1, StatusCode::OK);
+
+    let (st_ro, _) = req_json(
+        &router,
+        "POST",
+        &format!("/api/tasks/{ov_tid}/action"),
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"action": "assign_node"})),
+    )
+    .await;
+    assert_eq!(st_ro, StatusCode::OK);
+
+    let (st_wo2, wo2) = node_poll_work(&router, &node_token, Some(env_hdr)).await;
+    assert_eq!(st_wo2, StatusCode::OK);
+    assert_eq!(wo2["job"]["task_id"], ov_tid);
+    assert_eq!(wo2["job"]["agent"], "opencode");
+    assert_eq!(wo2["job"]["role"], "reviewer");
+    assert!(wo2["job"]["model"].is_null());
+    assert!(wo2["job"]["effort"].is_null());
+    assert_eq!(wo2["job"]["sandbox"], "readonly");
 }

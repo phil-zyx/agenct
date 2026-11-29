@@ -13,7 +13,7 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -1249,7 +1249,7 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
     let (claimed, failed_tasks) = hub
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let node_cfg: Option<(String, String)> = tx
                 .query_row(
                     "SELECT default_agent, capabilities FROM nodes WHERE user_id = ?1 AND id = ?2",
@@ -1264,6 +1264,21 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
             let mut failed_tasks = automation::revoke_disallowed_jobs_sync(&tx, &uid, &perms)?;
             let now = now_unix();
             failed_tasks.extend(reap_expired_leases_sync(&tx, Some((&uid, Some(&nid))), now)?);
+            // Node-scoped serial execution guard: do not hand out another lease while this node
+            // already holds an active unexpired lease.
+            let has_active_lease: bool = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM node_jobs
+                     WHERE user_id = ?1 AND node_id = ?2
+                       AND status = 'running' AND lease_until > ?3
+                 )",
+                params![uid, nid, now],
+                |r| r.get(0),
+            )?;
+            if has_active_lease {
+                tx.commit()?;
+                return Ok((None, failed_tasks));
+            }
             struct PendingJob {
                 task_id: String,
                 task_revision: i64,
@@ -1362,13 +1377,31 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
             };
             let lease_token = random_token();
             let lease_until = now + LEASE_TTL_SECS;
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE node_jobs
                  SET status='running', lease_hash=?2, lease_until=?3, submission_hash=NULL,
                      stage='Claimed by node', updated_at=?4
-                 WHERE task_id = ?1",
-                params![task_id, sha256_hex(&lease_token), lease_until, now],
+                 WHERE task_id = ?1 AND user_id = ?5 AND node_id = ?6
+                   AND status = 'queued' AND task_revision = ?7
+                   AND NOT EXISTS(
+                       SELECT 1 FROM node_jobs active
+                       WHERE active.user_id = ?5 AND active.node_id = ?6
+                         AND active.status = 'running' AND active.lease_until > ?4
+                   )",
+                params![
+                    task_id,
+                    sha256_hex(&lease_token),
+                    lease_until,
+                    now,
+                    uid,
+                    nid,
+                    task_revision
+                ],
             )?;
+            if changed != 1 {
+                tx.commit()?;
+                return Ok((None, failed_tasks));
+            }
             tx.commit()?;
             let opt_non_empty = |s: String| {
                 let t = s.trim();
@@ -1893,7 +1926,8 @@ pub async fn submit_result(
             let model_trim = job_model.trim();
             tx.execute(
                 "UPDATE node_jobs
-                 SET status = ?2, submission_hash = ?3, stage = ?4, updated_at = ?5
+                 SET status = ?2, lease_hash = NULL, lease_until = NULL,
+                     submission_hash = ?3, stage = ?4, updated_at = ?5
                  WHERE task_id = ?1",
                 params![tid, job_status, submission_hash, final_status, now],
             )?;
@@ -2063,6 +2097,7 @@ pub async fn submit_result(
         .await?;
 
     if !already_submitted {
+        hub.node_waiters.notify(&user_id, &node_id);
         let mut task_event = json!({
             "task_id": task_id,
             "status": final_status,
@@ -2143,7 +2178,7 @@ pub async fn submit_result(
 pub async fn cancel_task(hub: &Hub, user: &User, task_id: &str) -> Result<Json<Value>> {
     let uid = user.id.clone();
     let tid = task_id.to_owned();
-    let (owner_id, requester_id) = hub
+    let (owner_id, requester_id, released_node_id) = hub
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
@@ -2159,6 +2194,13 @@ pub async fn cancel_task(hub: &Hub, user: &User, task_id: &str) -> Result<Json<V
             let Some((owner_id, requester_id)) = parties else {
                 return Err(denied());
             };
+            let released_node_id: Option<String> = tx
+                .query_row(
+                    "SELECT node_id FROM node_jobs WHERE task_id=?1 AND status IN ('queued','running')",
+                    params![tid],
+                    |r| r.get(0),
+                )
+                .optional()?;
             tx.execute(
                 "UPDATE tasks SET status='canceled', revision=revision+1, updated_at=?2
                  WHERE id=?1",
@@ -2170,9 +2212,12 @@ pub async fn cancel_task(hub: &Hub, user: &User, task_id: &str) -> Result<Json<V
                 params![tid, now],
             )?;
             tx.commit()?;
-            Ok((owner_id, requester_id))
+            Ok((owner_id, requester_id, released_node_id))
         })
         .await?;
+    if let Some(nid) = released_node_id {
+        hub.node_waiters.notify(&owner_id, &nid);
+    }
     hub.events.emit(
         &owner_id,
         "task",

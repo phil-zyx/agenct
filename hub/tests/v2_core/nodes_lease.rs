@@ -1117,8 +1117,10 @@ async fn subtask_claim_fifo_and_concurrent_single_owner_mutex() {
     let lease_t1 = claimed[0]["lease_token"].as_str().unwrap().to_owned();
     let rev_t1 = claimed[0]["task_revision"].as_i64().unwrap();
 
-    // Enqueue two more tasks on node-a with explicit updated_at ordering to verify FIFO claim
-    // while t1 is running and ensure pending / stale-revision rows are never claimed.
+    // Enqueue two more tasks on node-a with explicit updated_at ordering to verify:
+    // 1) while t1 holds an active lease, node-a cannot claim overlapping work;
+    // 2) once each running task finishes, node-a claims queued work in FIFO order and skips
+    //    pending / stale-revision rows.
     let (t2_early, t2_late) = hub
         .db
         .write(|conn| {
@@ -1153,18 +1155,13 @@ async fn subtask_claim_fifo_and_concurrent_single_owner_mutex() {
         .await
         .unwrap();
 
-    let (st_e, we) = node_poll_work(&router, &token_a, None).await;
-    assert_eq!(st_e, StatusCode::OK);
-    assert_eq!(we["job"]["task_id"], t2_early);
-
-    let (st_l, wl) = node_poll_work(&router, &token_a, None).await;
-    assert_eq!(st_l, StatusCode::OK);
-    assert_eq!(wl["job"]["task_id"], t2_late);
-
-    // Queue is now exhausted; pending & stale-revision jobs remain unclaimable.
-    let (st_none, w_none) = node_poll_work(&router, &token_a, None).await;
-    assert_eq!(st_none, StatusCode::OK);
-    assert!(w_none["job"].is_null());
+    // While t1 is actively leased on node-a, polling must not hand out t2_early concurrently.
+    let (st_blocked, w_blocked) = node_poll_work(&router, &token_a, None).await;
+    assert_eq!(st_blocked, StatusCode::OK);
+    assert!(
+        w_blocked["job"].is_null(),
+        "node-a must not claim a second job while t1 lease is active: {w_blocked}"
+    );
 
     // Terminal submit_result boundaries: first completion succeeds, identical request_id replays
     // idempotently, and a different submission after terminal state is rejected with 409.
@@ -1214,6 +1211,48 @@ async fn subtask_claim_fifo_and_concurrent_single_owner_mutex() {
     )
     .await;
     assert_eq!(st_dup, StatusCode::CONFLICT);
+
+    // Now that t1 is completed, node-a claims t2_early first (FIFO), then t2_late after t2_early finishes.
+    let (st_e, we) = node_poll_work(&router, &token_a, None).await;
+    assert_eq!(st_e, StatusCode::OK);
+    assert_eq!(we["job"]["task_id"], t2_early);
+    let (st_e_done, _) = node_submit_result(
+        &router,
+        &token_a,
+        &t2_early,
+        json!({
+            "lease_token": we["job"]["lease_token"],
+            "request_id": "req-t2-early-done",
+            "expected_revision": we["job"]["task_revision"],
+            "status": "completed",
+            "content": "early done"
+        }),
+    )
+    .await;
+    assert_eq!(st_e_done, StatusCode::OK);
+
+    let (st_l, wl) = node_poll_work(&router, &token_a, None).await;
+    assert_eq!(st_l, StatusCode::OK);
+    assert_eq!(wl["job"]["task_id"], t2_late);
+    let (st_l_done, _) = node_submit_result(
+        &router,
+        &token_a,
+        &t2_late,
+        json!({
+            "lease_token": wl["job"]["lease_token"],
+            "request_id": "req-t2-late-done",
+            "expected_revision": wl["job"]["task_revision"],
+            "status": "completed",
+            "content": "late done"
+        }),
+    )
+    .await;
+    assert_eq!(st_l_done, StatusCode::OK);
+
+    // Queue is now exhausted; pending & stale-revision jobs remain unclaimable.
+    let (st_none, w_none) = node_poll_work(&router, &token_a, None).await;
+    assert_eq!(st_none, StatusCode::OK);
+    assert!(w_none["job"].is_null());
 }
 
 #[tokio::test]
@@ -1414,4 +1453,165 @@ async fn node_heartbeat_online_window_and_lease_timeout_reaping() {
     assert_eq!(t_rev, rev + 1);
     assert_eq!(j_status, "failed");
     assert_eq!(j_stage, "lease_expired");
+}
+
+#[tokio::test]
+async fn same_node_concurrent_claim_mutex_prevents_duplicate_and_overlapping_leases() {
+    let hub = Hub::open(test_config("https://git.example.com")).unwrap();
+    let (cookie, csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let router = app(hub.clone());
+
+    let (st_a, na) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"id": "mutex-a", "name": "Mutex A", "kind": "pc"})),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::OK);
+    let token_a = na["token"].as_str().unwrap().to_owned();
+
+    let (st_b, nb) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"id": "mutex-b", "name": "Mutex B", "kind": "pc"})),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::OK);
+    let token_b = nb["token"].as_str().unwrap().to_owned();
+
+    // Queue three tasks on mutex-a (ordered by updated_at) and one task on mutex-b.
+    let (t1, t2, t3, tb1) = hub
+        .db
+        .write(|conn| {
+            let (t1, _) = agenct_hub::nodes::create_task_and_enqueue_sync(
+                conn, "u-alice", "u-alice", "mutex-a", "job-1", "run 1", "manual",
+            )?;
+            let (t2, _) = agenct_hub::nodes::create_task_and_enqueue_sync(
+                conn, "u-alice", "u-alice", "mutex-a", "job-2", "run 2", "manual",
+            )?;
+            let (t3, _) = agenct_hub::nodes::create_task_and_enqueue_sync(
+                conn, "u-alice", "u-alice", "mutex-a", "job-3", "run 3", "manual",
+            )?;
+            let (tb1, _) = agenct_hub::nodes::create_task_and_enqueue_sync(
+                conn, "u-alice", "u-alice", "mutex-b", "job-b1", "run b1", "manual",
+            )?;
+            conn.execute(
+                "UPDATE node_jobs SET updated_at = 100 WHERE task_id = ?1",
+                [&t1],
+            )?;
+            conn.execute(
+                "UPDATE node_jobs SET updated_at = 200 WHERE task_id = ?1",
+                [&t2],
+            )?;
+            conn.execute(
+                "UPDATE node_jobs SET updated_at = 300 WHERE task_id = ?1",
+                [&t3],
+            )?;
+            Ok((t1, t2, t3, tb1))
+        })
+        .await
+        .unwrap();
+
+    // 1. Six concurrent polls on mutex-a race against 3 queued tasks:
+    // strictly ONE poll acquires t1, and ZERO overlapping leases are handed out.
+    let futs: Vec<_> = (0..6)
+        .map(|_| node_poll_work(&router, &token_a, None))
+        .collect();
+    let results = futures_util::future::join_all(futs).await;
+    let mut winners = Vec::new();
+    for (st, body) in results {
+        assert_eq!(st, StatusCode::OK);
+        if !body["job"].is_null() {
+            winners.push(body["job"].clone());
+        }
+    }
+    assert_eq!(
+        winners.len(),
+        1,
+        "exactly one concurrent poll on mutex-a may hold an active lease, got: {winners:?}"
+    );
+    let job1 = &winners[0];
+    assert_eq!(job1["task_id"], t1);
+
+    // 2. Another node (mutex-b) is unaffected and claims its own job concurrently.
+    let (st_b_poll, wb) = node_poll_work(&router, &token_b, None).await;
+    assert_eq!(st_b_poll, StatusCode::OK);
+    assert_eq!(wb["job"]["task_id"], tb1);
+
+    // 3. A waiting long-poll on mutex-a stays blocked while t1 is running, then wakes
+    // immediately when t1 submits completion and claims t2.
+    let poll_router = router.clone();
+    let poll_tok = token_a.clone();
+    let waiter = tokio::spawn(async move {
+        let resp = poll_router
+            .oneshot(
+                Request::builder()
+                    .uri("/node/v1/work?wait=5")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .header(header::AUTHORIZATION, format!("Bearer {poll_tok}"))
+                    .header("x-agenct-node-protocol", "2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap()
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        !waiter.is_finished(),
+        "long-poll must not claim t2 while t1 still holds an active lease"
+    );
+
+    let (st_done1, _) = node_submit_result(
+        &router,
+        &token_a,
+        &t1,
+        json!({
+            "lease_token": job1["lease_token"],
+            "request_id": "mutex-t1-done",
+            "expected_revision": job1["task_revision"],
+            "status": "completed",
+            "content": "t1 ok"
+        }),
+    )
+    .await;
+    assert_eq!(st_done1, StatusCode::OK);
+
+    let w2 = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        .await
+        .expect("long-poll should wake immediately after t1 completion")
+        .unwrap();
+    assert_eq!(w2["job"]["task_id"], t2);
+
+    // 4. While t2 is running, another immediate poll returns null; once t2's lease expires,
+    // polling reaps t2 and immediately unblocks t3.
+    let (st_busy, w_busy) = node_poll_work(&router, &token_a, None).await;
+    assert_eq!(st_busy, StatusCode::OK);
+    assert!(w_busy["job"].is_null());
+
+    let t2_exp = t2.clone();
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE node_jobs SET lease_until = 1 WHERE task_id = ?1",
+                [&t2_exp],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let (st_w3, w3) = node_poll_work(&router, &token_a, None).await;
+    assert_eq!(st_w3, StatusCode::OK);
+    assert_eq!(w3["job"]["task_id"], t3);
 }

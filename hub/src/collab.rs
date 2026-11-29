@@ -160,6 +160,114 @@ pub fn approval_code_hash(user_id: &str, code: &str) -> String {
     sha256_hex(&format!("{user_id}:{}", code.trim().to_ascii_uppercase()))
 }
 
+struct RetryDispatchParams {
+    node: nodes::NodeView,
+    agent: String,
+    role: String,
+    model: String,
+    effort: String,
+    sandbox: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_retry_dispatch_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    uid: &str,
+    instruction: &str,
+    wanted_node: Option<&str>,
+    existing_node_id: Option<&str>,
+    existing_agent: &str,
+    existing_role: &str,
+    existing_model: &str,
+    existing_effort: &str,
+    existing_sandbox: &str,
+    elevated: bool,
+) -> Result<RetryDispatchParams> {
+    let opt_trim = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    };
+    let role_name = existing_role.trim().to_owned();
+    let role_cfg = if !role_name.is_empty() {
+        crate::brain::get_role_sync(tx, uid, &role_name)?
+    } else {
+        None
+    };
+
+    let explicit_agent = opt_trim(existing_agent);
+    let role_agent = role_cfg.as_ref().and_then(|r| opt_trim(&r.agent));
+    let agent_overridden = matches!(
+        (explicit_agent.as_deref(), role_agent.as_deref()),
+        (Some(exp), Some(ra)) if !exp.eq_ignore_ascii_case(ra)
+    );
+    let requested_agent = explicit_agent.or(role_agent);
+
+    let model = opt_trim(existing_model).unwrap_or_else(|| {
+        if agent_overridden {
+            String::new()
+        } else {
+            role_cfg
+                .as_ref()
+                .map(|r| r.model.trim().to_owned())
+                .unwrap_or_default()
+        }
+    });
+    let effort = opt_trim(existing_effort).unwrap_or_else(|| {
+        if agent_overridden {
+            String::new()
+        } else {
+            role_cfg
+                .as_ref()
+                .map(|r| r.effort.trim().to_owned())
+                .unwrap_or_default()
+        }
+    });
+    let sandbox = if elevated {
+        "elevated".to_owned()
+    } else {
+        let existing_sb = existing_sandbox.trim();
+        if !existing_sb.is_empty() && !existing_sb.eq_ignore_ascii_case("elevated") {
+            existing_sb.to_owned()
+        } else {
+            role_cfg
+                .as_ref()
+                .map(|r| r.sandbox.trim().to_owned())
+                .unwrap_or_default()
+        }
+    };
+
+    let target_node = wanted_node
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| existing_node_id.map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            role_cfg
+                .as_ref()
+                .map(|r| r.node_id.trim())
+                .filter(|s| !s.is_empty())
+        });
+    let node = nodes::pick_node_for_task_with_agent_sync(
+        tx,
+        uid,
+        target_node,
+        false,
+        Some(instruction),
+        requested_agent.as_deref(),
+    )?
+    .ok_or_else(|| invalid("no registered node available"))?;
+
+    let agent = requested_agent.unwrap_or_else(|| node.default_agent.clone());
+
+    Ok(RetryDispatchParams {
+        node,
+        agent,
+        role: role_name,
+        model,
+        effort,
+        sandbox,
+    })
+}
+
 fn elevate_task_in_tx(
     tx: &rusqlite::Transaction<'_>,
     uid: &str,
@@ -180,12 +288,13 @@ fn elevate_task_in_tx(
         existing_role: String,
         existing_model: String,
         existing_effort: String,
+        existing_sandbox: String,
     }
     let task: Option<RetryTaskRow> = tx
         .query_row(
             "SELECT t.requester_id, t.status, t.revision, t.title, t.instruction, t.thread_id,
                     j.node_id, COALESCE(j.agent, ''), COALESCE(j.role, ''),
-                    COALESCE(j.model, ''), COALESCE(j.effort, '')
+                    COALESCE(j.model, ''), COALESCE(j.effort, ''), COALESCE(j.sandbox, '')
              FROM tasks t
              LEFT JOIN node_jobs j ON j.task_id = t.id
              WHERE t.id = ?1 AND t.owner_id = ?2",
@@ -203,6 +312,7 @@ fn elevate_task_in_tx(
                     existing_role: r.get(8)?,
                     existing_model: r.get(9)?,
                     existing_effort: r.get(10)?,
+                    existing_sandbox: r.get(11)?,
                 })
             },
         )
@@ -218,10 +328,21 @@ fn elevate_task_in_tx(
             "running or canceled tasks cannot use elevated retry",
         ));
     }
-    let target_node = wanted_node.or(row.existing_node_id.as_deref());
-    let node = nodes::pick_node_for_task_sync(tx, uid, target_node, false, Some(&row.instruction))?
-        .ok_or_else(|| invalid("no registered node available"))?;
-    let supports_elevated = node
+    let resolved = resolve_retry_dispatch_in_tx(
+        tx,
+        uid,
+        &row.instruction,
+        wanted_node,
+        row.existing_node_id.as_deref(),
+        &row.existing_agent,
+        &row.existing_role,
+        &row.existing_model,
+        &row.existing_effort,
+        &row.existing_sandbox,
+        true,
+    )?;
+    let supports_elevated = resolved
+        .node
         .capabilities
         .split('|')
         .any(|seg| seg.trim().eq_ignore_ascii_case("elevated:1"));
@@ -230,11 +351,6 @@ fn elevate_task_in_tx(
             "目标节点未开启单次放行支持（请在节点启动参数中加入 --allow-elevated）",
         ));
     }
-    let agent = if row.existing_agent.trim().is_empty() {
-        node.default_agent.clone()
-    } else {
-        row.existing_agent
-    };
     let next_rev = row.revision + 1;
     tx.execute(
         "UPDATE tasks
@@ -246,14 +362,14 @@ fn elevate_task_in_tx(
         "INSERT INTO node_jobs(
             task_id, user_id, node_id, agent, role, model, effort, sandbox,
             task_revision, authorization, status, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'elevated', ?8, 'manual', 'queued', ?9)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'manual', 'queued', ?10)
          ON CONFLICT(task_id) DO UPDATE SET
            node_id = excluded.node_id,
            agent = excluded.agent,
            role = excluded.role,
            model = excluded.model,
            effort = excluded.effort,
-           sandbox = 'elevated',
+           sandbox = excluded.sandbox,
            task_revision = excluded.task_revision,
            authorization = 'manual',
            status = 'queued',
@@ -265,11 +381,12 @@ fn elevate_task_in_tx(
         params![
             tid,
             uid,
-            node.id,
-            agent,
-            row.existing_role,
-            row.existing_model,
-            row.existing_effort,
+            resolved.node.id,
+            resolved.agent,
+            resolved.role,
+            resolved.model,
+            resolved.effort,
+            resolved.sandbox,
             next_rev,
             now
         ],
@@ -284,12 +401,12 @@ fn elevate_task_in_tx(
         "task_elevate",
         "queued",
         &row.title,
-        &format!("node={} 单次放行重试 ({source})", node.name),
+        &format!("node={} 单次放行重试 ({source})", resolved.node.name),
     )?;
     Ok(ElevatedTaskOutcome {
         task_id: tid.to_owned(),
-        node_id: node.id,
-        node_name: node.name,
+        node_id: resolved.node.id,
+        node_name: resolved.node.name,
         title: row.title,
         thread_id: row.thread_id,
     })
@@ -490,45 +607,101 @@ pub async fn task_action(
                 .db
                 .write(move |conn| {
                     let tx = conn.transaction()?;
-                    let task: Option<(String, i64, String)> = tx
+                    struct AssignTaskRow {
+                        status: String,
+                        revision: i64,
+                        instruction: String,
+                        existing_node_id: Option<String>,
+                        existing_agent: String,
+                        existing_role: String,
+                        existing_model: String,
+                        existing_effort: String,
+                        existing_sandbox: String,
+                    }
+                    let task: Option<AssignTaskRow> = tx
                         .query_row(
-                            "SELECT status, revision, instruction FROM tasks WHERE id = ?1 AND owner_id = ?2",
+                            "SELECT t.status, t.revision, t.instruction,
+                                    j.node_id, COALESCE(j.agent, ''), COALESCE(j.role, ''),
+                                    COALESCE(j.model, ''), COALESCE(j.effort, ''), COALESCE(j.sandbox, '')
+                             FROM tasks t
+                             LEFT JOIN node_jobs j ON j.task_id = t.id
+                             WHERE t.id = ?1 AND t.owner_id = ?2",
                             params![tid, uid],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            |r| {
+                                Ok(AssignTaskRow {
+                                    status: r.get(0)?,
+                                    revision: r.get(1)?,
+                                    instruction: r.get(2)?,
+                                    existing_node_id: r.get(3)?,
+                                    existing_agent: r.get(4)?,
+                                    existing_role: r.get(5)?,
+                                    existing_model: r.get(6)?,
+                                    existing_effort: r.get(7)?,
+                                    existing_sandbox: r.get(8)?,
+                                })
+                            },
                         )
                         .optional()?;
-                    let Some((status, rev, instruction)) = task else {
+                    let Some(row) = task else {
                         return Err(denied());
                     };
-                    if !matches!(status.as_str(), "pending" | "failed") {
+                    if !matches!(row.status.as_str(), "pending" | "failed") {
                         return Err(invalid("task cannot be assigned in current status"));
                     }
-                    let node = nodes::pick_node_for_task_sync(
+                    let resolved = resolve_retry_dispatch_in_tx(
                         &tx,
                         &uid,
+                        &row.instruction,
                         wanted_node.as_deref(),
+                        row.existing_node_id.as_deref(),
+                        &row.existing_agent,
+                        &row.existing_role,
+                        &row.existing_model,
+                        &row.existing_effort,
+                        &row.existing_sandbox,
                         false,
-                        Some(&instruction),
-                    )?
-                    .ok_or_else(|| invalid("no registered node available"))?;
+                    )?;
                     let now = now_unix();
-                    let next_rev = rev + 1;
+                    let next_rev = row.revision + 1;
                     tx.execute(
                         "UPDATE tasks SET status='running', blocked_reason='', revision=?2, updated_at=?3 WHERE id=?1",
                         params![tid, next_rev, now],
                     )?;
                     tx.execute(
-                        "INSERT INTO node_jobs(task_id, user_id, node_id, agent, task_revision, authorization, status, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 'manual', 'queued', ?6)
+                        "INSERT INTO node_jobs(
+                            task_id, user_id, node_id, agent, role, model, effort, sandbox,
+                            task_revision, authorization, status, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'manual', 'queued', ?10)
                          ON CONFLICT(task_id) DO UPDATE SET
-                           node_id=excluded.node_id, agent=excluded.agent, sandbox='', task_revision=excluded.task_revision,
-                           authorization='manual', status='queued',
-                           lease_hash=NULL, lease_until=NULL, submission_hash=NULL,
-                           stage='Queued', updated_at=excluded.updated_at",
-                        params![tid, uid, node.id, node.default_agent, next_rev, now],
+                           node_id = excluded.node_id,
+                           agent = excluded.agent,
+                           role = excluded.role,
+                           model = excluded.model,
+                           effort = excluded.effort,
+                           sandbox = excluded.sandbox,
+                           task_revision = excluded.task_revision,
+                           authorization = 'manual',
+                           status = 'queued',
+                           lease_hash = NULL,
+                           lease_until = NULL,
+                           submission_hash = NULL,
+                           stage = 'Queued',
+                           updated_at = excluded.updated_at",
+                        params![
+                            tid,
+                            uid,
+                            resolved.node.id,
+                            resolved.agent,
+                            resolved.role,
+                            resolved.model,
+                            resolved.effort,
+                            resolved.sandbox,
+                            next_rev,
+                            now
+                        ],
                     )?;
                     tx.commit()?;
-                    Ok(node.id)
+                    Ok(resolved.node.id)
                 })
                 .await?;
             hub.node_waiters.notify(&user.id, &node_id);
@@ -561,7 +734,7 @@ pub async fn task_action(
                 .ok_or_else(|| invalid("delivery result cannot be empty"))?;
             let clean = truncate_bytes(body, 16_000);
             let clean_db = clean.clone();
-            let requester_id = hub
+            let (requester_id, released_node_id) = hub
                 .db
                 .write(move |conn| {
                     let tx = conn.transaction()?;
@@ -578,6 +751,13 @@ pub async fn task_action(
                     if status == "canceled" {
                         return Err(invalid("canceled task cannot be delivered"));
                     }
+                    let released_node_id: Option<String> = tx
+                        .query_row(
+                            "SELECT node_id FROM node_jobs WHERE task_id = ?1 AND status IN ('queued','running')",
+                            params![tid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
                     let now = now_unix();
                     tx.execute(
                         "UPDATE tasks SET status='done', result=?2, revision=revision+1, updated_at=?3
@@ -599,9 +779,12 @@ pub async fn task_action(
                     }
                     record_audit(&tx, &uid, "task_deliver", "ok", &title, &truncate_bytes(&clean_db, 200))?;
                     tx.commit()?;
-                    Ok(req_id)
+                    Ok((req_id, released_node_id))
                 })
                 .await?;
+            if let Some(nid) = released_node_id {
+                hub.node_waiters.notify(&user.id, &nid);
+            }
             if requester_id != user.id {
                 attachments::grant_in_text(&hub, &user.id, &requester_id, &clean).await?;
                 hub.events
