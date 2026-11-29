@@ -101,7 +101,7 @@ in_progress (执行中 —— 单工作区串行，全局同时只允许 1 项)
 - **工作量**: `M`
 - **依赖**: 无
 - **验收命令**: `cargo fmt --manifest-path hub/Cargo.toml -- --check && cargo clippy --manifest-path hub/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path hub/Cargo.toml`
-- **状态**: `candidate`
+- **状态**: `done`（`in_progress→done`，基线 `3c0a15f`：拆分为 `integrations/im/{mod,runtime,config,webhook,wecom,dingtalk}.rs` 并新增 7 项子模块单测；6 道门禁全绿：fmt 0.30s / clippy 6.09s / cargo test 20.08s [37+46] / py unittest 6.45s [53] / py_compile 0.07s / npm check 0.34s）
 
 ### RF-005: 拆解 node/agenct-node.py 并明确单文件分发兼容策略
 - **ID**: `RF-005`
