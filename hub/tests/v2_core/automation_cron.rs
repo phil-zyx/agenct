@@ -690,3 +690,55 @@ async fn task_retry_revision_counter_and_state_guards() {
     .await;
     assert_eq!(st_done_retry, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn long_multiline_cron_preserves_full_instruction_and_clean_node_title() {
+    let hub = Hub::open(test_config("https://git.example.com")).unwrap();
+    let (cookie, csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let router = app(hub.clone());
+
+    let (st_node, created) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"id": "homelab", "name": "HomeLab", "kind": "pc"})),
+    )
+    .await;
+    assert_eq!(st_node, StatusCode::OK);
+    let node_token = created["token"].as_str().unwrap().to_owned();
+
+    // Instructions exceeding 8,000 bytes are still rejected cleanly.
+    let too_long = "a".repeat(8001);
+    let (st_too_long, _) = req_json(
+        &router,
+        "POST",
+        "/api/automation/crons",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"interval_minutes": 30, "instruction": too_long, "target": "homelab"})),
+    )
+    .await;
+    assert_eq!(st_too_long, StatusCode::BAD_REQUEST);
+
+    let full_instruction = format!(
+        "agenct 自动迭代巡检（每 30 分钟，完整版）：\n1) 前置检查：确认节点在线、无并发任务在跑、工作树干净。\n2) 读取 backlog 并挑一条零依赖任务。\n3) 派 executor 落地实现并跑全套门禁。\n4) 补充细则：{}",
+        "核对全部检查项并保留完整执行上下文。".repeat(25)
+    );
+    assert!(full_instruction.len() > 1200);
+
+    create_due_cron(&router, &hub, &cookie, &csrf, &full_instruction, "homelab").await;
+
+    assert_eq!(
+        agenct_hub::automation::run_due_crons(&hub).await.unwrap(),
+        1
+    );
+
+    let (st_poll, work) = node_poll_work(&router, &node_token, None).await;
+    assert_eq!(st_poll, StatusCode::OK);
+    let title = work["job"]["title"].as_str().unwrap();
+    assert_eq!(title, "定时：agenct 自动迭代巡检（每 30 分钟，完整版）");
+    assert!(!title.contains('\n'));
+    assert_eq!(work["job"]["instruction"], full_instruction);
+}

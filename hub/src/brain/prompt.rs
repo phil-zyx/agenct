@@ -64,7 +64,7 @@ pub(super) fn tool_definitions(allowed_tools: Option<&[&str]>) -> Vec<Value> {
                     "daily_time_cst": {"type": "string", "description": "每天北京时间 HH:MM"},
                     "interval_minutes": {"type": "integer", "description": "间隔分钟数 (1..10080)"},
                     "target": {"type": "string", "description": "cloud / auto / node_id"},
-                    "instruction": {"type": "string", "description": "定时触发时执行的完整指令"}
+                    "instruction": {"type": "string", "description": "定时触发时执行的完整指令（1..8000 字节，支持多行）"}
                 }),
                 &["action"],
             ),
@@ -311,6 +311,11 @@ pub(super) fn build_system_prompt(
             .iter()
             .take(10)
             .map(|c| {
+                let preview = c
+                    .instruction
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 format!(
                     "- id=`{}` | {} | target={} | {}",
                     c.id,
@@ -319,7 +324,7 @@ pub(super) fn build_system_prompt(
                         .map(|t| format!("每天 {t}"))
                         .unwrap_or_else(|| format!("每 {} 分钟", c.interval_minutes)),
                     c.target,
-                    truncate_bytes(&c.instruction, 100)
+                    truncate_bytes(&preview, 240)
                 )
             })
             .collect::<Vec<_>>()
@@ -455,5 +460,30 @@ mod tests {
             .expect("conclusion rule present");
         let p_src = prompt.find("具体依据").expect("sources rule present");
         assert!(p_decision < p_concl && p_concl < p_src);
+    }
+
+    #[test]
+    fn prompt_collapses_multiline_cron_instruction_onto_single_line() {
+        let profile = AgentProfile::default();
+        let cron = crate::automation::CronJob {
+            id: "crn_test1234".into(),
+            interval_minutes: 30,
+            daily_time_cst: None,
+            instruction: "agenct 自动迭代巡检：\n1) 前置检查\n2) 读取 backlog\n3) 跑门禁".into(),
+            target: "homelab".into(),
+            enabled: true,
+            last_run_at: None,
+            last_status: String::new(),
+            last_error: String::new(),
+            fail_count: 0,
+            next_retry_at: None,
+            created_at: 1000,
+        };
+        let prompt = build_system_prompt(&profile, "", &[], &[], &[], &[cron], &[], &[], false);
+        let cron_line = prompt
+            .lines()
+            .find(|l| l.contains("id=`crn_test1234`"))
+            .expect("cron bullet line");
+        assert!(cron_line.contains("1) 前置检查 2) 读取 backlog 3) 跑门禁"));
     }
 }

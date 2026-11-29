@@ -67,6 +67,24 @@ pub struct CronJob {
 const CRON_COLUMNS: &str = "id, interval_minutes, daily_time_cst, instruction, target, enabled,
      last_run_at, last_status, last_error, fail_count, next_retry_at, created_at";
 
+pub const MAX_CRON_INSTRUCTION_BYTES: usize = 8000;
+
+/// Builds a concise single-line node task title from the first non-empty line of a cron instruction.
+pub fn cron_task_title(instr: &str) -> String {
+    let first_line = instr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_else(|| instr.trim());
+    let trimmed = first_line.trim_end_matches([':', '：']).trim();
+    let head = if trimmed.is_empty() {
+        first_line
+    } else {
+        trimmed
+    };
+    format!("定时：{}", truncate_bytes(head, 120))
+}
+
 fn cron_from_row(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<CronJob> {
     Ok(CronJob {
         id: r.get(offset)?,
@@ -377,8 +395,8 @@ pub async fn create_cron_service(
     input: CreateCronInput,
 ) -> Result<CronJob> {
     let instr = input.instruction.trim();
-    if instr.is_empty() || instr.len() > 1000 {
-        return Err(invalid("cron instruction must be 1..1000 bytes"));
+    if instr.is_empty() || instr.len() > MAX_CRON_INSTRUCTION_BYTES {
+        return Err(invalid("cron instruction must be 1..8000 bytes"));
     }
     let daily = match input.daily_time_cst.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
@@ -731,7 +749,7 @@ async fn execute_cron_job(
                 &uid,
                 &uid,
                 &node.id,
-                &format!("定时：{}", truncate_bytes(&instr, 48)),
+                &cron_task_title(&instr),
                 &instr,
                 "cron",
             )?;
