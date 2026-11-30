@@ -2864,6 +2864,19 @@ time.sleep(10)
             ]
             self.assertEqual(clean_calls_thr, [])
 
+    def test_agy_default_model_env_fallback_used_only_when_model_omitted(self) -> None:
+        with mock.patch.dict(os.environ, {"AGENCT_AGY_DEFAULT_MODEL": "gemini-3.8-flash-high"}):
+            argv_default = node.build_cli_argv(
+                "agy", "/bin/agy", "hi", "/w", "readonly", "/ev", None
+            )
+            self.assertIn("--model", argv_default)
+            self.assertEqual(argv_default[argv_default.index("--model") + 1], "gemini-3.8-flash-high")
+
+            argv_explicit = node.build_cli_argv(
+                "agy", "/bin/agy", "hi", "/w", "readonly", "/ev", None, model="gemini-4-carbon-high"
+            )
+            self.assertEqual(argv_explicit[argv_explicit.index("--model") + 1], "gemini-4-carbon-high")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -46,6 +47,18 @@ class VerifyGateTests(unittest.TestCase):
             self.assertTrue(results[0]["ok"])
             self.assertFalse(results[1]["ok"])
             self.assertIn("bad lint", results[1]["error"])
+
+    def test_auto_e2e_on_ui_skips_when_playwright_chromium_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with (
+                mock.patch.object(verify, "changed_ui_paths", return_value=True),
+                mock.patch.object(verify, "playwright_chromium_available", return_value=False),
+            ):
+                gates_auto = verify.select_gates(root, auto_e2e_on_ui=True)
+                self.assertNotIn("web_e2e", [g.name for g in gates_auto])
+                gates_explicit = verify.select_gates(root, include_e2e=True)
+                self.assertIn("web_e2e", [g.name for g in gates_explicit])
 
 
 if __name__ == "__main__":

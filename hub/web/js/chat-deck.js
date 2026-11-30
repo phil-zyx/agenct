@@ -106,8 +106,17 @@ export function createActionDeckController({
     const tasks = (state.tasks || []).filter(
       (t) => t.owner_id === uid && (!getActiveThread() || t.thread_id === getActiveThread().id),
     );
+    const taskById = new Map((state.tasks || []).map((t) => [t.id, t]));
+    const activeThreadId = getActiveThread()?.id || null;
+    const activeChains = (state.chains || []).filter(
+      (c) => (c.status === 'running' || c.status === 'paused' || c.status === 'pending_approval')
+        && (!activeThreadId || c.thread_id === activeThreadId),
+    );
 
     const actionable = [];
+    for (const ch of activeChains.slice(0, 2)) {
+      actionable.push({ kind: 'chain', chain: ch });
+    }
     for (const t of tasks) {
       const isElevPending = t.requester_id === uid && t.status === 'pending' && t.sandbox === 'elevated';
       const isBlockedFail = t.requester_id === uid && t.status === 'failed' && Boolean(t.blocked_reason);
@@ -117,7 +126,7 @@ export function createActionDeckController({
       } else if (isCollab) {
         actionable.push({ kind: 'collab', task: t });
       }
-      if (actionable.length >= 3) break;
+      if (actionable.length >= 4) break;
     }
 
     if (!actionable.length) {
@@ -126,8 +135,77 @@ export function createActionDeckController({
       return;
     }
 
+    const CHAIN_STEP_ICON = { done: '✓', running: '●', failed: '✕', canceled: '⏭', pending: '○' };
+
     actionDeckEl.innerHTML = actionable
-      .map(({ kind, task: t }) => {
+      .map(({ kind, task: t, chain: ch }) => {
+        if (kind === 'chain') {
+          const steps = ch.steps || [];
+          const hasFailed = steps.some((s) => s.status === 'failed');
+          const curStep = steps.find((s) => s.status === 'running')
+            || steps.find((s) => s.status === 'failed')
+            || steps.find((s) => s.status === 'pending')
+            || steps[steps.length - 1];
+          const liveTask = curStep ? taskById.get(curStep.task_id) : null;
+          const tailLines = String(liveTask?.log_tail || '')
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const lastTail = tailLines.length ? tailLines[tailLines.length - 1] : '';
+          const liveStage = String(liveTask?.stage || '').trim();
+          const liveBits = [];
+          if (curStep?.role) liveBits.push(curStep.role);
+          if (liveStage && liveStage !== '等待前序步骤') liveBits.push(liveStage);
+          if (lastTail) liveBits.push(lastTail);
+          const liveLine = ch.status === 'running'
+            ? (liveBits.join(' · ') || `正在执行第 ${ch.current_step}/${ch.total_steps} 步…`)
+            : '';
+          const pct = ch.total_steps > 0 ? Math.round((ch.completed_steps / ch.total_steps) * 100) : 0;
+          let badgeText = `推进中 ${ch.current_step}/${ch.total_steps}`;
+          let cardCls = 'is-info';
+          if (ch.status === 'pending_approval') {
+            badgeText = '待确认启动';
+            cardCls = 'is-warn';
+          } else if (ch.status === 'paused') {
+            badgeText = hasFailed ? `第 ${ch.current_step} 步失败` : `等待确认 · ${ch.completed_steps}/${ch.total_steps}`;
+            cardCls = 'is-warn';
+          }
+          const pillsHtml = steps
+            .map((s) => {
+              const ic = CHAIN_STEP_ICON[s.status] || '○';
+              const gateTag = s.gate === 'human' && s.status === 'pending' ? '·确认' : '';
+              return `<span class="deck-chain-pill is-${esc(s.status)}" title="${esc(s.title)}">${ic} ${esc(s.step_order)}.${esc(s.title.slice(0, 14))}${gateTag}</span>`;
+            })
+            .join('');
+          const btns = [];
+          if (ch.status === 'pending_approval') {
+            btns.push(`<button type="button" class="sm primary" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="approve">批准并启动</button>`);
+            btns.push(`<button type="button" class="sm danger" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="cancel">取消计划</button>`);
+          } else if (ch.status === 'paused') {
+            if (hasFailed) {
+              btns.push(`<button type="button" class="sm primary" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="retry_step">重试本步</button>`);
+            } else {
+              btns.push(`<button type="button" class="sm primary" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="resume">继续下一步</button>`);
+            }
+            btns.push(`<button type="button" class="sm" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="skip_step">跳过本步</button>`);
+            btns.push(`<button type="button" class="sm danger" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="cancel">取消计划</button>`);
+          } else if (ch.status === 'running') {
+            btns.push(`<button type="button" class="sm" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="pause">暂停推进</button>`);
+            btns.push(`<button type="button" class="sm danger" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="cancel">取消计划</button>`);
+          }
+          return `
+            <div class="decision-card ${cardCls} deck-chain-card" data-decision-id="${esc(ch.id)}">
+              <div class="decision-head">
+                <span class="decision-title"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-tasks"/></svg><span>${esc(ch.title)}</span></span>
+                <span class="badge ${ch.status === 'running' ? '' : 'warn'}">${esc(badgeText)}</span>
+              </div>
+              <div class="chain-bar" aria-hidden="true"><span style="width:${pct}%"></span></div>
+              ${ch.pause_reason && ch.status !== 'running' ? `<div class="decision-sub">${esc(ch.pause_reason)}</div>` : ''}
+              ${liveLine ? `<div class="deck-chain-live">${esc(liveLine.slice(0, 140))}</div>` : ''}
+              <div class="deck-chain-pills">${pillsHtml}</div>
+              ${btns.length ? `<div class="row mt-6">${btns.join('')}</div>` : ''}
+            </div>`;
+        }
         if (kind === 'elev') {
           const canElev = t.node_id ? elevatedNodeIds.has(t.node_id) : anyElevated;
           const badgeText = t.status === 'pending' ? '待单次放行' : '沙箱受阻';
@@ -167,6 +245,34 @@ export function createActionDeckController({
       .join('');
     actionDeckEl.classList.remove('hide');
 
+    actionDeckEl.querySelectorAll('[data-deck-chain-act]').forEach((b) => {
+      b.onclick = async () => {
+        const cid = b.dataset.deckChain;
+        const action = b.dataset.deckChainAct;
+        if (!cid || !action) return;
+        playTap();
+        b.disabled = true;
+        try {
+          await api(`/api/chains/${encodeURIComponent(cid)}/action`, {
+            method: 'POST',
+            body: { action },
+          });
+          const labels = {
+            approve: '计划已批准并启动',
+            resume: '已继续推进下一步',
+            pause: '计划已暂停',
+            retry_step: '已重新派发失败步骤',
+            skip_step: '已跳过当前步骤',
+            cancel: '计划已取消',
+          };
+          showToast(labels[action] || '计划已更新');
+          await onRefresh();
+        } catch (err) {
+          b.disabled = false;
+          showToast(err.message);
+        }
+      };
+    });
     actionDeckEl.querySelectorAll('[data-deck-elevate]').forEach((b) => {
       bindHoldAction(
         b,

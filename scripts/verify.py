@@ -156,6 +156,34 @@ def first_error_line(stdout: str, stderr: str) -> str:
     return "command failed without output"
 
 
+def playwright_chromium_available(workdir: Path, env: dict[str, str] | None = None) -> bool:
+    """Return True when Playwright and its Chromium binary are installed on this host."""
+    main_repo = resolve_main_repo(workdir)
+    nm = main_repo / "node_modules" / "playwright"
+    if not nm.is_dir():
+        return False
+    check_env = build_gate_env(workdir) if env is None else env
+    node_exe = shutil.which("node", path=check_env.get("PATH", ""))
+    if not node_exe:
+        return False
+    probe = (
+        "import fs from 'node:fs';"
+        "import { chromium } from 'playwright';"
+        "const p = chromium.executablePath();"
+        "process.exit(p && fs.existsSync(p) ? 0 : 1);"
+    )
+    proc = subprocess.run(
+        [node_exe, "--input-type=module", "-e", probe],
+        cwd=str(main_repo),
+        env=check_env,
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
 def select_gates(
     workdir: Path,
     *,
@@ -165,8 +193,16 @@ def select_gates(
     only: set[str] | None = None,
 ) -> list[Gate]:
     gates = list(DEFAULT_GATES)
-    if include_e2e or (auto_e2e_on_ui and changed_ui_paths(workdir)):
+    if include_e2e:
         gates.append(E2E_GATE)
+    elif auto_e2e_on_ui and changed_ui_paths(workdir):
+        if playwright_chromium_available(workdir):
+            gates.append(E2E_GATE)
+        else:
+            print(
+                "[web_e2e] SKIP (Playwright Chromium 未安装；如需启用 UI E2E 请在主仓库执行 npx playwright install chromium)",
+                flush=True,
+            )
     if only:
         gates = [g for g in gates if g.name in only]
     if skip:

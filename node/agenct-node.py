@@ -76,6 +76,7 @@ NODE_PROTECT_CONTROL_PATHS_ENV = "AGENCT_PROTECT_CONTROL_PATHS"
 NODE_WORKTREE_ISOLATE_ENV = "AGENCT_WORKTREE_ISOLATE"
 NODE_VERIFY_CMD_ENV = "AGENCT_VERIFY_CMD"
 NODE_VERIFY_RETRIES_ENV = "AGENCT_VERIFY_RETRIES"
+NODE_AGY_DEFAULT_MODEL_ENV = "AGENCT_AGY_DEFAULT_MODEL"
 DEFAULT_VERIFY_TIMEOUT = 900
 DEFAULT_VERIFY_RETRIES = 2
 _WORKSPACE_CONTROL_SUBPATHS = (
@@ -3822,6 +3823,13 @@ def _build_codex_argv(
     ]
 
 
+def _default_agy_model() -> str:
+    raw = (os.environ.get(NODE_AGY_DEFAULT_MODEL_ENV) or "").strip()
+    if raw and _SAFE_MODEL_RE.fullmatch(raw):
+        return raw
+    return ""
+
+
 def _build_agy_argv(
     exe: str,
     prompt: str,
@@ -3837,8 +3845,9 @@ def _build_agy_argv(
     os_isolated: bool = False,
 ) -> list[str]:
     argv = [exe, "-p", prompt, "--output-format", "stream-json"]
-    if model:
-        argv.extend(["--model", model])
+    eff_model = model or _default_agy_model()
+    if eff_model:
+        argv.extend(["--model", eff_model])
     if effort:
         ag_effort = "low" if effort == "minimal" else effort
         argv.extend(["--effort", ag_effort])
