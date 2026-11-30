@@ -484,9 +484,6 @@ async function boot() {
   const statusTrayWrap = document.getElementById('status-tray-wrap');
   const statusTray = document.getElementById('status-tray');
   const statusTrayTip = document.getElementById('status-tray-tip');
-  const statusSoundOrb = document.getElementById('status-sound-orb');
-  const statusThemeOrb = document.getElementById('status-theme-orb');
-  const statusThemeIc = document.getElementById('status-theme-ic');
 
   function syncSoundUI() {
     const mode = getSoundMode();
@@ -494,11 +491,6 @@ async function boot() {
     const on = isSoundEnabled();
     if (soundLabel) soundLabel.textContent = `交互音效：${label}`;
     soundBtn?.setAttribute('aria-pressed', String(on));
-    if (statusSoundOrb) {
-      statusSoundOrb.dataset.tip = `交互音效：${label}（点击切换）`;
-      statusSoundOrb.setAttribute('aria-pressed', String(on));
-      statusSoundOrb.classList.toggle('is-muted', !on);
-    }
   }
   function syncThemeUI() {
     const mode = getThemeMode();
@@ -506,13 +498,6 @@ async function boot() {
     const iconHref = mode === 'system' ? '#ic-theme' : isEffectiveDark(mode) ? '#ic-moon' : '#ic-sun';
     if (themeLabel) themeLabel.textContent = `外观主题：${label}`;
     themeMenuIc?.setAttribute('href', iconHref);
-    statusThemeIc?.setAttribute('href', iconHref);
-    if (statusThemeOrb) {
-      statusThemeOrb.dataset.tip = `外观主题：${label}（点击切换）`;
-      if (statusTrayTip?.classList.contains('is-visible') && statusTrayTip.textContent.startsWith('外观主题：')) {
-        statusTrayTip.textContent = statusThemeOrb.dataset.tip;
-      }
-    }
   }
   syncSoundUI();
   syncThemeUI();
@@ -553,7 +538,7 @@ async function boot() {
     orb.addEventListener('pointerenter', showTip);
     orb.addEventListener('focus', showTip);
     orb.addEventListener('blur', () => statusTrayTip?.classList.remove('is-visible'));
-    orb.addEventListener('click', (ev) => {
+    orb.addEventListener('click', () => {
       const act = orb.dataset.statusAct;
       if (act === 'poke') {
         avatarUI.poke({ force: true });
@@ -561,23 +546,10 @@ async function boot() {
       } else if (act === 'avatar') {
         playTap();
         openAvatarPicker();
-      } else if (act === 'search') {
-        commandPalette.open();
-      } else if (act === 'sound') {
-        const nextMode = cycleSoundMode();
-        syncSoundUI();
-        showToast(`交互音效已切为：${soundModeLabel(nextMode)}`);
-        if (statusTrayTip?.classList.contains('is-visible')) {
-          statusTrayTip.textContent = orb.dataset.tip || '';
-        }
+      } else if (act === 'rename') {
+        setStatusTrayOpen(false, true);
+        startEditAgentName();
         return;
-      } else if (act === 'theme') {
-        const nextMode = cycleThemeMode(ev);
-        syncThemeUI();
-        showToast(`外观主题已切为：${themeModeLabel(nextMode)}`);
-        return;
-      } else if (act === 'settings') {
-        setSettingsOpen(true);
       }
       setStatusTrayOpen(false, true);
     });

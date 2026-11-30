@@ -296,17 +296,8 @@
             <button type="button" class="status-orb" data-status-act="avatar" data-tip="切换形象" aria-label="切换形象">
               <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-avatar"/></svg>
             </button>
-            <button type="button" class="status-orb" data-status-act="search" data-tip="全局搜索" aria-label="全局搜索">
-              <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-search"/></svg>
-            </button>
-            <button type="button" class="status-orb" id="status-sound-orb" data-status-act="sound" data-tip="交互音效：开" aria-label="切换交互音效" aria-pressed="true">
-              <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-sound"/></svg>
-            </button>
-            <button type="button" class="status-orb" id="status-theme-orb" data-status-act="theme" data-tip="外观主题：跟随系统" aria-label="切换外观主题">
-              <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use id="status-theme-ic" href="#ic-theme"/></svg>
-            </button>
-            <button type="button" class="status-orb" data-status-act="settings" data-tip="节点与设置" aria-label="节点与设置">
-              <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-tuning"/></svg>
+            <button type="button" class="status-orb" data-status-act="rename" data-tip="修改名字" aria-label="修改管家名字">
+              <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-edit"/></svg>
             </button>
           </div>
         </div>
@@ -320,7 +311,7 @@
         <p class="muse-conn-status">
           <span id="avatar-state-pill" class="avatar-state-pill" data-agent-state="idle">在线待命</span>
           <span>·</span>
-          <span id="sse-bolt" class="muse-conn-bolt">⚡</span>
+          <span id="sse-bolt" class="muse-conn-bolt" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24"><use href="#ic-bolt"/></svg></span>
           <span id="sse-pill">连接中…</span>
           <span>·</span>
           <span id="node-pill">0 节点在线</span>

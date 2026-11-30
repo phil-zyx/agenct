@@ -166,8 +166,8 @@ export function initChat({ state, onRefresh, onActivityChange }) {
     startersEl.dataset.ready = '1';
     startersEl.innerHTML = `
       <div class="starters-head">
-        <span class="starters-kicker">快速开始</span>
-        <p class="starters-lead">直接输入需求，或从下面选一个常用起点</p>
+        <h2 class="starters-heading">今天想推进什么工作？</h2>
+        <p class="starters-lead">直接交代任务、派发执行节点，或从下面选一个常用起点</p>
       </div>
       <div class="starters-grid">
         ${STARTER_CARDS.map(
