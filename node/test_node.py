@@ -2660,6 +2660,126 @@ time.sleep(10)
             self.assertEqual(st_dirty, "failed")
             self.assertIn("[worktree-dirty]", out_dirty)
 
+    def test_build_prompt_puts_readable_agenct_title_on_first_line_and_opencode_title_flag(self) -> None:
+        self.assertEqual(
+            node.format_session_title({"title": "定时：agenct 自动迭代巡检", "role": "executor"}),
+            "[Agenct · executor] 定时：agenct 自动迭代巡检",
+        )
+        self.assertEqual(
+            node.format_session_title({"title": "", "instruction": "## 检查工作区\n详情"}),
+            "[Agenct] 检查工作区",
+        )
+        prompt = node.build_prompt(
+            {"title": "定时：agenct 自动迭代巡检", "role": "executor", "instruction": "Run check"},
+            [],
+            "/ev",
+            "/w",
+            sandbox="workspace-write",
+            agent="agy",
+            os_isolated=True,
+        )
+        lines = prompt.splitlines()
+        self.assertEqual(lines[0], "[Agenct · executor] 定时：agenct 自动迭代巡检")
+        self.assertIn("You are an Agenct execution node handling an assigned task.", lines[2])
+
+        oc_fresh = node.build_cli_argv(
+            "opencode",
+            "/bin/opencode",
+            prompt,
+            "/w",
+            "workspace-write",
+            "/ev",
+            None,
+            title="[Agenct · executor] 定时：agenct 自动迭代巡检",
+        )
+        self.assertEqual(
+            oc_fresh,
+            [
+                "/bin/opencode",
+                "run",
+                "--format",
+                "json",
+                "--title",
+                "[Agenct · executor] 定时：agenct 自动迭代巡检",
+                prompt,
+            ],
+        )
+        oc_resumed = node.build_cli_argv(
+            "opencode",
+            "/bin/opencode",
+            prompt,
+            "/w",
+            "workspace-write",
+            "/ev",
+            None,
+            resume_sid="ses_1234",
+            title="[Agenct · executor] 定时：agenct 自动迭代巡检",
+        )
+        self.assertNotIn("--title", oc_resumed)
+
+    def test_ephemeral_agy_session_cleaned_up_while_threaded_session_preserved(self) -> None:
+        sid = "79dc11d6-682b-4d2a-84ec-5257812caf5b"
+        raw_stream = (
+            f'{{"event":"step_update","conversation_id":"{sid}","step_update":{{"step_type":"agent_response","text_delta":"巡检完成，一切正常。"}}}}\n'
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as workdir:
+            # 1. Stateless job (no thread_id, cleanup_ephemeral=True) -> cleans temporary agy session & hides sid.
+            meta_eph: dict = {}
+            with (
+                mock.patch.object(node.shutil, "which", return_value="/bin/agy"),
+                mock.patch.object(node, "run_monitored", return_value=(0, raw_stream, b"", False)),
+                mock.patch.object(node.subprocess, "run") as spy_run,
+            ):
+                st, out, _ = node.execute_job(
+                    "agy",
+                    {"task_id": "tsk_cron", "title": "定时巡检", "instruction": "检查状态"},
+                    workdir,
+                    "readonly",
+                    30,
+                    threading.Event(),
+                    lambda _s, _t: None,
+                    meta_out=meta_eph,
+                    sandbox_backend="cli-native",
+                    cleanup_ephemeral=True,
+                )
+            self.assertEqual(st, "completed")
+            self.assertIn("巡检完成", out)
+            self.assertNotIn("agent_session_id", meta_eph)
+            clean_calls = [
+                call_args[0][0]
+                for call_args in spy_run.call_args_list
+                if call_args[0] and len(call_args[0][0]) >= 2 and call_args[0][0][1] == "conversations"
+            ]
+            self.assertEqual(clean_calls, [["/bin/agy", "conversations", "clean", "--yes", sid]])
+
+            # 2. Threaded job (thread_id set, cleanup_ephemeral=False) -> preserves session for resumption.
+            meta_thr: dict = {}
+            with (
+                mock.patch.object(node.shutil, "which", return_value="/bin/agy"),
+                mock.patch.object(node, "run_monitored", return_value=(0, raw_stream, b"", False)),
+                mock.patch.object(node.subprocess, "run") as spy_run_thr,
+            ):
+                st2, _, _ = node.execute_job(
+                    "agy",
+                    {"task_id": "tsk_thr", "thread_id": "thr_abc123", "title": "续聊任务", "instruction": "继续"},
+                    workdir,
+                    "workspace-write",
+                    30,
+                    threading.Event(),
+                    lambda _s, _t: None,
+                    meta_out=meta_thr,
+                    sandbox_backend="cli-native",
+                    cleanup_ephemeral=False,
+                )
+            self.assertEqual(st2, "completed")
+            self.assertEqual(meta_thr.get("agent_session_id"), sid)
+            clean_calls_thr = [
+                call_args[0][0]
+                for call_args in spy_run_thr.call_args_list
+                if call_args[0] and len(call_args[0][0]) >= 2 and call_args[0][0][1] == "conversations"
+            ]
+            self.assertEqual(clean_calls_thr, [])
+
 
 if __name__ == "__main__":
     unittest.main()

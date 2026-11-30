@@ -1115,6 +1115,24 @@ def collect_evidence(evidence_dir: str) -> list[dict]:
     return out
 
 
+def format_session_title(job: dict) -> str:
+    """Build a concise human-readable line-1 session title for headless CLI histories."""
+    raw = str(job.get("title") or "").strip()
+    if not raw:
+        for line in str(job.get("instruction") or "").splitlines():
+            cand = line.strip()
+            if cand:
+                raw = cand
+                break
+    if not raw:
+        raw = str(job.get("task_id") or "Task").strip() or "Task"
+    cleaned = " ".join(raw.split()).lstrip("#").strip() or "Task"
+    if len(cleaned) > 72:
+        cleaned = cleaned[:71].rstrip() + "…"
+    role = " ".join(str(job.get("role") or "").split())[:32]
+    return f"[Agenct · {role}] {cleaned}" if role else f"[Agenct] {cleaned}"
+
+
 def build_prompt(
     job: dict,
     input_files: list[str],
@@ -1126,6 +1144,7 @@ def build_prompt(
     os_isolated: bool = False,
 ) -> str:
     parts = [
+        format_session_title(job),
         "You are an Agenct execution node handling an assigned task.",
         "Complete the request concisely using available tools and write naturally in concise Markdown (≤10 lines unless detailed output is requested). By default, act within existing authorization and give the conclusion without asking a clarifying question. Only when there are at least two active threads or node receipts that can be followed up on and you cannot uniquely determine which one the user means, ask one clarifying question as the first sentence (e.g. 'Do you mean A or B?') and do not call `dispatch_node` or any other state-changing tool in that turn. Follow the default rule for routine dispatch or when missing details can be reasonably assumed. State the key facts concisely, and include concrete file:line, commits, or links briefly at the end when applicable. Do NOT wrap paragraphs in rigid form labels like 'Approval:'/'Conclusion:'/'Sources:', and avoid bloated essays or large tables unless explicitly requested.",
         "Stay strictly scoped to the instruction; do not inspect unrelated directories or sensitive files (such as ~/.ssh, credentials, or secrets) unless explicitly requested.",
@@ -3851,6 +3870,7 @@ def _build_opencode_argv(
     effort: str = "",
     *,
     os_isolated: bool = False,
+    title: str = "",
 ) -> list[str]:
     argv = [exe, "run", "--format", "json"]
     if os_isolated or sandbox == "unsafe-full":
@@ -3862,6 +3882,8 @@ def _build_opencode_argv(
         argv.extend(["--variant", oc_effort])
     if resume_sid:
         argv.extend(["--session", resume_sid])
+    elif title:
+        argv.extend(["--title", title])
     argv.append(prompt)
     return argv
 
@@ -3934,6 +3956,7 @@ def build_cli_argv(
     codex_tmux: bool = False,
     *,
     os_isolated: bool = False,
+    title: str = "",
 ) -> list[str]:
     adapter = CLI_ADAPTERS.get(agent)
     if not adapter:
@@ -3942,6 +3965,11 @@ def build_cli_argv(
         return adapter.build_argv(
             exe, prompt, workdir, sandbox, evidence_dir, in_dir, out_file, resume_sid, model, effort,
             codex_tmux=codex_tmux, os_isolated=os_isolated,
+        )
+    if agent == "opencode":
+        return adapter.build_argv(
+            exe, prompt, workdir, sandbox, evidence_dir, in_dir, out_file, resume_sid, model, effort,
+            os_isolated=os_isolated, title=title,
         )
     return adapter.build_argv(
         exe, prompt, workdir, sandbox, evidence_dir, in_dir, out_file, resume_sid, model, effort,
@@ -4271,6 +4299,7 @@ def execute_job(
     worktree_isolate: bool = False,
     verify_cmd: str = "",
     verify_timeout: int = DEFAULT_VERIFY_TIMEOUT,
+    cleanup_ephemeral: bool = False,
 ) -> tuple[str, str, list[dict]]:
     eff_sandbox = resolve_job_sandbox(sandbox, job, allow_elevated=allow_elevated)
     wt: WorktreeSession | None = None
@@ -4311,6 +4340,7 @@ def execute_job(
             state_dir=state_dir,
             protect_control_paths=protect_control_paths,
             extra_env=extra_env,
+            cleanup_ephemeral=cleanup_ephemeral,
         )
         if wt is not None:
             if status == "completed":
@@ -4381,6 +4411,30 @@ def execute_job(
             wt.cleanup(force_branch=not landed_ok)
 
 
+_UUID_CONV_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def _cleanup_ephemeral_agy_sessions(exe: str, sids: set[str]) -> None:
+    """Best-effort deletion of transient stateless `agy` sessions after completion."""
+    valid = sorted(s for s in sids if _UUID_CONV_RE.fullmatch(s))
+    if not exe or not valid:
+        return
+    try:
+        subprocess.run(
+            [exe, "conversations", "clean", "--yes", *valid],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def _execute_job_inner(
     agent: str,
     job: dict,
@@ -4398,6 +4452,7 @@ def _execute_job_inner(
     state_dir: str | None = None,
     protect_control_paths: bool | None = None,
     extra_env: dict[str, str] | None = None,
+    cleanup_ephemeral: bool = False,
 ) -> tuple[str, str, list[dict]]:
     eff_sandbox = resolve_job_sandbox(sandbox, job, allow_elevated=allow_elevated)
     eff_protect_control = (
@@ -4431,6 +4486,12 @@ def _execute_job_inner(
     nudge_attempted = False
     nudge_sid = ""
     stuck_captured_sid = ""
+    is_ephemeral_agy = bool(
+        cleanup_ephemeral
+        and agent == "agy"
+        and not (_valid_session_id(job.get("agent_session_id")) or "")
+        and not str(job.get("thread_id") or "").strip()
+    )
     home_dir = os.path.expanduser("~")
     adapter = CLI_ADAPTERS.get(agent)
     state_paths = (
@@ -4440,6 +4501,7 @@ def _execute_job_inner(
     )
     masked_paths = default_masked_paths(home_dir=home_dir, state_dir=state_dir)
     try:
+        session_title = format_session_title(job)
         prompt = build_prompt(
             job,
             input_files,
@@ -4522,6 +4584,18 @@ def _execute_job_inner(
                 )
             out_file = None
             ro_cwd: str | None = None
+            initial_resume_sid = _valid_session_id(job.get("agent_session_id")) or ""
+            ephemeral_agy_sids: set[str] = set()
+
+            def _record_ephemeral_agy_sid(sid: str | None) -> None:
+                if (
+                    is_ephemeral_agy
+                    and sid
+                    and sid != initial_resume_sid
+                    and _UUID_CONV_RE.fullmatch(sid)
+                ):
+                    ephemeral_agy_sids.add(sid)
+
             try:
                 if agent == "codex":
                     fd, out_file = tempfile.mkstemp(prefix="agenct-codex-", suffix=".txt")
@@ -4530,13 +4604,14 @@ def _execute_job_inner(
                     ro_cwd = tempfile.mkdtemp(prefix="agenct-ro-")
                     os.chmod(ro_cwd, 0o700)
                 cli_cwd = ro_cwd or workdir
-                resume_sid = _valid_session_id(job.get("agent_session_id")) or ""
+                resume_sid = initial_resume_sid
                 role_prefix = f"{job_role}/" if job_role else ""
                 model_suffix = f" ({job_model})" if job_model else ""
                 stage_label = f"Running {role_prefix}{agent}{model_suffix}"
                 argv = build_cli_argv(
                     agent, exe, prompt, workdir, eff_sandbox, evidence_dir, in_dir, out_file, resume_sid,
                     model=job_model, effort=job_effort, codex_tmux=eff_codex_tmux, os_isolated=os_isolated,
+                    title=session_title,
                 )
                 cli_env = build_cli_env(agent, env, eff_sandbox, os_isolated=os_isolated)
                 sb_policy = SandboxPolicy(
@@ -4584,7 +4659,8 @@ def _execute_job_inner(
                             with open(out_file, "rb") as fh:
                                 probe_file = strip_ansi(decode_bytes(fh.read())).strip()
                         raw_probe = decode_bytes(out)
-                        probe_parsed, _ = parse_cli_output(agent, raw_probe)
+                        probe_parsed, probe_sid = parse_cli_output(agent, raw_probe)
+                        _record_ephemeral_agy_sid(probe_sid)
                         probe_text = probe_file or (
                             probe_parsed if probe_parsed is not None else strip_ansi(raw_probe).strip()
                         )
@@ -4597,6 +4673,7 @@ def _execute_job_inner(
                             fresh_argv = build_cli_argv(
                                 agent, exe, prompt, workdir, eff_sandbox, evidence_dir, in_dir, out_file, "",
                                 model=job_model, effort=job_effort, codex_tmux=eff_codex_tmux, os_isolated=os_isolated,
+                                title=session_title,
                             )
                             wrapped_fresh_argv, wrapped_fresh_shell, wrapped_fresh_cwd, wrapped_fresh_env = resolved_sb.wrap(
                                 fresh_argv,
@@ -4627,6 +4704,7 @@ def _execute_job_inner(
                     _, sid_from_stuck = parse_cli_output(agent, decode_bytes(exc.stdout))
                     if sid_from_stuck:
                         stuck_captured_sid = sid_from_stuck
+                        _record_ephemeral_agy_sid(sid_from_stuck)
                     nudge_sid = stuck_captured_sid or resume_sid
                     if time.monotonic() - started_at >= timeout:
                         raise subprocess.TimeoutExpired(wrapped_argv, timeout, exc.stdout, exc.stderr)
@@ -4638,6 +4716,7 @@ def _execute_job_inner(
                     nudge_argv = build_cli_argv(
                         agent, exe, recovery_prompt, workdir, eff_sandbox, evidence_dir, in_dir, out_file, nudge_sid,
                         model=job_model, effort=job_effort, codex_tmux=eff_codex_tmux, os_isolated=os_isolated,
+                        title=session_title,
                     )
                     wrapped_nudge_argv, wrapped_nudge_shell, wrapped_nudge_cwd, wrapped_nudge_env = resolved_sb.wrap(
                         nudge_argv,
@@ -4674,7 +4753,9 @@ def _execute_job_inner(
                 raw_err = decode_bytes(err)
                 parsed, parsed_sid = parse_cli_output(agent, raw_out)
                 captured_sid = parsed_sid or nudge_sid
-                if captured_sid and meta_out is not None:
+                _record_ephemeral_agy_sid(parsed_sid)
+                _record_ephemeral_agy_sid(nudge_sid)
+                if captured_sid and meta_out is not None and not is_ephemeral_agy:
                     meta_out["agent_session_id"] = captured_sid
                 out_text = parsed if parsed is not None else strip_ansi(raw_out).strip()
                 text = file_text or out_text or strip_ansi(raw_err).strip()
@@ -4685,7 +4766,16 @@ def _execute_job_inner(
                     if blocked:
                         meta_out["blocked_reason"] = blocked
                 return status, truncate_utf8(text or f"{agent} exited with code {rc}"), collect_evidence(evidence_dir)
+            except (StuckLoopDetected, subprocess.TimeoutExpired) as exc:
+                if is_ephemeral_agy:
+                    _, exc_sid = parse_cli_output(agent, decode_bytes(exc.stdout))
+                    _record_ephemeral_agy_sid(exc_sid)
+                    _record_ephemeral_agy_sid(stuck_captured_sid)
+                    _record_ephemeral_agy_sid(nudge_sid)
+                raise
             finally:
+                if is_ephemeral_agy and ephemeral_agy_sids:
+                    _cleanup_ephemeral_agy_sessions(exe, ephemeral_agy_sids)
                 if ro_cwd:
                     shutil.rmtree(ro_cwd, ignore_errors=True)
                 if out_file and os.path.exists(out_file):
@@ -4698,7 +4788,7 @@ def _execute_job_inner(
     except StuckLoopDetected as exc:
         raw_out = decode_bytes(exc.stdout)
         _, sid_from_out = parse_cli_output(agent, raw_out)
-        session_id = sid_from_out or stuck_captured_sid or nudge_sid or resume_sid
+        session_id = "" if is_ephemeral_agy else (sid_from_out or stuck_captured_sid or nudge_sid or resume_sid)
         if meta_out is not None:
             meta_out["stuck_loop"] = exc.to_dict(nudge_attempted=nudge_attempted)
         content = _format_stuck_loop_failure(
@@ -4712,7 +4802,7 @@ def _execute_job_inner(
     except subprocess.TimeoutExpired as exc:
         raw_out = decode_bytes(exc.stdout)
         _, captured_sid = parse_cli_output(agent, raw_out)
-        session_id = captured_sid or stuck_captured_sid or nudge_sid or resume_sid
+        session_id = "" if is_ephemeral_agy else (captured_sid or stuck_captured_sid or nudge_sid or resume_sid)
         if isinstance(exc, IdleTimeoutExpired):
             header = (
                 f"[idle-timeout] No output for {idle_timeout}s; terminated hung process to unblock queue. "
@@ -4913,6 +5003,10 @@ def run_node_loop(args: argparse.Namespace) -> int:
             submitted_agent = str(job.get("agent") or agent).strip().lower()
         else:
             try:
+                ephemeral_job = (
+                    not bool(str(job.get("thread_id") or "").strip())
+                    and not bool(str(job.get("agent_session_id") or "").strip())
+                )
                 status, content, attachments = execute_job(
                     chosen_agent, job, workdir, sandbox, args.timeout, cancel_event, on_progress,
                     meta_out=meta_out, idle_timeout=args.idle_timeout, codex_tmux=codex_tmux,
@@ -4922,6 +5016,7 @@ def run_node_loop(args: argparse.Namespace) -> int:
                     worktree_isolate=worktree_isolate,
                     verify_cmd=verify_cmd,
                     verify_timeout=verify_timeout,
+                    cleanup_ephemeral=ephemeral_job,
                 )
             finally:
                 stop_heartbeat.set()
@@ -5029,6 +5124,7 @@ def run_self_check(args: argparse.Namespace) -> int:
                 exec_backend=exec_backend_spec,
                 sandbox_backend=resolved_sb,
                 protect_control_paths=getattr(args, "protect_control_paths", None),
+                cleanup_ephemeral=True,
             )
             ro_dt = time.monotonic() - t0
             dir_clean = sorted(os.listdir(probe_dir)) == ["probe.txt"]
@@ -5066,6 +5162,7 @@ def run_self_check(args: argparse.Namespace) -> int:
                     exec_backend=exec_backend_spec,
                     sandbox_backend=resolved_sb,
                     protect_control_paths=getattr(args, "protect_control_paths", None),
+                    cleanup_ephemeral=True,
                 )
                 wr_dt = time.monotonic() - t1
                 wr_ok = wr_status == "completed" and wr_token in wr_out
