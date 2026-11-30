@@ -160,17 +160,17 @@ pub fn approval_code_hash(user_id: &str, code: &str) -> String {
     sha256_hex(&format!("{user_id}:{}", code.trim().to_ascii_uppercase()))
 }
 
-struct RetryDispatchParams {
-    node: nodes::NodeView,
-    agent: String,
-    role: String,
-    model: String,
-    effort: String,
-    sandbox: String,
+pub(crate) struct RetryDispatchParams {
+    pub(crate) node: nodes::NodeView,
+    pub(crate) agent: String,
+    pub(crate) role: String,
+    pub(crate) model: String,
+    pub(crate) effort: String,
+    pub(crate) sandbox: String,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_retry_dispatch_in_tx(
+pub(crate) fn resolve_retry_dispatch_in_tx(
     tx: &rusqlite::Transaction<'_>,
     uid: &str,
     instruction: &str,
@@ -395,6 +395,7 @@ fn elevate_task_in_tx(
         "UPDATE elevate_approvals SET used_at = ?2 WHERE task_id = ?1 AND used_at IS NULL",
         params![tid, now],
     )?;
+    let _ = crate::chains::resume_chain_if_paused_for_task_in_tx(tx, uid, tid, now)?;
     record_audit(
         tx,
         uid,
@@ -603,7 +604,7 @@ pub async fn task_action(
         "cancel" => nodes::cancel_task(&hub, &user, &task_id).await,
         "assign_node" => {
             let wanted_node = input.node_id.clone();
-            let node_id = hub
+            let (node_id, resumed_chain) = hub
                 .db
                 .write(move |conn| {
                     let tx = conn.transaction()?;
@@ -700,11 +701,20 @@ pub async fn task_action(
                             now
                         ],
                     )?;
+                    let resumed_chain =
+                        crate::chains::resume_chain_if_paused_for_task_in_tx(&tx, &uid, &tid, now)?;
                     tx.commit()?;
-                    Ok(resolved.node.id)
+                    Ok((resolved.node.id, resumed_chain))
                 })
                 .await?;
             hub.node_waiters.notify(&user.id, &node_id);
+            if let Some(ref cid) = resumed_chain {
+                hub.events.emit(
+                    user.id.clone(),
+                    "chain",
+                    json!({"chain_id": cid, "status": "running", "action": "resumed_by_task"}),
+                );
+            }
             hub.events.emit(
                 user.id,
                 "task",

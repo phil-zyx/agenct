@@ -108,6 +108,7 @@ pub(super) async fn agent_loop(
         &snap.roles,
         &snap.threads,
         &snap.nodes,
+        &snap.chains,
         &snap.crons,
         &snap.rules,
         &snap.contacts,

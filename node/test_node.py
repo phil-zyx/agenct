@@ -2660,6 +2660,90 @@ time.sleep(10)
             self.assertEqual(st_dirty, "failed")
             self.assertIn("[worktree-dirty]", out_dirty)
 
+    def test_verify_gate_self_heal_and_multi_repo_subrepo_worktree(self) -> None:
+        if not node.shutil.which("git"):
+            self.skipTest("git unavailable in this environment")
+        with tempfile.TemporaryDirectory() as base:
+            # Build a multi-repo parent directory with repo-a (has scripts/verify.py) and repo-b.
+            parent_dir = os.path.join(base, "workspace")
+            repo_a = os.path.join(parent_dir, "repo-a")
+            repo_b = os.path.join(parent_dir, "repo-b")
+            for repo in (repo_a, repo_b):
+                os.makedirs(repo, exist_ok=True)
+                subprocess.run(["git", "init", "-b", "master"], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+                with open(os.path.join(repo, "app.txt"), "w", encoding="utf-8") as fh:
+                    fh.write("v1\n")
+            os.makedirs(os.path.join(repo_a, "scripts"), exist_ok=True)
+            with open(os.path.join(repo_a, "scripts", "verify.py"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import sys\n"
+                    "data = open('app.txt', encoding='utf-8').read()\n"
+                    "if data.strip() != 'fixed':\n"
+                    "    sys.stderr.write('expected app.txt == fixed\\n')\n"
+                    "    sys.exit(1)\n"
+                    "print('repo-a verify ok')\n"
+                )
+            for repo in (repo_a, repo_b):
+                subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            # Ambiguous hint matching both repos skips implicit worktree safely.
+            self.assertIsNone(node._resolve_target_git_repo(parent_dir, "compare repo-a and repo-b"))
+            self.assertEqual(
+                node._resolve_target_git_repo(parent_dir, "请修复 repo-a 的构建"),
+                os.path.realpath(repo_a),
+            )
+
+            # First execution writes 'broken'; self-heal prompt writes 'fixed'; auto verify.py then passes!
+            heal_script = (
+                "import os\n"
+                "prompt = os.environ.get('AGENCT_PROMPT', '')\n"
+                "if 'SELF-HEAL' in prompt:\n"
+                "    open('app.txt', 'w').write('fixed\\n')\n"
+                "    print('healed')\n"
+                "else:\n"
+                "    open('app.txt', 'w').write('broken\\n')\n"
+                "    print('initial edit')\n"
+            )
+            heal_cmd = shlex.join([sys.executable, "-c", heal_script])
+            meta_heal: dict = {}
+            st_heal, out_heal, _ = node.execute_job(
+                f"custom:{heal_cmd}",
+                {
+                    "task_id": "t_heal_1",
+                    "title": "Fix repo-a",
+                    "instruction": "Update app.txt in repo-a",
+                },
+                parent_dir,
+                "workspace-write",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                meta_out=meta_heal,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+                verify_cmd="auto",
+                verify_retries=2,
+            )
+            self.assertEqual(st_heal, "completed", msg=out_heal)
+            self.assertEqual(meta_heal.get("worktree_repo"), "repo-a")
+            self.assertEqual(meta_heal.get("verify_repair_attempts"), 1)
+            self.assertTrue(meta_heal.get("worktree_commit"))
+            self.assertIn("repo-a verify ok", out_heal)
+            self.assertIn("同工作区自动修复 1 次后通过", out_heal)
+            with open(os.path.join(repo_a, "app.txt"), "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "fixed\n")
+            with open(os.path.join(repo_b, "app.txt"), "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "v1\n")
+            wt_list = subprocess.run(
+                ["git", "-C", repo_a, "worktree", "list", "--porcelain"],
+                check=True, text=True, capture_output=True,
+            ).stdout
+            self.assertEqual(wt_list.count("worktree "), 1)
+
     def test_build_prompt_puts_readable_agenct_title_on_first_line_and_opencode_title_flag(self) -> None:
         self.assertEqual(
             node.format_session_title({"title": "定时：agenct 自动迭代巡检", "role": "executor"}),

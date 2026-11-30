@@ -16,6 +16,7 @@ const state = {
   messages: [],
   has_more_messages: false,
   tasks: [],
+  chains: [],
   nodes: [],
   permissions: {},
   rules: [],
@@ -174,9 +175,14 @@ async function refresh() {
     nodePill.textContent = `${onlineCount} 节点在线`;
     const myUid = state.user?.id;
     const activeTasks = (state.tasks || []).filter(
-      (t) => (!myUid || t.owner_id === myUid) && (t.status === 'pending' || t.status === 'running'),
+      (t) => (!myUid || t.owner_id === myUid)
+        && (t.status === 'running' || (t.status === 'pending' && !t.chain_id)),
     ).length;
-    railBadge.textContent = activeTasks > 0 ? String(activeTasks) : '';
+    const waitingChains = (state.chains || []).filter(
+      (c) => c.status === 'paused' || c.status === 'pending_approval',
+    ).length;
+    const badgeTotal = activeTasks + waitingChains;
+    railBadge.textContent = badgeTotal > 0 ? String(badgeTotal) : '';
     avatarUI.setAvatar(state.profile?.avatar_id);
     chatUI.syncTasks(state.tasks || [], taskVersion);
     chatUI.render();

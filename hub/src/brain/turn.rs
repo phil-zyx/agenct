@@ -73,6 +73,7 @@ pub(super) struct TurnSnapshot {
     pub(super) roles: Vec<AgentRole>,
     pub(super) threads: Vec<ThreadView>,
     pub(super) nodes: Vec<nodes::NodeView>,
+    pub(super) chains: Vec<crate::chains::ChainView>,
     pub(super) crons: Vec<automation::CronJob>,
     pub(super) rules: Vec<automation::DispatchRule>,
     pub(super) matched_rule: Option<automation::DispatchRule>,
@@ -365,6 +366,7 @@ pub(super) fn build_snapshot_sync(
     let roles = list_roles_sync(conn, uid)?;
     let threads = list_active_threads_sync(conn, uid)?;
     let nodes = nodes::list_nodes_sync(conn, uid)?;
+    let chains = crate::chains::list_chains_sync(conn, uid, 10)?;
     let crons = automation::list_crons_sync(conn, uid)?;
     let rules = automation::list_rules_sync(conn, uid)?;
     let matched_rule = automation::match_rule_sync(conn, uid, message)?;
@@ -479,6 +481,7 @@ pub(super) fn build_snapshot_sync(
         roles,
         threads,
         nodes,
+        chains,
         crons,
         rules,
         matched_rule,

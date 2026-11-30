@@ -8,4 +8,5 @@ mod im_integrations;
 mod nodes_lease;
 mod routing_roles;
 mod security;
+mod task_chains;
 mod threads_search;

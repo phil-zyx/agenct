@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -89,11 +89,27 @@ CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(user_id, thread_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(user_id, reply_to);
 
+CREATE TABLE IF NOT EXISTS task_chains (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    thread_id TEXT,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running'
+        CHECK(status IN ('pending_approval','running','paused','done','failed','canceled')),
+    pause_reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_chains_user ON task_chains(user_id, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     thread_id TEXT,
+    chain_id TEXT REFERENCES task_chains(id) ON DELETE SET NULL,
+    step_order INTEGER NOT NULL DEFAULT 0,
+    step_gate TEXT NOT NULL DEFAULT 'auto' CHECK(step_gate IN ('auto','human')),
     title TEXT NOT NULL,
     instruction TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('pending','running','done','failed','canceled')),
@@ -107,6 +123,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_requester ON tasks(requester_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_chain ON tasks(chain_id, step_order);
 
 CREATE TABLE IF NOT EXISTS nodes (
     id TEXT NOT NULL,
@@ -436,6 +453,47 @@ fn migrate(writer: &mut Connection) -> std::result::Result<(), Box<dyn std::erro
             }
         }
     }
+    if (1..18).contains(&current_version) {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS task_chains (
+                 id TEXT PRIMARY KEY,
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 thread_id TEXT,
+                 title TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'running'
+                     CHECK(status IN ('pending_approval','running','paused','done','failed','canceled')),
+                 pause_reason TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_task_chains_user ON task_chains(user_id, updated_at DESC);",
+        )?;
+        if table_exists("tasks")? {
+            let cols: Vec<String> = tx
+                .prepare("PRAGMA table_info(tasks)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !cols.iter().any(|c| c == "chain_id") {
+                tx.execute(
+                    "ALTER TABLE tasks ADD COLUMN chain_id TEXT REFERENCES task_chains(id) ON DELETE SET NULL",
+                    [],
+                )?;
+            }
+            if !cols.iter().any(|c| c == "step_order") {
+                tx.execute(
+                    "ALTER TABLE tasks ADD COLUMN step_order INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            if !cols.iter().any(|c| c == "step_gate") {
+                tx.execute(
+                    "ALTER TABLE tasks ADD COLUMN step_gate TEXT NOT NULL DEFAULT 'auto' CHECK(step_gate IN ('auto','human'))",
+                    [],
+                )?;
+            }
+        }
+    }
     // Idempotent: creates any table/index/trigger an older database never had.
     tx.execute_batch(SCHEMA)?;
     if (1..=12).contains(&current_version) {
@@ -618,6 +676,25 @@ impl Db {
                AND NOT EXISTS (
                    SELECT 1 FROM node_jobs j
                    WHERE j.task_id = tasks.id AND j.status IN ('queued', 'running')
+               )",
+            [now],
+        )?;
+        writer.execute(
+            "UPDATE task_chains
+             SET status = 'paused',
+                 pause_reason = CASE
+                     WHEN pause_reason = '' THEN '节点执行中断或租约已过期'
+                     ELSE pause_reason
+                 END,
+                 updated_at = ?1
+             WHERE status = 'running'
+               AND NOT EXISTS (
+                   SELECT 1 FROM tasks t
+                   WHERE t.chain_id = task_chains.id AND t.status = 'running'
+               )
+               AND EXISTS (
+                   SELECT 1 FROM tasks t
+                   WHERE t.chain_id = task_chains.id AND t.status = 'failed'
                )",
             [now],
         )?;
@@ -1373,6 +1450,67 @@ mod tests {
             .unwrap();
         assert_eq!(role, "");
         assert_eq!(on_complete, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_v17_adds_task_chains_and_task_columns() {
+        let dir =
+            std::env::temp_dir().join(format!("agenct_v17_mig_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("agenct.sqlite3");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE users (id TEXT PRIMARY KEY, gitlab_id INTEGER UNIQUE, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, is_admin INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', created_at INTEGER NOT NULL);
+                 CREATE TABLE tasks (
+                     id TEXT PRIMARY KEY,
+                     requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                     thread_id TEXT,
+                     title TEXT NOT NULL,
+                     instruction TEXT NOT NULL,
+                     status TEXT NOT NULL CHECK(status IN ('pending','running','done','failed','canceled')),
+                     result TEXT,
+                     blocked_reason TEXT NOT NULL DEFAULT '',
+                     revision INTEGER NOT NULL DEFAULT 0,
+                     on_complete TEXT NOT NULL DEFAULT '',
+                     callback_depth INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO users VALUES ('u1', 1, 'alice', 'Alice', 1, 'active', 100);
+                 INSERT INTO tasks(id, requester_id, owner_id, title, instruction, status, created_at, updated_at)
+                   VALUES ('tsk_legacy', 'u1', 'u1', 'old task', 'echo hi', 'done', 100, 100);
+                 PRAGMA user_version = 17;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&db_path).unwrap();
+        drop(db);
+        let conn = Connection::open(&db_path).unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        let (chain_id, step_order, step_gate): (Option<String>, i64, String) = conn
+            .query_row(
+                "SELECT chain_id, step_order, step_gate FROM tasks WHERE id = 'tsk_legacy'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(chain_id, None);
+        assert_eq!(step_order, 0);
+        assert_eq!(step_gate, "auto");
+        let chain_table_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_chains')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(chain_table_exists);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

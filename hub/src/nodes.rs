@@ -1008,6 +1008,23 @@ pub(crate) fn fail_orphaned_running_tasks_sync(
                )",
             params![user_id, reason, now],
         )?;
+        conn.execute(
+            "UPDATE task_chains
+             SET status = 'paused',
+                 pause_reason = ?2,
+                 updated_at = ?3
+             WHERE status = 'running'
+               AND (?1 IS NULL OR user_id = ?1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM tasks t
+                   WHERE t.chain_id = task_chains.id AND t.status = 'running'
+               )
+               AND EXISTS (
+                   SELECT 1 FROM tasks t
+                   WHERE t.chain_id = task_chains.id AND t.status = 'failed'
+               )",
+            params![user_id, truncate_bytes(reason, 240), now],
+        )?;
     }
     Ok(rows)
 }
@@ -1841,6 +1858,7 @@ pub async fn submit_result(
         cb_depth,
         will_callback,
         approval_footer,
+        chain_transition,
     ) = hub
         .db
         .write(move |conn| {
@@ -1905,6 +1923,7 @@ pub async fn submit_result(
                     String::new(),
                     0,
                     false,
+                    None,
                     None,
                 ));
             }
@@ -1984,14 +2003,64 @@ pub async fn submit_result(
                 }
                 (title, req_id, task_thread_id, on_complete, cb_depth, approval_footer)
             };
-            let will_callback = cb_depth < crate::brain::MAX_CALLBACK_DEPTH
-                && (!on_complete.trim().is_empty() || crate::brain::should_auto_digest(&content_db));
             tx.execute(
                 "UPDATE tasks
                  SET status = ?2, result = ?3, blocked_reason = ?5, revision = revision + 1, updated_at = ?4
                  WHERE id = ?1",
                 params![tid, final_status, content_db, now, blocked_db],
             )?;
+            let chain_transition = crate::chains::on_task_finished_in_tx(
+                &tx,
+                &uid,
+                &tid,
+                final_status,
+                &content_db,
+                now,
+            )?;
+            let suppress_intermediate_chat = matches!(
+                chain_transition,
+                Some(crate::chains::ChainTransition::Advanced { .. })
+            );
+            let mut approval_footer = approval_footer;
+            match &chain_transition {
+                Some(crate::chains::ChainTransition::PausedAtGate {
+                    chain_title,
+                    finished_step,
+                    next_step,
+                    next_title,
+                    ..
+                }) => {
+                    let note = format!(
+                        "> 计划「{chain_title}」第 {finished_step} 步已完成，已在第 {next_step} 步「{next_title}」前暂停等待确认。回复「继续」或在右侧抽屉点击「继续下一步」。"
+                    );
+                    approval_footer = Some(match approval_footer {
+                        Some(existing) => format!("{existing}\n\n{note}"),
+                        None => note,
+                    });
+                }
+                Some(crate::chains::ChainTransition::FailedPaused {
+                    chain_title,
+                    step_order,
+                    ..
+                }) => {
+                    let note = format!(
+                        "> 计划「{chain_title}」已在第 {step_order} 步暂停，可在右侧抽屉点击「重试本步」「跳过」或「取消计划」。"
+                    );
+                    approval_footer = Some(match approval_footer {
+                        Some(existing) => format!("{existing}\n\n{note}"),
+                        None => note,
+                    });
+                }
+                _ => {}
+            }
+            let is_chain_completed = matches!(
+                chain_transition,
+                Some(crate::chains::ChainTransition::Completed { .. })
+            );
+            let will_callback = !suppress_intermediate_chat
+                && !is_chain_completed
+                && cb_depth < crate::brain::MAX_CALLBACK_DEPTH
+                && (!on_complete.trim().is_empty() || crate::brain::should_auto_digest(&content_db));
             // Post raw result to chat immediately only when there is no automatic callback;
             // when `on_complete` triggers, keep the raw output in tasks.result / drawer and let
             // the brain post a single concise digest (falling back to raw if the callback fails).
@@ -2010,7 +2079,19 @@ pub async fn submit_result(
             } else {
                 format!("{node_name_db} ({})", label_parts.join(" / "))
             };
-            if !will_callback {
+            if let Some(crate::chains::ChainTransition::Completed {
+                ref chain_title,
+                ref summary,
+                ..
+            }) = chain_transition
+            {
+                let msg_body = format!("**[计划完成 · {chain_title}]**\n\n{summary}");
+                tx.execute(
+                    "INSERT INTO messages(user_id, thread_id, role, content, status, created_at)
+                     VALUES (?1, ?2, 'assistant', ?3, 'complete', ?4)",
+                    params![uid, task_thread_id, truncate_bytes(&msg_body, 16_000), now],
+                )?;
+            } else if !will_callback && !suppress_intermediate_chat {
                 let mut msg_body = format!("**[节点 {node_label} · {title}]**\n\n{content_db}");
                 if let Some(ref footer) = approval_footer {
                     msg_body.push_str("\n\n");
@@ -2092,6 +2173,7 @@ pub async fn submit_result(
                 cb_depth,
                 will_callback,
                 approval_footer,
+                chain_transition,
             ))
         })
         .await?;
@@ -2108,13 +2190,86 @@ pub async fn submit_result(
             task_event["backend"] = json!(backend);
         }
         hub.events.emit(user_id.clone(), "task", task_event);
+        let mut suppress_im = false;
+        let mut chain_im_override: Option<(String, String)> = None;
+        if let Some(ref tr) = chain_transition {
+            match tr {
+                crate::chains::ChainTransition::Advanced {
+                    chain_id,
+                    next_task_id,
+                    next_node_id,
+                    next_step_order,
+                    total_steps,
+                    ..
+                } => {
+                    suppress_im = true;
+                    if !next_node_id.is_empty() {
+                        hub.node_waiters.notify(&user_id, next_node_id);
+                    }
+                    hub.events.emit(
+                        user_id.clone(),
+                        "task",
+                        json!({"task_id": next_task_id, "chain_id": chain_id, "status": "running"}),
+                    );
+                    hub.events.emit(
+                        user_id.clone(),
+                        "chain",
+                        json!({
+                            "chain_id": chain_id,
+                            "status": "running",
+                            "step": next_step_order,
+                            "total_steps": total_steps,
+                        }),
+                    );
+                }
+                crate::chains::ChainTransition::PausedAtGate {
+                    chain_id,
+                    chain_title,
+                    pause_reason,
+                    ..
+                } => {
+                    hub.events.emit(
+                        user_id.clone(),
+                        "chain",
+                        json!({"chain_id": chain_id, "status": "paused", "reason": pause_reason}),
+                    );
+                    chain_im_override =
+                        Some((format!("计划待确认：{chain_title}"), pause_reason.clone()));
+                }
+                crate::chains::ChainTransition::FailedPaused {
+                    chain_id,
+                    pause_reason,
+                    ..
+                } => {
+                    hub.events.emit(
+                        user_id.clone(),
+                        "chain",
+                        json!({"chain_id": chain_id, "status": "paused", "reason": pause_reason}),
+                    );
+                }
+                crate::chains::ChainTransition::Completed {
+                    chain_id,
+                    chain_title,
+                    summary,
+                    ..
+                } => {
+                    hub.events.emit(
+                        user_id.clone(),
+                        "chain",
+                        json!({"chain_id": chain_id, "status": "done"}),
+                    );
+                    chain_im_override =
+                        Some((format!("计划已完成：{chain_title}"), summary.clone()));
+                }
+            }
+        }
         if will_callback {
             hub.events.emit(
                 user_id.clone(),
                 "stage",
                 json!({"stage": "节点已完成，正在提炼结论…"}),
             );
-        } else {
+        } else if !suppress_im {
             hub.events
                 .emit(user_id.clone(), "message", json!({"task_id": task_id}));
         }
@@ -2133,6 +2288,9 @@ pub async fn submit_result(
         tokio::spawn(async move {
             crate::integrations::gitlab::maybe_reply_task(&h_bg, &tid_bg, &node_name, &content_bg)
                 .await;
+            if suppress_im {
+                return;
+            }
             if will_callback {
                 crate::brain::run_task_callback(
                     h_bg,
@@ -2146,6 +2304,11 @@ pub async fn submit_result(
                     task_thread_id,
                     cb_depth,
                     approval_footer,
+                )
+                .await;
+            } else if let Some((im_title, im_body)) = chain_im_override {
+                crate::integrations::im::maybe_notify(
+                    &h_bg, &uid_bg, "delivery", &im_title, &im_body,
                 )
                 .await;
             } else {
@@ -2178,7 +2341,7 @@ pub async fn submit_result(
 pub async fn cancel_task(hub: &Hub, user: &User, task_id: &str) -> Result<Json<Value>> {
     let uid = user.id.clone();
     let tid = task_id.to_owned();
-    let (owner_id, requester_id, released_node_id) = hub
+    let (owner_id, requester_id, released_node_id, paused_chain_id) = hub
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
@@ -2211,12 +2374,26 @@ pub async fn cancel_task(hub: &Hub, user: &User, task_id: &str) -> Result<Json<V
                  WHERE task_id=?1 AND status IN ('queued','running')",
                 params![tid, now],
             )?;
+            let paused_chain_id = crate::chains::pause_chain_for_task_in_tx(
+                &tx,
+                &owner_id,
+                &tid,
+                "当前步骤已取消",
+                now,
+            )?;
             tx.commit()?;
-            Ok((owner_id, requester_id, released_node_id))
+            Ok((owner_id, requester_id, released_node_id, paused_chain_id))
         })
         .await?;
     if let Some(nid) = released_node_id {
         hub.node_waiters.notify(&owner_id, &nid);
+    }
+    if let Some(cid) = paused_chain_id {
+        hub.events.emit(
+            &owner_id,
+            "chain",
+            json!({"chain_id": cid, "status": "paused", "action": "step_canceled"}),
+        );
     }
     hub.events.emit(
         &owner_id,

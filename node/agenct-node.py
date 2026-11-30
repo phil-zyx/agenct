@@ -75,7 +75,9 @@ NODE_STUCK_DETECTION_ENV = "AGENCT_STUCK_DETECTION"
 NODE_PROTECT_CONTROL_PATHS_ENV = "AGENCT_PROTECT_CONTROL_PATHS"
 NODE_WORKTREE_ISOLATE_ENV = "AGENCT_WORKTREE_ISOLATE"
 NODE_VERIFY_CMD_ENV = "AGENCT_VERIFY_CMD"
+NODE_VERIFY_RETRIES_ENV = "AGENCT_VERIFY_RETRIES"
 DEFAULT_VERIFY_TIMEOUT = 900
+DEFAULT_VERIFY_RETRIES = 2
 _WORKSPACE_CONTROL_SUBPATHS = (
     ".claude",
     ".claude.json",
@@ -4134,6 +4136,61 @@ def _run_external_verify_gate(
     return False, summary
 
 
+def _resolve_target_git_repo(workdir: str, hint_text: str = "") -> str | None:
+    """Resolve the single git repo root for worktree isolation.
+
+    Supports both single-repo workdirs (`workdir == repo root`) and multi-repo parent
+    directories (when `hint_text` unambiguously matches exactly one child git repo).
+    """
+    if not workdir or not os.path.isdir(workdir) or not shutil.which("git"):
+        return None
+    real_wd = os.path.realpath(workdir)
+    top = _run_git(workdir, "rev-parse", "--show-toplevel")
+    if top.returncode == 0:
+        main_repo = os.path.realpath(top.stdout.strip())
+        if main_repo == real_wd:
+            return main_repo
+        return None
+
+    # Multi-repo parent directory: match child git repos referenced unambiguously in hint_text.
+    if not hint_text.strip():
+        return None
+    sub_repos: list[tuple[str, str]] = []
+    try:
+        entries = sorted(os.listdir(real_wd))
+    except OSError:
+        return None
+    for name in entries:
+        if name.startswith("."):
+            continue
+        full = os.path.join(real_wd, name)
+        if not os.path.isdir(full):
+            continue
+        if os.path.exists(os.path.join(full, ".git")):
+            sub_repos.append((name, os.path.realpath(full)))
+    if not sub_repos:
+        return None
+    matched: list[str] = []
+    for name, repo_path in sub_repos:
+        pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])", re.IGNORECASE)
+        if pat.search(hint_text):
+            matched.append(repo_path)
+    if len(matched) == 1:
+        return matched[0]
+    return None
+
+
+def _resolve_verify_cmd(verify_cmd: str, repo_dir: str) -> str:
+    raw = (verify_cmd or "").strip()
+    if not raw:
+        return ""
+    if raw.lower() == "auto":
+        if repo_dir and os.path.isfile(os.path.join(repo_dir, "scripts", "verify.py")):
+            return "python3 scripts/verify.py --auto-e2e-on-ui"
+        return ""
+    return raw
+
+
 class WorktreeSession:
     """Host-enforced git worktree isolation for writable node tasks.
 
@@ -4164,15 +4221,10 @@ class WorktreeSession:
         workdir: str,
         task_id: str,
         state_dir: str | None = None,
+        hint_text: str = "",
     ) -> "WorktreeSession | None":
-        if not workdir or not os.path.isdir(workdir) or not shutil.which("git"):
-            return None
-        top = _run_git(workdir, "rev-parse", "--show-toplevel")
-        if top.returncode != 0:
-            return None
-        main_repo = os.path.realpath(top.stdout.strip())
-        if main_repo != os.path.realpath(workdir):
-            # Multi-repo parent directory or subdirectory: skip implicit worktree creation.
+        main_repo = _resolve_target_git_repo(workdir, hint_text=hint_text)
+        if not main_repo:
             return None
 
         branch_proc = _run_git(main_repo, "symbolic-ref", "--quiet", "--short", "HEAD")
@@ -4299,6 +4351,7 @@ def execute_job(
     worktree_isolate: bool = False,
     verify_cmd: str = "",
     verify_timeout: int = DEFAULT_VERIFY_TIMEOUT,
+    verify_retries: int = DEFAULT_VERIFY_RETRIES,
     cleanup_ephemeral: bool = False,
 ) -> tuple[str, str, list[dict]]:
     eff_sandbox = resolve_job_sandbox(sandbox, job, allow_elevated=allow_elevated)
@@ -4307,20 +4360,28 @@ def execute_job(
     extra_env: dict[str, str] = {}
 
     if worktree_isolate and eff_sandbox != "readonly":
+        hint_text = f"{job.get('title') or ''}\n{job.get('instruction') or ''}"
         try:
-            wt = WorktreeSession.prepare(workdir, str(job.get("task_id") or ""), state_dir=state_dir)
+            wt = WorktreeSession.prepare(
+                workdir,
+                str(job.get("task_id") or ""),
+                state_dir=state_dir,
+                hint_text=hint_text,
+            )
         except WorktreeSetupError as exc:
             return "failed", str(exc), []
         if wt is not None:
             exec_workdir = wt.path
             if meta_out is not None:
                 meta_out["worktree_branch"] = wt.work_branch
+                meta_out["worktree_repo"] = os.path.basename(wt.main_repo)
             if not os.environ.get("CARGO_TARGET_DIR") and os.path.isfile(
                 os.path.join(wt.main_repo, "hub", "Cargo.toml")
             ):
                 extra_env["CARGO_TARGET_DIR"] = os.path.join(wt.main_repo, "hub", "target")
 
-    verify_str = (verify_cmd or "").strip()
+    eff_verify_cmd = _resolve_verify_cmd(verify_cmd, wt.path if wt is not None else exec_workdir)
+    max_verify_repairs = max(0, int(verify_retries))
     landed_ok = False
     try:
         status, content, attachments = _execute_job_inner(
@@ -4348,25 +4409,105 @@ def execute_job(
                 if not changed:
                     return status, content, attachments
                 verify_note = ""
-                if verify_str:
-                    ok_gate, gate_msg = _run_external_verify_gate(
-                        verify_str,
-                        wt.path,
-                        main_repo=wt.main_repo,
-                        timeout=verify_timeout,
-                        progress_cb=progress_cb,
-                    )
-                    if not ok_gate:
+                if eff_verify_cmd:
+                    repair_attempts = 0
+                    gate_ok = False
+                    gate_msg = ""
+                    for attempt in range(max_verify_repairs + 1):
+                        ok_gate, gate_msg = _run_external_verify_gate(
+                            eff_verify_cmd,
+                            wt.path,
+                            main_repo=wt.main_repo,
+                            timeout=verify_timeout,
+                            progress_cb=progress_cb,
+                        )
+                        if ok_gate:
+                            gate_ok = True
+                            break
+                        if attempt >= max_verify_repairs or cancel_event.is_set():
+                            break
+                        repair_attempts = attempt + 1
+                        if progress_cb is not None:
+                            progress_cb(
+                                f"外置门禁未通过，正在同工作区自动修复 ({repair_attempts}/{max_verify_repairs})…",
+                                gate_msg[:180],
+                            )
+                        repair_job = dict(job)
+                        captured_sid = (
+                            (meta_out or {}).get("agent_session_id")
+                            or job.get("agent_session_id")
+                            or ""
+                        )
+                        if captured_sid:
+                            repair_job["agent_session_id"] = captured_sid
+                        repair_job["instruction"] = (
+                            f"[SYSTEM VERIFY-GATE SELF-HEAL {repair_attempts}/{max_verify_repairs}]\n"
+                            "外置门禁验收未通过，请留在当前隔离工作区内仅修复以下报错，"
+                            "不要扩大改动范围，严禁执行 git push：\n\n"
+                            f"{gate_msg}"
+                        )
+                        r_status, r_content, r_attachments = _execute_job_inner(
+                            agent,
+                            repair_job,
+                            exec_workdir,
+                            sandbox,
+                            timeout,
+                            cancel_event,
+                            progress_cb,
+                            meta_out=meta_out,
+                            idle_timeout=idle_timeout,
+                            codex_tmux=codex_tmux,
+                            exec_backend=exec_backend,
+                            allow_elevated=allow_elevated,
+                            sandbox_backend=sandbox_backend,
+                            state_dir=state_dir,
+                            protect_control_paths=protect_control_paths,
+                            extra_env=extra_env,
+                            cleanup_ephemeral=cleanup_ephemeral,
+                        )
+                        if r_content.strip():
+                            content = truncate_utf8(
+                                f"{content}\n\n[verify-self-heal #{repair_attempts}]\n{r_content}"
+                            )
+                        if r_attachments:
+                            attachments = r_attachments
+                        if r_status != "completed":
+                            if meta_out is not None:
+                                meta_out["verify_failed"] = True
+                                meta_out["verify_repair_attempts"] = repair_attempts
+                            return (
+                                "failed",
+                                truncate_utf8(
+                                    f"{content}\n\n[verify-gate-failed] 自动修复第 {repair_attempts} 次未完成（status={r_status}）。\n"
+                                    "[worktree] 隔离工作区已销毁，主工作区未受影响。"
+                                ),
+                                attachments,
+                            )
+                        changed = wt.changed_files()
+                        if not changed:
+                            return r_status, content, attachments
+
+                    if not gate_ok:
                         if meta_out is not None:
                             meta_out["verify_failed"] = True
+                            meta_out["verify_repair_attempts"] = repair_attempts
+                        retry_note = (
+                            f"（已自动修复 {repair_attempts} 次仍未通过）"
+                            if repair_attempts > 0
+                            else ""
+                        )
                         return (
                             "failed",
                             truncate_utf8(
-                                f"{content}\n\n[verify-gate-failed] {gate_msg}\n[worktree] 隔离工作区已销毁，主工作区未受影响。"
+                                f"{content}\n\n[verify-gate-failed] {gate_msg}{retry_note}\n"
+                                "[worktree] 隔离工作区已销毁，主工作区未受影响。"
                             ),
                             attachments,
                         )
-                    verify_note = f"\n[verify-gate] {gate_msg}"
+                    if meta_out is not None and repair_attempts > 0:
+                        meta_out["verify_repair_attempts"] = repair_attempts
+                    heal_tag = f"（同工作区自动修复 {repair_attempts} 次后通过）" if repair_attempts > 0 else ""
+                    verify_note = f"\n[verify-gate] {gate_msg}{heal_tag}"
                 ok_land, land_info = wt.land_changes(str(job.get("title") or ""))
                 if not ok_land:
                     return (
@@ -4392,9 +4533,9 @@ def execute_job(
             )
 
         # Non-worktree mode with an explicit verify_cmd: still enforce host-side verification on writable runs.
-        if verify_str and eff_sandbox != "readonly" and status == "completed":
+        if eff_verify_cmd and eff_sandbox != "readonly" and status == "completed":
             ok_gate, gate_msg = _run_external_verify_gate(
-                verify_str,
+                eff_verify_cmd,
                 exec_workdir,
                 main_repo=exec_workdir,
                 timeout=verify_timeout,
@@ -4868,6 +5009,7 @@ def run_node_loop(args: argparse.Namespace) -> int:
     worktree_isolate = bool(getattr(args, "worktree_isolate", False))
     verify_cmd = str(getattr(args, "verify_cmd", "") or "").strip()
     verify_timeout = int(getattr(args, "verify_timeout", DEFAULT_VERIFY_TIMEOUT) or DEFAULT_VERIFY_TIMEOUT)
+    verify_retries = int(getattr(args, "verify_retries", DEFAULT_VERIFY_RETRIES))
     env_header = build_env_header(
         args.kind,
         agent,
@@ -5016,6 +5158,7 @@ def run_node_loop(args: argparse.Namespace) -> int:
                     worktree_isolate=worktree_isolate,
                     verify_cmd=verify_cmd,
                     verify_timeout=verify_timeout,
+                    verify_retries=verify_retries,
                     cleanup_ephemeral=ephemeral_job,
                 )
             finally:
@@ -5249,13 +5392,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--verify-cmd",
         default=os.environ.get(NODE_VERIFY_CMD_ENV, ""),
-        help="Host-side verification command run after writable tasks complete (non-zero fails the job and discards worktree)",
+        help="Host-side verification command run after writable tasks complete ('auto' detects repo scripts/verify.py; non-zero fails the job after self-heal retries)",
     )
     p.add_argument(
         "--verify-timeout",
         type=positive_timeout,
         default=DEFAULT_VERIFY_TIMEOUT,
         help=f"Timeout in seconds for --verify-cmd (default: {DEFAULT_VERIFY_TIMEOUT})",
+    )
+    p.add_argument(
+        "--verify-retries",
+        type=non_negative_timeout,
+        default=None,
+        help=f"Same-worktree self-heal repair attempts when --verify-cmd fails (default: {DEFAULT_VERIFY_RETRIES}, 0 disables; env: {NODE_VERIFY_RETRIES_ENV})",
     )
     p.add_argument(
         "--codex-tmux",
@@ -5326,6 +5475,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 )
     if parsed.protect_control_paths is None:
         parsed.protect_control_paths = is_protect_control_paths_enabled()
+    if parsed.verify_retries is None:
+        parsed.verify_retries = DEFAULT_VERIFY_RETRIES
+        if NODE_VERIFY_RETRIES_ENV in os.environ:
+            try:
+                parsed.verify_retries = non_negative_timeout(os.environ[NODE_VERIFY_RETRIES_ENV])
+            except argparse.ArgumentTypeError as exc:
+                print(
+                    f"Warning: invalid {NODE_VERIFY_RETRIES_ENV}: {exc}; using {DEFAULT_VERIFY_RETRIES}.",
+                    file=sys.stderr,
+                )
     if not parsed.self_check and not parsed.hub:
         p.error("the following arguments are required: --hub")
     return parsed

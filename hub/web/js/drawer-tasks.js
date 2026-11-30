@@ -46,6 +46,7 @@ export function createTasksTab({
     const roles = state.roles || [];
     const threads = state.threads || [];
     const tasks = state.tasks || [];
+    const chains = state.chains || [];
     const crons = state.crons || [];
     const nodes = state.nodes || [];
     const elevatedNodeIds = new Set(nodes.filter((n) => parseCapabilities(n.capabilities).elevated).map((n) => n.id));
@@ -98,6 +99,79 @@ export function createTasksTab({
 
     // Group tasks by implicit thread_id; outbound delegations go to their own neutral fold.
     const tasksByThread = new Map();
+    const chainByThread = new Map();
+    for (const ch of chains) {
+      if (ch.thread_id && !chainByThread.has(ch.thread_id)) {
+        chainByThread.set(ch.thread_id, ch);
+      }
+    }
+    const CHAIN_STATUS_META = {
+      pending_approval: { label: '待确认', cls: 'warn' },
+      running: { label: '自动推进中', cls: 'warn' },
+      paused: { label: '已暂停', cls: 'warn' },
+      done: { label: '计划完成', cls: 'ok' },
+      failed: { label: '计划失败', cls: '' },
+      canceled: { label: '已取消', cls: '' },
+    };
+    const STEP_ICON = {
+      done: '✓',
+      running: '●',
+      failed: '✕',
+      canceled: '⏭',
+      pending: '○',
+    };
+    const isActiveChain = (ch) => !!ch && (ch.status === 'running' || ch.status === 'paused' || ch.status === 'pending_approval');
+
+    function renderChainBox(ch) {
+      if (!ch) return '';
+      const pct = ch.total_steps > 0 ? Math.round((ch.completed_steps / ch.total_steps) * 100) : 0;
+      const stMeta = CHAIN_STATUS_META[ch.status] || { label: ch.status, cls: '' };
+      const hasFailed = (ch.steps || []).some((s) => s.status === 'failed');
+      const stepsHtml = (ch.steps || [])
+        .map((s) => {
+          const icon = STEP_ICON[s.status] || '○';
+          const roleBadge = s.role ? `<span class="chain-step-meta">${esc(s.role)}</span>` : '';
+          const gateBadge = s.gate === 'human' ? '<span class="chain-step-meta warn">确认点</span>' : '';
+          return `
+            <div class="chain-step is-${esc(s.status)}">
+              <span class="chain-step-ic" aria-hidden="true">${icon}</span>
+              <span class="chain-step-title">${esc(s.step_order)}. ${esc(s.title)}</span>
+              ${roleBadge}${gateBadge}
+            </div>`;
+        })
+        .join('');
+      const btns = [];
+      if (ch.status === 'pending_approval') {
+        btns.push(`<button type="button" class="sm primary" data-chain-id="${esc(ch.id)}" data-chain-action="approve">批准并启动</button>`);
+        btns.push(`<button type="button" class="sm danger" data-chain-id="${esc(ch.id)}" data-chain-action="cancel">取消计划</button>`);
+      } else if (ch.status === 'paused') {
+        if (hasFailed) {
+          btns.push(`<button type="button" class="sm primary" data-chain-id="${esc(ch.id)}" data-chain-action="retry_step">重试本步</button>`);
+        } else {
+          btns.push(`<button type="button" class="sm primary" data-chain-id="${esc(ch.id)}" data-chain-action="resume">继续下一步</button>`);
+        }
+        btns.push(`<button type="button" class="sm" data-chain-id="${esc(ch.id)}" data-chain-action="skip_step">跳过本步</button>`);
+        btns.push(`<button type="button" class="sm danger" data-chain-id="${esc(ch.id)}" data-chain-action="cancel">取消计划</button>`);
+      } else if (ch.status === 'running') {
+        btns.push(`<button type="button" class="sm" data-chain-id="${esc(ch.id)}" data-chain-action="pause">暂停推进</button>`);
+        btns.push(`<button type="button" class="sm danger" data-chain-id="${esc(ch.id)}" data-chain-action="cancel">取消计划</button>`);
+      }
+      const pauseNote = ch.pause_reason && ch.status !== 'running' && ch.status !== 'done'
+        ? `<div class="sandbox-block-note">${esc(ch.pause_reason)}</div>`
+        : '';
+      return `
+        <div class="chain-box">
+          <div class="chain-head">
+            <span class="chain-progress-text">多步计划 · ${ch.completed_steps}/${ch.total_steps} 步</span>
+            <span class="badge ${esc(stMeta.cls)}">${esc(stMeta.label)}</span>
+          </div>
+          <div class="chain-bar" aria-hidden="true"><span style="width:${pct}%"></span></div>
+          ${pauseNote}
+          <div class="chain-steps">${stepsHtml}</div>
+          ${btns.length ? `<div class="row mt-6">${btns.join('')}</div>` : ''}
+        </div>`;
+    }
+
     const legacyGroups = new Map();
     const standaloneCollab = [];
     const outboundCollab = [];
@@ -182,13 +256,18 @@ export function createTasksTab({
 
     function renderThreadCard(thr, { attention = false } = {}) {
       const runs = tasksByThread.get(thr.id) || [];
-      const latest = runs[0] || null;
+      const chain = chainByThread.get(thr.id) || null;
+      const latest = runs.find((r) => r.status === 'running')
+        || runs.find((r) => r.status === 'failed')
+        || runs[0]
+        || null;
       const preview = taskViews.get(latest)?.preview || cleanPreviewLine(thr.summary, 72);
       const previewHtml = preview ? `<div class="item-sub">${esc(preview)}</div>` : '';
-      const updatedAt = latest?.updated_at || thr.updated_at;
+      const updatedAt = latest?.updated_at || chain?.updated_at || thr.updated_at;
       const moreBtnHtml = `<button type="button" class="icon-btn thread-more-btn" data-thread-menu="${esc(thr.id)}" aria-label="话题操作"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-more"/></svg></button>`;
 
       if (!attention) {
+        const doneChainHtml = chain ? renderChainBox(chain) : '';
         return `
         <div class="item thread-card" role="button" tabindex="0" data-filter-thread="${esc(thr.id)}" data-thread-title="${esc(thr.title)}">
           <div class="item-head">
@@ -199,16 +278,23 @@ export function createTasksTab({
             </span>
           </div>
           ${previewHtml}
+          ${doneChainHtml}
         </div>`;
       }
 
-      const isRunning = runs.some((r) => r.status === 'running');
-      const isPending = runs.some((r) => r.status === 'pending');
+      const isRunning = runs.some((r) => r.status === 'running') || chain?.status === 'running';
+      const isPending = runs.some((r) => r.status === 'pending') || chain?.status === 'pending_approval';
       const isPendingElev = latest?.status === 'pending' && latest?.sandbox === 'elevated';
       let badgeText = '失败';
       let badgeCls = '';
-      if (isRunning) {
-        badgeText = '执行中';
+      if (chain?.status === 'paused') {
+        badgeText = '计划暂停';
+        badgeCls = 'warn';
+      } else if (chain?.status === 'pending_approval') {
+        badgeText = '待确认';
+        badgeCls = 'warn';
+      } else if (isRunning) {
+        badgeText = chain ? `第 ${chain.current_step}/${chain.total_steps} 步` : '执行中';
         badgeCls = 'warn';
       } else if (isPendingElev) {
         badgeText = '待放行';
@@ -217,7 +303,7 @@ export function createTasksTab({
         badgeText = '待处理';
         badgeCls = 'warn';
       }
-      const actions = taskActionsHtml(latest);
+      const actions = chain && isActiveChain(chain) ? [] : taskActionsHtml(latest);
 
       return `
         <div class="item thread-card" role="button" tabindex="0" data-filter-thread="${esc(thr.id)}" data-thread-title="${esc(thr.title)}">
@@ -228,8 +314,9 @@ export function createTasksTab({
               ${moreBtnHtml}
             </span>
           </div>
+          ${renderChainBox(chain)}
           ${renderBlockedHtml(latest)}
-          ${previewHtml}
+          ${chain ? '' : previewHtml}
           ${renderTaskProgress(latest)}
           ${actions.length ? `<div class="row">${actions.join('')}</div>` : ''}
         </div>`;
@@ -241,7 +328,8 @@ export function createTasksTab({
     const attentionThreadIds = new Set();
     for (const thr of threads) {
       const latest = tasksByThread.get(thr.id)?.[0];
-      if (isAttentionTask(latest)) {
+      const chain = chainByThread.get(thr.id);
+      if (isAttentionTask(latest) || isActiveChain(chain)) {
         attentionThreadIds.add(thr.id);
         attentionCards.push(renderThreadCard(thr, { attention: true }));
       }
@@ -683,6 +771,35 @@ export function createTasksTab({
         if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === el) {
           ev.preventDefault();
           onFilterThread?.(el.dataset.filterThread, el.dataset.threadTitle);
+        }
+      };
+    });
+    bodyEl.querySelectorAll('[data-chain-action]').forEach((b) => {
+      b.onclick = async (ev) => {
+        ev.stopPropagation();
+        const cid = b.dataset.chainId;
+        const action = b.dataset.chainAction;
+        if (!cid || !action) return;
+        playTap();
+        b.disabled = true;
+        try {
+          await api(`/api/chains/${encodeURIComponent(cid)}/action`, {
+            method: 'POST',
+            body: { action },
+          });
+          const labels = {
+            approve: '计划已批准并启动',
+            resume: '已继续推进下一步',
+            pause: '计划已暂停',
+            retry_step: '已重新派发失败步骤',
+            skip_step: '已跳过当前步骤',
+            cancel: '计划已取消',
+          };
+          showToast(labels[action] || '计划已更新');
+          await onRefresh();
+        } catch (err) {
+          b.disabled = false;
+          showToast(err.message);
         }
       };
     });

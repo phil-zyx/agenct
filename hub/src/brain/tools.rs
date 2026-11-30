@@ -64,12 +64,14 @@ impl ToolOutcome {
 fn side_effect_key(call: &ToolCall) -> Option<String> {
     let non_idempotent = matches!(
         call.tool.as_str(),
-        "dispatch_node" | "delegate_colleague" | "manage_cron" | "manage_rule"
+        "dispatch_node" | "delegate_colleague" | "manage_cron" | "manage_rule" | "manage_plan"
     );
     non_idempotent.then(|| {
         [
             call.tool.as_str(),
             call.action.as_deref().unwrap_or(""),
+            call.chain_id.as_deref().unwrap_or(""),
+            call.title.as_deref().unwrap_or(""),
             call.role.as_deref().unwrap_or(""),
             call.agent.as_deref().unwrap_or(""),
             call.model.as_deref().unwrap_or(""),
@@ -133,6 +135,7 @@ async fn run_tool(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result<ToolOutc
             Ok(ToolOutcome::done(tool, "已更新人设/长期记忆。"))
         }
         "manage_thread" => apply_manage_thread(ctx, call).await,
+        "manage_plan" => apply_manage_plan(ctx, call).await,
         "manage_cron" => {
             ctx.stage("正在更新定时任务…");
             apply_manage_cron(hub, user_id, call).await
@@ -992,6 +995,163 @@ async fn apply_manage_node(
             tool,
             format!("更新节点配置失败：{}。", err.1),
             format!("（更新节点配置失败：{}。）", err.1),
+        )),
+    }
+}
+
+async fn apply_manage_plan(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result<ToolOutcome> {
+    let hub = ctx.hub;
+    let user_id = ctx.user_id;
+    let tool = "manage_plan";
+    let action = call
+        .action
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match action.as_str() {
+        "create" => {
+            ctx.stage("正在创建多步推进计划…");
+            let title = call
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ctx.message.lines().next().unwrap_or("多步任务计划"))
+                .to_owned();
+            let steps = call.steps.clone().unwrap_or_default();
+            let thread_id = call
+                .thread_id
+                .clone()
+                .or_else(|| ctx.active_thread_id.clone());
+            let input = crate::chains::CreateChainInput {
+                title,
+                thread_id,
+                node_id: call.node_id.clone(),
+                auto_start: call.auto_start,
+                steps,
+            };
+            match crate::chains::create_chain_service(hub, user_id, input).await {
+                Ok(chain) => {
+                    if chain.thread_id.is_some() {
+                        ctx.active_thread_id = chain.thread_id.clone();
+                    }
+                    let step_lines = chain
+                        .steps
+                        .iter()
+                        .map(|s| {
+                            let role_seg = if s.role.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", s.role)
+                            };
+                            let gate_seg = if s.gate == "human" { "（需确认）" } else { "" };
+                            format!("{}. {}{}{}", s.step_order, s.title, role_seg, gate_seg)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    let status_note = if chain.status == "running" {
+                        "已自动启动第 1 步"
+                    } else {
+                        "等待用户确认后启动第 1 步"
+                    };
+                    Ok(ToolOutcome::done(
+                        tool,
+                        format!(
+                            "已创建多步推进计划「{}」（id=`{}`，共 {} 步，{}）：{}",
+                            chain.title, chain.id, chain.total_steps, status_note, step_lines
+                        ),
+                    ))
+                }
+                Err(err) => Ok(ToolOutcome::failed(
+                    tool,
+                    format!("创建多步计划失败：{}。", err.1),
+                    format!("（创建多步计划失败：{}。）", err.1),
+                )),
+            }
+        }
+        "approve" | "resume" | "pause" | "retry_step" | "skip_step" | "cancel" => {
+            ctx.stage("正在更新多步计划状态…");
+            let chain_id = match call
+                .chain_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(cid) => cid.to_owned(),
+                None => {
+                    let uid = user_id.to_owned();
+                    let active_tid = ctx.active_thread_id.clone();
+                    let list = hub
+                        .db
+                        .read(move |conn| crate::chains::list_chains_sync(conn, &uid, 10))
+                        .await?;
+                    let active: Vec<_> = list
+                        .into_iter()
+                        .filter(|c| !matches!(c.status.as_str(), "done" | "canceled"))
+                        .collect();
+                    let matched = if let Some(ref tid) = active_tid {
+                        active
+                            .iter()
+                            .find(|c| c.thread_id.as_deref() == Some(tid.as_str()))
+                            .map(|c| c.id.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(cid) = matched {
+                        cid
+                    } else if active.len() == 1 {
+                        active[0].id.clone()
+                    } else if active.is_empty() {
+                        return Ok(ToolOutcome::failed(
+                            tool,
+                            "当前没有进行中或暂停中的多步计划。",
+                            "（当前没有活跃的多步计划。）",
+                        ));
+                    } else {
+                        let names = active
+                            .iter()
+                            .map(|c| format!("`{}`（{}）", c.id, c.title))
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        return Ok(ToolOutcome::failed(
+                            tool,
+                            format!("存在多个活跃计划（{names}），请指定 chain_id。"),
+                            "（存在多个活跃计划，需要明确指定哪一个。）",
+                        ));
+                    }
+                }
+            };
+            match crate::chains::apply_chain_action_service(hub, user_id, &chain_id, &action).await
+            {
+                Ok(chain) => {
+                    if chain.thread_id.is_some() {
+                        ctx.active_thread_id = chain.thread_id.clone();
+                    }
+                    Ok(ToolOutcome::done(
+                        tool,
+                        format!(
+                            "已对计划「{}」（id=`{}`）执行 `{}`，当前状态={}（已完成 {}/{} 步）。",
+                            chain.title,
+                            chain.id,
+                            action,
+                            chain.status,
+                            chain.completed_steps,
+                            chain.total_steps
+                        ),
+                    ))
+                }
+                Err(err) => Ok(ToolOutcome::failed(
+                    tool,
+                    format!("更新多步计划失败：{}。", err.1),
+                    format!("（更新多步计划失败：{}。）", err.1),
+                )),
+            }
+        }
+        _ => Ok(ToolOutcome::failed(
+            tool,
+            "manage_plan.action 仅支持 create / approve / resume / pause / retry_step / skip_step / cancel。",
+            "（无效的计划操作。）",
         )),
     }
 }

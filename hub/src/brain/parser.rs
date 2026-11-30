@@ -67,6 +67,12 @@ pub(super) struct ToolCall {
     pub(super) on_complete: Option<String>,
     #[serde(default)]
     pub(super) peer: Option<String>,
+    #[serde(default)]
+    pub(super) chain_id: Option<String>,
+    #[serde(default)]
+    pub(super) auto_start: Option<bool>,
+    #[serde(default)]
+    pub(super) steps: Option<Vec<crate::chains::CreateChainStepInput>>,
 }
 
 fn minimal_tool_call(name: &str) -> ToolCall {
@@ -119,6 +125,9 @@ pub(super) fn strip_thread_tags(reply: &str) -> String {
 }
 
 pub(super) fn default_reply_for_tools(tools: &[ToolCall]) -> String {
+    if tools.iter().any(|t| t.tool == "manage_plan") {
+        return "已更新多步推进计划。".into();
+    }
     if tools.iter().any(|t| t.tool == "dispatch_node") {
         return "已派发给执行节点处理，完成后我会把结果发回来。".into();
     }

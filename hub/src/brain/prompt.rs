@@ -150,6 +150,41 @@ pub(super) fn tool_definitions(allowed_tools: Option<&[&str]>) -> Vec<Value> {
             ),
         ),
         (
+            "manage_plan",
+            fn_schema(
+                "manage_plan",
+                "创建或控制 Hub 原生多步自动推进任务链（2..8 步串行执行；默认创建即自动启动第 1 步，前序结果自动传递给下一步，仅在 gate=\"human\" 确认点或失败处暂停）",
+                json!({
+                    "action": {"type": "string", "enum": ["create", "approve", "resume", "pause", "retry_step", "skip_step", "cancel"]},
+                    "chain_id": {"type": "string", "description": "approve/resume/pause/retry_step/skip_step/cancel 时指定目标计划 chn_xxx（省略时若仅有 1 个活跃计划则自动匹配）"},
+                    "title": {"type": "string", "description": "create 时必填：该多步计划的简短总目标标题"},
+                    "thread_id": {"type": "string", "description": "可选：绑定的 thr_xxx；省略或传 new 时自动新建专属话题"},
+                    "node_id": {"type": "string", "description": "可选：默认首选执行节点 ID 或名称"},
+                    "auto_start": {"type": "boolean", "description": "create 时可选，默认 true（立即启动第 1 步）；仅在希望整份计划先待审再启动时传 false"},
+                    "steps": {
+                        "type": "array",
+                        "description": "create 时必填（2..8 步，按执行顺序排列）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string", "description": "本步简短标题"},
+                                "instruction": {"type": "string", "description": "本步清晰可执行的指令（系统会自动注入上一步结果）"},
+                                "role": {"type": "string", "description": "可选军团角色名（如 planner / executor / reviewer）"},
+                                "agent": {"type": "string", "enum": ["", "claude", "codex", "agy", "opencode"]},
+                                "model": {"type": "string"},
+                                "effort": {"type": "string", "enum": ["", "minimal", "low", "medium", "high", "xhigh", "max"]},
+                                "sandbox": {"type": "string", "enum": ["", "readonly", "workspace-write"]},
+                                "node_id": {"type": "string"},
+                                "gate": {"type": "string", "enum": ["auto", "human"], "description": "默认 auto（上一步完成后自动推进）；设为 human 时在执行本步前暂停等用户确认"}
+                            },
+                            "required": ["title", "instruction"]
+                        }
+                    }
+                }),
+                &["action"],
+            ),
+        ),
+        (
             "manage_thread",
             fn_schema(
                 "manage_thread",
@@ -189,6 +224,7 @@ pub(super) fn build_system_prompt(
     roles: &[AgentRole],
     threads: &[ThreadView],
     node_list: &[nodes::NodeView],
+    chains: &[crate::chains::ChainView],
     crons: &[automation::CronJob],
     rules: &[automation::DispatchRule],
     contacts: &[String],
@@ -306,6 +342,51 @@ pub(super) fn build_system_prompt(
             .join("\n")
     };
 
+    let chains_str = if chains.is_empty() {
+        "（无多步推进计划）".into()
+    } else {
+        truncate_bytes(
+            &chains
+                .iter()
+                .take(8)
+                .map(|c| {
+                    let pause = if c.pause_reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | 暂停原因={}", truncate_bytes(&c.pause_reason, 90))
+                    };
+                    let step_summary = c
+                        .steps
+                        .iter()
+                        .map(|s| {
+                            let gate_tag = if s.gate == "human" { "[确认]" } else { "" };
+                            format!(
+                                "{}.{}({}){}",
+                                s.step_order,
+                                truncate_bytes(&s.title, 28),
+                                s.status,
+                                gate_tag
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" -> ");
+                    format!(
+                        "- id=`{}` | 「{}」 | 状态={} ({}/{}) {} | {}",
+                        c.id,
+                        c.title,
+                        c.status,
+                        c.completed_steps,
+                        c.total_steps,
+                        pause,
+                        step_summary
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            1800,
+        )
+    };
+
     let crons_str = if crons.is_empty() {
         "（无）".into()
     } else {
@@ -408,7 +489,8 @@ pub(super) fn build_system_prompt(
 - 军团角色通过对话直接配置：当用户配置角色、切换某角色的引擎/模型/推理强度（`effort`）/沙箱或删除角色时，当轮调用 `manage_role` 落盘，并用一句简短中文确认最终生效的配置。
 - 节点默认引擎或启用白名单通过对话直接修改：当用户要求把某个节点的默认引擎切成指定引擎（如「把 homelab 默认切成 agy / opencode」）或调整启用引擎时，当轮必须调用 `manage_node` 落库生效，不要只写进 `MEMORY.md`。
 - 派发任务时优先用 `dispatch_node(role=...)`；如果用户临时说「这次换某个模型/只读看看」，通过 `model`/`effort`/`sandbox` 单次覆盖即可，不必改动原角色。
-- **Plan → Execute 默认先审再做**：用户让 `planner` 做规划/排查时，先让其只读出方案并回传给用户；**不要未经用户确认就自动触发 `executor` 改代码**。仅当用户明确要求「规划完直接自动执行 / 一条龙」时，才在 `dispatch_node` 中挂载 `on_complete` 自动衔接后续角色。
+- **多步大目标用 `manage_plan` 原生任务链推进**：当用户给出需要多阶段串行推进的目标（例如「先只读调研规划 → 等我确认后分步实现 → 最后只读 review」或「把 A、B、C 三件事按顺序自动做完」），调用 `manage_plan(action="create", steps=[...])`；默认创建后立即启动第 1 步，在需要人工确认的节点（如规划完成准备动代码前）把该步标为 `gate="human"`。当用户回复「继续 / 批准执行 / 暂停计划 / 重试这步 / 跳过这步 / 取消计划」时，直接调用 `manage_plan` 对应动作操作活跃计划。
+- **Plan → Execute 默认先审再做**：用户让 `planner` 做规划/排查时，先让其只读出方案并回传给用户；**不要未经用户确认就自动触发 `executor` 改代码**。仅当用户明确要求「规划完直接自动执行 / 一条龙」时，才在 `dispatch_node` 中挂载 `on_complete` 或在 `manage_plan` 中把后续步设为 `gate="auto"`。
 - **沙箱选用与正门放行纪律**：外层已开启 OS 隔离（`bwrap`/`seatbelt`）的节点在 `sandbox="readonly"` 下可执行只读命令；改代码、跑测试、构建或本地 `git commit` 保持默认 `workspace-write`。宿主机凭据（`~/.ssh`、`~/.config/gh`、`SSH_AUTH_SOCK`、各类 Token）在沙箱内一律隔离不可见：**当用户要求执行 `git push`、远端 SSH 或访问宿主机凭据/外部路径时，直接调用 `dispatch_node(..., require_elevation=true)` 创建待确认的单次放行任务并把 6 位 `/approve <审批码>` 告知用户确认，不要先派发注定因缺凭据失败的普通沙箱单，更严禁指示节点探测 `credential.helper`、`gh`、环境变量 Token 等旁路通道绕过沙箱**。
 
 === 当前人设风格 (SOUL) ===
@@ -429,6 +511,9 @@ pub(super) fn build_system_prompt(
 
 【执行节点 (nodes: pc=个人电脑, cloud=云端常驻容器)】
 {nodes_str}
+
+【多步自动推进计划 (plans)】
+{chains_str}
 
 【定时任务 (crons)】
 {crons_str}
@@ -462,7 +547,7 @@ mod tests {
             memory_md: long_mem,
             ..Default::default()
         };
-        let prompt = build_system_prompt(&profile, "", &[], &[], &[], &[], &[], &[], false);
+        let prompt = build_system_prompt(&profile, "", &[], &[], &[], &[], &[], &[], &[], false);
         assert!(prompt.contains("开头背景摘要"));
         assert!(prompt.contains("新规则：默认 3–5 句简洁输出"));
         assert!(prompt.contains("遗留待办 P0-1：DB 版本推进与 FTS 崩溃恢复能力"));
@@ -498,7 +583,8 @@ mod tests {
             next_retry_at: None,
             created_at: 1000,
         };
-        let prompt = build_system_prompt(&profile, "", &[], &[], &[], &[cron], &[], &[], false);
+        let prompt =
+            build_system_prompt(&profile, "", &[], &[], &[], &[], &[cron], &[], &[], false);
         let cron_line = prompt
             .lines()
             .find(|l| l.contains("id=`crn_test1234`"))

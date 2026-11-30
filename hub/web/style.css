@@ -1478,6 +1478,41 @@ label.toggle input[type="checkbox"]:focus-visible { outline: 2px solid var(--bra
 
 /* Hold-to-confirm destructive action button */
 .hold-btn { position: relative; overflow: hidden; user-select: none; -webkit-user-select: none; touch-action: none; }
+
+/* Native multi-step task chain progress inside Thread Cards */
+.chain-box {
+  margin-top: 8px; padding: 8px 10px; border-radius: 10px;
+  background: var(--soft); border: 1px solid var(--line);
+}
+.chain-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: var(--fs-meta); font-weight: 600; color: var(--text);
+}
+.chain-bar {
+  height: 4px; margin: 6px 0 8px; border-radius: 99px;
+  background: color-mix(in srgb, var(--line) 80%, transparent); overflow: hidden;
+}
+.chain-bar > span {
+  display: block; height: 100%; border-radius: inherit;
+  background: var(--brand); transition: width .24s ease;
+}
+.chain-steps { display: flex; flex-direction: column; gap: 4px; }
+.chain-step {
+  display: flex; align-items: center; gap: 6px; font-size: var(--fs-meta);
+  color: var(--muted); line-height: 1.35;
+}
+.chain-step.is-running { color: var(--text); font-weight: 600; }
+.chain-step.is-done { color: var(--muted); }
+.chain-step.is-failed { color: var(--danger); font-weight: 600; }
+.chain-step-ic { width: 14px; text-align: center; flex: none; }
+.chain-step.is-done .chain-step-ic { color: var(--ok, #16a34a); }
+.chain-step.is-running .chain-step-ic { color: var(--brand); }
+.chain-step-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chain-step-meta {
+  flex: none; padding: 1px 6px; border-radius: 99px; font-size: 11px;
+  background: var(--surface); border: 1px solid var(--line); color: var(--muted);
+}
+.chain-step-meta.warn { color: var(--warn, #d97706); border-color: color-mix(in srgb, var(--warn, #d97706) 45%, var(--line)); }
 .hold-btn::before {
   content: ""; position: absolute; inset: 0; border-radius: inherit;
   background: color-mix(in srgb, var(--danger) 24%, transparent);
