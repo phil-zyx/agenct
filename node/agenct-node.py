@@ -4184,6 +4184,88 @@ def _parse_verify_json_gates(stdout: str) -> tuple[str, list[dict]]:
     return str(parsed.get("summary") or "").strip(), gates
 
 
+_ISOLATED_BUILD_CACHE_SUBDIRS: tuple[tuple[str, str], ...] = (
+    ("CARGO_TARGET_DIR", "target"),
+    ("NPM_CONFIG_CACHE", "npm"),
+    ("PIP_CACHE_DIR", "pip"),
+    ("UV_CACHE_DIR", "uv"),
+    ("GOCACHE", "go-build"),
+    ("PYTEST_CACHE_DIR", "pytest"),
+    ("RUFF_CACHE_DIR", "ruff"),
+    ("MYPY_CACHE_DIR", "mypy"),
+)
+
+
+def _is_path_within_dir(path_val: str, root_real: str) -> bool:
+    if not path_val or not root_real:
+        return False
+    cand_real = os.path.realpath(os.path.abspath(path_val))
+    return _is_same_or_parent_dir(root_real, cand_real)
+
+
+def _is_dir_writable(path_val: str) -> bool:
+    if not path_val:
+        return False
+    cur = os.path.abspath(path_val)
+    while not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+    return os.access(cur, os.W_OK)
+
+
+def _ensure_workspace_cache_root(workdir: str) -> str:
+    cache_root = os.path.join(os.path.realpath(workdir), ".cache")
+    os.makedirs(cache_root, mode=0o700, exist_ok=True)
+    gi_path = os.path.join(cache_root, ".gitignore")
+    if not os.path.exists(gi_path):
+        with open(gi_path, "w", encoding="utf-8") as fh:
+            fh.write("*\n")
+    return cache_root
+
+
+def resolve_workspace_cache_env(
+    workdir: str,
+    base_env: dict[str, str] | os._Environ[str] | None = None,
+    *,
+    sandbox: str = "workspace-write",
+    force_all: bool = True,
+) -> dict[str, str]:
+    """Converge build/test cache directories inside writable isolated workspaces.
+
+    Readonly runs never create directories or rewrite cache environment variables.
+    """
+    if sandbox != "workspace-write" or not workdir or not os.path.isdir(workdir):
+        return {}
+    src = os.environ if base_env is None else base_env
+    workdir_real = os.path.realpath(workdir)
+    cache_root: str | None = None
+    out: dict[str, str] = {}
+
+    def _cache_subdir(sub: str) -> str:
+        nonlocal cache_root
+        if cache_root is None:
+            cache_root = _ensure_workspace_cache_root(workdir_real)
+        return os.path.join(cache_root, sub)
+
+    for key, sub in _ISOLATED_BUILD_CACHE_SUBDIRS:
+        cur = str(src.get(key) or "").strip()
+        if cur and _is_path_within_dir(cur, workdir_real):
+            out[key] = os.path.abspath(cur)
+        elif force_all or bool(cur):
+            out[key] = _cache_subdir(sub)
+
+    lower_npm = str(src.get("npm_config_cache") or "").strip()
+    if lower_npm and not _is_path_within_dir(lower_npm, workdir_real):
+        out["npm_config_cache"] = _cache_subdir("npm")
+    return out
+
+
+def _log_repo_notice(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
 def _run_external_verify_gate(
     verify_cmd: str,
     cwd: str,
@@ -4199,9 +4281,25 @@ def _run_external_verify_gate(
     if progress_cb is not None:
         progress_cb("正在运行外置门禁验收…", verify_cmd[:120])
     env = os.environ.copy()
-    if main_repo and not env.get("CARGO_TARGET_DIR"):
-        if os.path.isfile(os.path.join(main_repo, "hub", "Cargo.toml")):
-            env["CARGO_TARGET_DIR"] = os.path.join(main_repo, "hub", "target")
+    wt_cache_target = os.path.join(os.path.realpath(cwd), ".cache", "target") if cwd else ""
+    wt_cache_populated = False
+    if wt_cache_target and os.path.isdir(wt_cache_target):
+        try:
+            wt_cache_populated = any(name != ".gitignore" for name in os.listdir(wt_cache_target))
+        except OSError:
+            wt_cache_populated = False
+    cur_target = str(env.get("CARGO_TARGET_DIR") or "").strip()
+    if wt_cache_populated:
+        env["CARGO_TARGET_DIR"] = wt_cache_target
+    elif cur_target:
+        if not _is_dir_writable(cur_target) and cwd and _is_dir_writable(cwd):
+            env["CARGO_TARGET_DIR"] = os.path.join(_ensure_workspace_cache_root(cwd), "target")
+    elif main_repo and os.path.isfile(os.path.join(main_repo, "hub", "Cargo.toml")):
+        shared_target = os.path.join(main_repo, "hub", "target")
+        if _is_dir_writable(shared_target):
+            env["CARGO_TARGET_DIR"] = shared_target
+        elif cwd and _is_dir_writable(cwd):
+            env["CARGO_TARGET_DIR"] = os.path.join(_ensure_workspace_cache_root(cwd), "target")
     started = time.monotonic()
     try:
         proc = subprocess.run(
@@ -4253,68 +4351,212 @@ def _run_external_verify_gate(
     return False, summary, gates, fk
 
 
+def _discover_child_git_repos(parent_real: str) -> list[tuple[str, str]]:
+    sub_repos: list[tuple[str, str]] = []
+    try:
+        entries = sorted(os.listdir(parent_real))
+    except OSError:
+        return sub_repos
+    for name in entries:
+        if name.startswith("."):
+            continue
+        full = os.path.join(parent_real, name)
+        if not os.path.isdir(full):
+            continue
+        if os.path.exists(os.path.join(full, ".git")):
+            top_p = _run_git(full, "rev-parse", "--show-toplevel")
+            if top_p.returncode == 0 and top_p.stdout.strip():
+                sub_repos.append((name, os.path.realpath(top_p.stdout.strip())))
+            else:
+                sub_repos.append((name, os.path.realpath(full)))
+    return sub_repos
+
+
 def _resolve_target_git_repo(
     workdir: str,
     hint_text: str = "",
     *,
     project: dict | None = None,
+    target_branch: str = "",
     allow_outside: bool = False,
+    log_fn: Callable[[str], None] | None = None,
 ) -> str | None:
-    """Resolve the single git repo root for worktree isolation.
+    """Resolve the true git repo root before reading HEAD/branch/snapshots.
 
     Priority:
-      1. Explicit registered `project["repo_path"]` (resolved relative to workdir unless absolute).
-      2. Single-repo workdir (`workdir == repo root`).
-      3. Multi-repo parent directory when `hint_text` unambiguously matches one child git repo.
+      1. Explicit `project["repo_path"]` / `project["name"]` (resolving child repo when
+         `repo_path` points at a non-git parent workspace).
+      2. `workdir` itself when it is a git repository root (or inside one if `allow_outside`).
+      3. Non-git parent directory containing child git repositories, disambiguated by:
+         explicit path references in `hint_text`, `target_branch` ref or `<repo>/...` prefix,
+         unambiguous repo name in `hint_text`, or a single child git repository.
     """
     if not workdir or not os.path.isdir(workdir) or not shutil.which("git"):
         return None
     real_wd = os.path.realpath(workdir)
 
-    if isinstance(project, dict) and str(project.get("repo_path") or "").strip():
-        raw_rp = str(project["repo_path"]).strip()
-        cand = raw_rp if os.path.isabs(raw_rp) else os.path.join(real_wd, raw_rp)
-        if os.path.isdir(cand):
+    def _within_boundary(cand_real: str) -> bool:
+        return _is_same_or_parent_dir(real_wd, cand_real) or allow_outside
+
+    def _git_toplevel(cand_dir: str) -> str | None:
+        if not os.path.isdir(cand_dir):
+            return None
+        top_p = _run_git(cand_dir, "rev-parse", "--show-toplevel")
+        if top_p.returncode == 0 and top_p.stdout.strip():
+            root = os.path.realpath(top_p.stdout.strip())
+            if _within_boundary(root):
+                return root
+        return None
+
+    if isinstance(project, dict):
+        raw_rp = str(project.get("repo_path") or "").strip()
+        proj_name = str(project.get("name") or "").strip()
+        if raw_rp:
+            cand = raw_rp if os.path.isabs(raw_rp) else os.path.join(real_wd, raw_rp)
+            if not os.path.isdir(cand):
+                if log_fn:
+                    log_fn(
+                        f"[agenct-node] [repo-resolve] project repo_path '{raw_rp}' does not exist under '{real_wd}'"
+                    )
+                return None
             real_cand = os.path.realpath(cand)
-            inside = real_cand == real_wd or real_cand.startswith(real_wd + os.sep)
-            if inside or allow_outside:
-                top_p = _run_git(real_cand, "rev-parse", "--show-toplevel")
-                if top_p.returncode == 0:
-                    return os.path.realpath(top_p.stdout.strip())
-        return None
+            if not _within_boundary(real_cand):
+                if log_fn:
+                    log_fn(
+                        f"[agenct-node] [repo-resolve] project repo_path '{raw_rp}' is outside workdir boundary '{real_wd}'"
+                    )
+                return None
+            top_root = _git_toplevel(real_cand)
+            if top_root:
+                if top_root != real_wd and log_fn:
+                    log_fn(
+                        f"[agenct-node] [repo-resolve] resolved project git root '{top_root}' from '{real_wd}'"
+                    )
+                return top_root
+            if proj_name:
+                named_root = _git_toplevel(os.path.join(real_cand, proj_name))
+                if named_root:
+                    if log_fn:
+                        log_fn(
+                            f"[agenct-node] [repo-resolve] project repo_path '{raw_rp}' is not a git repo; "
+                            f"resolved child git repo '{named_root}'"
+                        )
+                    return named_root
+            if real_cand != real_wd:
+                if log_fn:
+                    log_fn(
+                        f"[agenct-node] [repo-resolve] project repo_path '{raw_rp}' is not a git repository"
+                    )
+                return None
+        elif proj_name:
+            named_root = _git_toplevel(os.path.join(real_wd, proj_name))
+            if named_root:
+                if named_root != real_wd and log_fn:
+                    log_fn(
+                        f"[agenct-node] [repo-resolve] resolved project '{proj_name}' to child git repo '{named_root}'"
+                    )
+                return named_root
 
-    top = _run_git(workdir, "rev-parse", "--show-toplevel")
-    if top.returncode == 0:
-        main_repo = os.path.realpath(top.stdout.strip())
-        if main_repo == real_wd:
-            return main_repo
-        return None
+    if os.path.exists(os.path.join(real_wd, ".git")):
+        wd_root = _git_toplevel(real_wd)
+        if wd_root:
+            return wd_root
 
-    # Multi-repo parent directory: match child git repos referenced unambiguously in hint_text.
-    if not hint_text.strip():
-        return None
-    sub_repos: list[tuple[str, str]] = []
-    try:
-        entries = sorted(os.listdir(real_wd))
-    except OSError:
-        return None
-    for name in entries:
-        if name.startswith("."):
-            continue
-        full = os.path.join(real_wd, name)
-        if not os.path.isdir(full):
-            continue
-        if os.path.exists(os.path.join(full, ".git")):
-            sub_repos.append((name, os.path.realpath(full)))
+    sub_repos = _discover_child_git_repos(real_wd)
     if not sub_repos:
+        wd_root = _git_toplevel(real_wd)
+        if wd_root:
+            return wd_root
+        if log_fn:
+            log_fn(
+                f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repository and contains no child git repos; "
+                "falling back to workdir"
+            )
         return None
-    matched: list[str] = []
-    for name, repo_path in sub_repos:
-        pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])", re.IGNORECASE)
-        if pat.search(hint_text):
-            matched.append(repo_path)
-    if len(matched) == 1:
-        return matched[0]
+
+    # 3a. Explicit path parameters in hint_text pointing at or inside a child git repo.
+    if hint_text.strip():
+        path_matched: list[str] = []
+        for token in re.findall(r"(?:/[A-Za-z0-9._-]+){2,}|(?:(?:\./)?[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+", hint_text):
+            cand_p = token if os.path.isabs(token) else os.path.join(real_wd, token)
+            norm_p = os.path.realpath(cand_p) if os.path.exists(cand_p) else os.path.abspath(cand_p)
+            for _name, repo_path in sub_repos:
+                if _is_same_or_parent_dir(repo_path, norm_p) and os.path.exists(cand_p):
+                    if repo_path not in path_matched:
+                        path_matched.append(repo_path)
+        if len(path_matched) == 1:
+            if log_fn:
+                log_fn(
+                    f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo; "
+                    f"resolved child git repo '{path_matched[0]}' from path reference"
+                )
+            return path_matched[0]
+
+    # 3b. Target branch disambiguation (existing branch ref or `<repo>/<branch>` prefix).
+    clean_tb = (target_branch or "").strip()
+    if clean_tb:
+        ref_matched = [
+            repo_path
+            for _name, repo_path in sub_repos
+            if _run_git(repo_path, "rev-parse", "--verify", "--quiet", f"refs/heads/{clean_tb}").returncode == 0
+        ]
+        if len(ref_matched) == 1:
+            if log_fn:
+                log_fn(
+                    f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo; "
+                    f"resolved child git repo '{ref_matched[0]}' owning branch '{clean_tb}'"
+                )
+            return ref_matched[0]
+        if "/" in clean_tb:
+            tb_prefix = clean_tb.split("/", 1)[0].lower()
+            prefix_matched = [rp for name, rp in sub_repos if name.lower() == tb_prefix]
+            if len(prefix_matched) == 1:
+                if log_fn:
+                    log_fn(
+                        f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo; "
+                        f"resolved child git repo '{prefix_matched[0]}' from target_branch '{clean_tb}'"
+                    )
+                return prefix_matched[0]
+
+    # 3c. Unambiguous child repo name mention in hint_text.
+    if hint_text.strip():
+        matched: list[str] = []
+        for name, repo_path in sub_repos:
+            pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])", re.IGNORECASE)
+            if pat.search(hint_text):
+                matched.append(repo_path)
+        if len(matched) == 1:
+            if log_fn:
+                log_fn(
+                    f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo; "
+                    f"resolved child git repo '{matched[0]}'"
+                )
+            return matched[0]
+        if len(matched) > 1:
+            if log_fn:
+                names = ", ".join(os.path.basename(p) for p in matched)
+                log_fn(
+                    f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo and hint matched multiple "
+                    f"child repos ({names}); falling back to workdir"
+                )
+            return None
+
+    # 3d. Single child git repository under non-git parent directory.
+    if len(sub_repos) == 1:
+        only_repo = sub_repos[0][1]
+        if log_fn:
+            log_fn(
+                f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo; "
+                f"using single child git repo '{only_repo}'"
+            )
+        return only_repo
+
+    if log_fn:
+        names = ", ".join(n for n, _ in sub_repos)
+        log_fn(
+            f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo and has multiple child git repos "
+            f"({names}) without an unambiguous target; falling back to workdir"
+        )
     return None
 
 
@@ -4381,16 +4623,45 @@ class WorktreeSession:
         if not explicit_branch:
             return None
         main_repo = _resolve_target_git_repo(
-            workdir, hint_text=hint_text, project=project, allow_outside=allow_outside
+            workdir,
+            hint_text=hint_text,
+            project=project,
+            target_branch=explicit_branch,
+            allow_outside=allow_outside,
+            log_fn=_log_repo_notice,
         )
         if not main_repo:
             return None
-        ref_proc = _run_git(main_repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{explicit_branch}")
-        if ref_proc.returncode != 0 or not ref_proc.stdout.strip():
-            return None
-        snap_commit = ref_proc.stdout.strip()
         branch_proc = _run_git(main_repo, "symbolic-ref", "--quiet", "--short", "HEAD")
         base_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
+        ref_proc = _run_git(main_repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{explicit_branch}")
+        if ref_proc.returncode == 0 and ref_proc.stdout.strip():
+            snap_commit = ref_proc.stdout.strip()
+            branch_preexisted = True
+            snap_branch = explicit_branch
+        else:
+            # First-round readonly planner/reviewer before `target_branch` is created:
+            # snapshot the resolved repository's configured base_branch or HEAD instead of
+            # silently falling back to a non-git parent directory.
+            snap_commit = ""
+            base_label = base_branch or "HEAD"
+            if isinstance(project, dict) and str(project.get("base_branch") or "").strip():
+                proj_base = str(project.get("base_branch") or "").strip()
+                pb_ref = _run_git(main_repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{proj_base}")
+                if pb_ref.returncode == 0 and pb_ref.stdout.strip():
+                    snap_commit = pb_ref.stdout.strip()
+                    base_label = proj_base
+            if not snap_commit:
+                head_proc = _run_git(main_repo, "rev-parse", "HEAD")
+                if head_proc.returncode != 0 or not head_proc.stdout.strip():
+                    return None
+                snap_commit = head_proc.stdout.strip()
+            branch_preexisted = False
+            snap_branch = ""
+            _log_repo_notice(
+                f"[agenct-node] [worktree-readonly] target_branch '{explicit_branch}' not yet created in "
+                f"'{main_repo}'; prepared baseline snapshot from {base_label}@{snap_commit[:7]}"
+            )
 
         _run_git(main_repo, "worktree", "prune")
         wt_root = os.path.join(tempfile.gettempdir(), "agenct-worktrees")
@@ -4407,10 +4678,10 @@ class WorktreeSession:
             main_repo=main_repo,
             base_branch=base_branch,
             base_commit=snap_commit,
-            work_branch=explicit_branch,
+            work_branch=snap_branch,
             path=wt_path,
             branch_only=True,
-            branch_preexisted=True,
+            branch_preexisted=branch_preexisted,
             readonly_snapshot=True,
         )
 
@@ -4427,7 +4698,12 @@ class WorktreeSession:
         allow_outside: bool = False,
     ) -> "WorktreeSession | None":
         main_repo = _resolve_target_git_repo(
-            workdir, hint_text=hint_text, project=project, allow_outside=allow_outside
+            workdir,
+            hint_text=hint_text,
+            project=project,
+            target_branch=target_branch,
+            allow_outside=allow_outside,
+            log_fn=_log_repo_notice,
         )
         if not main_repo:
             return None
@@ -4494,7 +4770,13 @@ class WorktreeSession:
         unstaged = _run_git(self.path, "diff", "--name-only").stdout.splitlines()
         staged = _run_git(self.path, "diff", "--cached", "--name-only").stdout.splitlines()
         untracked = _run_git(self.path, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
-        return sorted({p.strip() for p in (*committed, *unstaged, *staged, *untracked) if p.strip()})
+        return sorted(
+            {
+                clean
+                for p in (*committed, *unstaged, *staged, *untracked)
+                if (clean := p.strip()) and clean != ".cache" and not clean.startswith(".cache/")
+            }
+        )
 
     def diff_stat(self) -> str:
         proc = _run_git(self.path, "diff", "--shortstat", self.base_commit)
@@ -4610,6 +4892,9 @@ def execute_job(
     project_cfg = job.get("project") if isinstance(job.get("project"), dict) else None
     target_branch = str(job.get("target_branch") or "").strip()
     wt: WorktreeSession | None = None
+    resolved_direct_repo: str | None = None
+    direct_base_branch = ""
+    direct_base_commit = ""
     exec_workdir = workdir
     extra_env: dict[str, str] = {}
 
@@ -4628,24 +4913,32 @@ def execute_job(
     ) -> None:
         if meta_out is None:
             return
-        repo_path = wt.main_repo if wt is not None else (
+        repo_root = wt.main_repo if wt is not None else (resolved_direct_repo or "")
+        repo_path = repo_root or (
             str(project_cfg.get("repo_path") or "") if project_cfg else ""
         )
         repo_name = (
-            os.path.basename(wt.main_repo)
-            if wt is not None
+            os.path.basename(repo_root)
+            if repo_root
             else (str(project_cfg.get("name") or "") if project_cfg else "")
         )
+        base_br = (
+            wt.base_branch
+            if wt is not None
+            else (
+                direct_base_branch
+                or (str(project_cfg.get("base_branch") or "") if project_cfg else "")
+            )
+        )
+        base_sha = wt.base_commit[:12] if wt is not None else direct_base_commit[:12]
         meta_out["receipt"] = {
             "outcome": outcome,
             "failure_kind": failure_kind,
             "repo": repo_name,
             "repo_path": repo_path,
-            "base_branch": wt.base_branch if wt is not None else (
-                str(project_cfg.get("base_branch") or "") if project_cfg else ""
-            ),
-            "base_commit": wt.base_commit[:12] if wt is not None else "",
-            "branch": wt.work_branch if wt is not None else target_branch,
+            "base_branch": base_br,
+            "base_commit": base_sha,
+            "branch": wt.work_branch if wt is not None else "",
             "branch_kept": bool(branch_kept),
             "merged": bool(merged),
             "head_commit": head_commit,
@@ -4656,8 +4949,8 @@ def execute_job(
             "summary": summary[:600],
         }
 
+    hint_text = f"{job.get('title') or ''}\n{job.get('instruction') or ''}"
     if worktree_isolate and eff_sandbox != "readonly":
-        hint_text = f"{job.get('title') or ''}\n{job.get('instruction') or ''}"
         try:
             wt = WorktreeSession.prepare(
                 workdir,
@@ -4677,12 +4970,11 @@ def execute_job(
             if meta_out is not None:
                 meta_out["worktree_branch"] = wt.work_branch
                 meta_out["worktree_repo"] = os.path.basename(wt.main_repo)
-            if not os.environ.get("CARGO_TARGET_DIR") and os.path.isfile(
-                os.path.join(wt.main_repo, "hub", "Cargo.toml")
-            ):
-                extra_env["CARGO_TARGET_DIR"] = os.path.join(wt.main_repo, "hub", "target")
+            if eff_sandbox == "workspace-write":
+                extra_env.update(
+                    resolve_workspace_cache_env(wt.path, os.environ, sandbox=eff_sandbox, force_all=True)
+                )
     elif worktree_isolate and eff_sandbox == "readonly" and target_branch:
-        hint_text = f"{job.get('title') or ''}\n{job.get('instruction') or ''}"
         try:
             wt = WorktreeSession.prepare_readonly_snapshot(
                 workdir,
@@ -4699,8 +4991,35 @@ def execute_job(
         if wt is not None:
             exec_workdir = wt.path
             if meta_out is not None:
-                meta_out["worktree_branch"] = wt.work_branch
+                meta_out["worktree_branch"] = wt.work_branch or wt.base_branch
                 meta_out["worktree_repo"] = os.path.basename(wt.main_repo)
+
+    # When starting in a non-git parent directory without an active worktree (e.g. readonly
+    # inspection without target_branch, or worktree_isolate=False), still locate the true
+    # child/project git root so git HEAD/branch inspection runs inside the repository.
+    if wt is None and workdir and os.path.isdir(workdir) and shutil.which("git"):
+        if not os.path.exists(os.path.join(os.path.realpath(workdir), ".git")):
+            cand_repo = _resolve_target_git_repo(
+                workdir,
+                hint_text=hint_text,
+                project=project_cfg,
+                target_branch=target_branch,
+                allow_outside=(eff_sandbox == "unsafe-full"),
+                log_fn=_log_repo_notice if (worktree_isolate or project_cfg or target_branch) else None,
+            )
+            if cand_repo:
+                resolved_direct_repo = cand_repo
+                exec_workdir = cand_repo
+                br_p = _run_git(cand_repo, "symbolic-ref", "--quiet", "--short", "HEAD")
+                if br_p.returncode == 0:
+                    direct_base_branch = br_p.stdout.strip()
+                hd_p = _run_git(cand_repo, "rev-parse", "HEAD")
+                if hd_p.returncode == 0:
+                    direct_base_commit = hd_p.stdout.strip()
+                if meta_out is not None:
+                    meta_out["worktree_repo"] = os.path.basename(cand_repo)
+                    if direct_base_branch:
+                        meta_out["worktree_branch"] = direct_base_branch
 
     eff_verify_cmd = _resolve_verify_cmd(
         verify_cmd, wt.path if wt is not None else exec_workdir, project=project_cfg
@@ -4732,7 +5051,16 @@ def execute_job(
             if status == "completed":
                 changed = wt.changed_files()
                 if not changed:
-                    _record_receipt(outcome="ok", failure_kind="none", summary="执行完成，无文件改动")
+                    kept_existing = bool(wt.branch_only and wt.branch_preexisted)
+                    if kept_existing:
+                        keep_branch = True
+                    _record_receipt(
+                        outcome="ok",
+                        failure_kind="none",
+                        branch_kept=kept_existing,
+                        head_commit=wt.base_commit[:7] if kept_existing else "",
+                        summary="执行完成，无文件改动",
+                    )
                     return status, content, attachments
                 verify_note = ""
                 last_gates: list[dict] = []
@@ -4991,9 +5319,17 @@ def execute_job(
             return status, content, attachments
 
         fk = _classify_failure_kind(status, content, meta_out=meta_out)
+        ro_kept = bool(wt is not None and wt.readonly_snapshot and wt.branch_preexisted)
+        ro_head = (
+            wt.base_commit[:7]
+            if (wt is not None and wt.readonly_snapshot and wt.base_commit)
+            else direct_base_commit[:7]
+        )
         _record_receipt(
             outcome="ok" if status == "completed" else ("blocked" if fk == "sandbox" else "failed"),
             failure_kind=fk,
+            branch_kept=ro_kept,
+            head_commit=ro_head,
             summary=content.splitlines()[0][:240] if content.strip() else status,
         )
         return status, content, attachments
@@ -5105,6 +5441,8 @@ def _execute_job_inner(
         env = _build_child_base_env(sandbox=eff_sandbox)
         if extra_env:
             env.update(extra_env)
+        if eff_sandbox == "workspace-write" and os_isolated:
+            env.update(resolve_workspace_cache_env(workdir, env, sandbox=eff_sandbox, force_all=False))
         env["AGENCT_WORKDIR"] = workdir
         env["AGENCT_EVIDENCE_DIR"] = evidence_dir
         env["AGENCT_PROMPT"] = prompt

@@ -616,9 +616,9 @@ class TestUnifiedNode(unittest.TestCase):
 
         ag = node.build_cli_argv(
             "agy", "/bin/agy", "hi", "/w", "readonly", "/ev", None, None, "",
-            model="claude-opus-5-5-high", effort="minimal",
+            model="claude-opus-5-5", effort="minimal",
         )
-        self.assertEqual(ag[ag.index("--model") + 1], "claude-opus-5-5-high")
+        self.assertEqual(ag[ag.index("--model") + 1], "claude-opus-5-5")
         self.assertEqual(ag[ag.index("--effort") + 1], "low")
 
         oc = node.build_cli_argv(
@@ -3128,6 +3128,251 @@ time.sleep(10)
         )
         self.assertIn("--effort", argv_plain)
         self.assertIn("high", argv_plain)
+
+    def test_worktree_isolate_converges_build_caches_in_workspace_write_and_keeps_readonly_unchanged(self) -> None:
+        if not node.shutil.which("git"):
+            self.skipTest("git unavailable in this environment")
+        with tempfile.TemporaryDirectory() as base:
+            repo_dir = os.path.join(base, "agenct")
+            outside_cache = os.path.join(base, "host-ro-cache")
+            os.makedirs(os.path.join(repo_dir, "hub"), exist_ok=True)
+            with open(os.path.join(repo_dir, "hub", "Cargo.toml"), "w", encoding="utf-8") as fh:
+                fh.write('[package]\nname = "demo"\nversion = "0.1.0"\n')
+            subprocess.run(["git", "init", "-b", "master"], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+            host_env = {
+                "CARGO_TARGET_DIR": os.path.join(outside_cache, "cargo-target"),
+                "NPM_CONFIG_CACHE": os.path.join(outside_cache, "npm-cache"),
+                "npm_config_cache": os.path.join(outside_cache, "npm-cache-lower"),
+                "PIP_CACHE_DIR": os.path.join(outside_cache, "pip-cache"),
+            }
+            # 1. Readonly mode MUST NOT create `.cache` or rewrite cache env vars.
+            ro_env = node.resolve_workspace_cache_env(repo_dir, host_env, sandbox="readonly")
+            self.assertEqual(ro_env, {})
+            self.assertFalse(os.path.exists(os.path.join(repo_dir, ".cache")))
+
+            probe_ro = shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import json, os; print(json.dumps({"
+                    "'cargo': os.environ.get('CARGO_TARGET_DIR', ''),"
+                    "'npm': os.environ.get('NPM_CONFIG_CACHE', ''),"
+                    "'has_cache': os.path.exists('.cache')}))",
+                ]
+            )
+            with mock.patch.dict(os.environ, host_env, clear=False):
+                st_ro, out_ro, _ = node.execute_job(
+                    f"custom:{probe_ro}",
+                    {"task_id": "t_cache_ro", "title": "Readonly check", "instruction": "Inspect", "sandbox": "readonly"},
+                    repo_dir,
+                    "readonly",
+                    30,
+                    threading.Event(),
+                    lambda _s, _t: None,
+                    exec_backend="pipe",
+                    sandbox_backend="cli-native",
+                    worktree_isolate=True,
+                )
+            self.assertEqual(st_ro, "completed", msg=out_ro)
+            ro_data = json.loads(out_ro.strip().splitlines()[-1])
+            self.assertEqual(ro_data["cargo"], host_env["CARGO_TARGET_DIR"])
+            self.assertEqual(ro_data["npm"], host_env["NPM_CONFIG_CACHE"])
+            self.assertFalse(ro_data["has_cache"])
+
+            # 2. Workspace-write + worktree_isolate converges CARGO_TARGET_DIR & sibling caches into <worktree>/.cache
+            #    and ignores build artifacts in git status / changed_files.
+            sb_choice = "bwrap" if node.probe_bwrap() else "cli-native"
+            probe_rw_script = (
+                "import json, os, pathlib\n"
+                "cwd = os.path.realpath(os.getcwd())\n"
+                "cargo_dir = os.path.realpath(os.environ['CARGO_TARGET_DIR'])\n"
+                "npm_dir = os.path.realpath(os.environ['NPM_CONFIG_CACHE'])\n"
+                "npm_low = os.path.realpath(os.environ['npm_config_cache'])\n"
+                "pip_dir = os.path.realpath(os.environ['PIP_CACHE_DIR'])\n"
+                "assert cargo_dir.startswith(cwd + os.sep), (cargo_dir, cwd)\n"
+                "assert npm_dir.startswith(cwd + os.sep), (npm_dir, cwd)\n"
+                "assert npm_low.startswith(cwd + os.sep), (npm_low, cwd)\n"
+                "assert pip_dir.startswith(cwd + os.sep), (pip_dir, cwd)\n"
+                "pathlib.Path(cargo_dir).mkdir(parents=True, exist_ok=True)\n"
+                "pathlib.Path(cargo_dir, 'CACHEDIR.TAG').write_text('cache', encoding='utf-8')\n"
+                "print(json.dumps({'cwd': cwd, 'cargo': cargo_dir}))\n"
+            )
+            probe_rw = shlex.join([sys.executable, "-c", probe_rw_script])
+            meta_rw: dict = {}
+            with mock.patch.dict(os.environ, host_env, clear=False):
+                st_rw, out_rw, _ = node.execute_job(
+                    f"custom:{probe_rw}",
+                    {"task_id": "t_cache_rw", "title": "Build in worktree", "instruction": "Build"},
+                    repo_dir,
+                    "workspace-write",
+                    30,
+                    threading.Event(),
+                    lambda _s, _t: None,
+                    meta_out=meta_rw,
+                    exec_backend="pipe",
+                    sandbox_backend=sb_choice,
+                    worktree_isolate=True,
+                )
+            self.assertEqual(st_rw, "completed", msg=out_rw)
+            # Writing build artifacts inside `.cache/target` must NOT count as repo changes!
+            self.assertEqual((meta_rw.get("receipt") or {}).get("files_changed"), [])
+            self.assertFalse(os.path.exists(outside_cache))
+
+    def test_non_git_parent_resolves_subrepo_for_first_round_readonly_and_target_branch_evolution(self) -> None:
+        if not node.shutil.which("git"):
+            self.skipTest("git unavailable in this environment")
+        with tempfile.TemporaryDirectory() as base:
+            parent_dir = os.path.join(base, "qivators")
+            agenct_repo = os.path.join(parent_dir, "agenct")
+            other_repo = os.path.join(parent_dir, "other-svc")
+            for repo, marker in ((agenct_repo, "agenct-v1\n"), (other_repo, "other-v1\n")):
+                os.makedirs(repo, exist_ok=True)
+                subprocess.run(["git", "init", "-b", "master"], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+                with open(os.path.join(repo, "README.md"), "w", encoding="utf-8") as fh:
+                    fh.write(marker)
+                subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            logs: list[str] = []
+            # 1. Multi-repo non-git parent resolves `agenct` from `target_branch="agenct/self-evolve"`
+            #    even when hint_text has no repo name, and logs explicit notice.
+            resolved = node._resolve_target_git_repo(
+                parent_dir,
+                "首轮只读扫描",
+                target_branch="agenct/self-evolve",
+                log_fn=logs.append,
+            )
+            self.assertEqual(resolved, os.path.realpath(agenct_repo))
+            self.assertTrue(any("not a git repo" in line for line in logs), logs)
+
+            # Project with repo_path="." (pointing at non-git parent) + name="agenct" also resolves child repo.
+            self.assertEqual(
+                node._resolve_target_git_repo(
+                    parent_dir,
+                    "",
+                    project={"name": "agenct", "repo_path": "."},
+                ),
+                os.path.realpath(agenct_repo),
+            )
+            # Single-child non-git parent resolves automatically even without repo name in hint.
+            single_parent = os.path.join(base, "single-ws")
+            single_child = os.path.join(single_parent, "only-repo")
+            os.makedirs(single_child, exist_ok=True)
+            subprocess.run(["git", "init", "-b", "master"], cwd=single_child, check=True, capture_output=True)
+            self.assertEqual(
+                node._resolve_target_git_repo(single_parent, "check status"),
+                os.path.realpath(single_child),
+            )
+
+            # 2. Round 1 readonly planner with `target_branch="agenct/self-evolve"` (not yet created!)
+            #    mounts a detached baseline snapshot of `agenct` instead of falling back to `parent_dir`.
+            ro_inspect = shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; print(open('README.md').read().strip())",
+                ]
+            )
+            meta_r1: dict = {}
+            st_r1, out_r1, _ = node.execute_job(
+                f"custom:{ro_inspect}",
+                {
+                    "task_id": "t_sub_r1",
+                    "title": "首轮规划扫描",
+                    "instruction": "只读扫描仓库结构",
+                    "target_branch": "agenct/self-evolve",
+                    "sandbox": "readonly",
+                },
+                parent_dir,
+                "readonly",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                meta_out=meta_r1,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+            )
+            self.assertEqual(st_r1, "completed", msg=out_r1)
+            self.assertIn("agenct-v1", out_r1)
+            rec_r1 = meta_r1.get("receipt") or {}
+            self.assertEqual(rec_r1.get("repo"), "agenct")
+            self.assertEqual(rec_r1.get("repo_path"), os.path.realpath(agenct_repo))
+            self.assertEqual(rec_r1.get("base_branch"), "master")
+            self.assertTrue(rec_r1.get("base_commit"))
+            # Must NOT claim a non-existent target_branch was cleaned up ("无待保留改动")!
+            self.assertEqual(rec_r1.get("branch"), "")
+            self.assertFalse(rec_r1.get("branch_kept"))
+
+            # 3. Round 2 writable executor creates `agenct/self-evolve` inside child repo `agenct`.
+            rw_edit = shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "open('README.md', 'w').write('agenct-v2\\n'); print('evolved')",
+                ]
+            )
+            meta_r2: dict = {}
+            st_r2, out_r2, _ = node.execute_job(
+                f"custom:{rw_edit}",
+                {
+                    "task_id": "t_sub_r2",
+                    "title": "落地自演进改动",
+                    "instruction": "更新 README",
+                    "target_branch": "agenct/self-evolve",
+                },
+                parent_dir,
+                "workspace-write",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                meta_out=meta_r2,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+            )
+            self.assertEqual(st_r2, "completed", msg=out_r2)
+            rec_r2 = meta_r2.get("receipt") or {}
+            self.assertEqual(rec_r2.get("repo"), "agenct")
+            self.assertEqual(rec_r2.get("branch"), "agenct/self-evolve")
+            self.assertTrue(rec_r2.get("branch_kept"))
+            self.assertFalse(rec_r2.get("merged"))
+            with open(os.path.join(agenct_repo, "README.md"), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "agenct-v1\n")
+
+            # 4. Round 3 readonly reviewer sees `agenct-v2` on `agenct/self-evolve` and reports branch_kept=True.
+            meta_r3: dict = {}
+            st_r3, out_r3, _ = node.execute_job(
+                f"custom:{ro_inspect}",
+                {
+                    "task_id": "t_sub_r3",
+                    "title": "复核自演进分支",
+                    "instruction": "检查提交内容",
+                    "target_branch": "agenct/self-evolve",
+                    "sandbox": "readonly",
+                },
+                parent_dir,
+                "readonly",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                meta_out=meta_r3,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+            )
+            self.assertEqual(st_r3, "completed", msg=out_r3)
+            self.assertIn("agenct-v2", out_r3)
+            rec_r3 = meta_r3.get("receipt") or {}
+            self.assertEqual(rec_r3.get("branch"), "agenct/self-evolve")
+            self.assertTrue(rec_r3.get("branch_kept"))
 
 
 if __name__ == "__main__":

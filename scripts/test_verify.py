@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import io
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -59,6 +61,55 @@ class VerifyGateTests(unittest.TestCase):
                 self.assertNotIn("web_e2e", [g.name for g in gates_auto])
                 gates_explicit = verify.select_gates(root, include_e2e=True)
                 self.assertIn("web_e2e", [g.name for g in gates_explicit])
+
+    def test_build_gate_env_isolates_cache_in_workspace_write_and_preserves_readonly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td) / "worktree"
+            wt.mkdir(parents=True)
+            outside_target = str(Path(td) / "outside-ro-target")
+
+            # Readonly keeps external cache env untouched and never creates `.cache`.
+            env_ro = verify.build_gate_env(
+                wt,
+                {
+                    "HOME": td,
+                    "PATH": "/usr/bin:/bin",
+                    "AGENCT_SANDBOX": "readonly",
+                    "AGENCT_ISOLATION": "bwrap",
+                    "CARGO_TARGET_DIR": outside_target,
+                },
+            )
+            self.assertEqual(env_ro["CARGO_TARGET_DIR"], outside_target)
+            self.assertFalse((wt / ".cache").exists())
+
+            # Workspace-write inside OS sandbox converges CARGO_TARGET_DIR & NPM_CONFIG_CACHE into <worktree>/.cache.
+            env_rw = verify.build_gate_env(
+                wt,
+                {
+                    "HOME": td,
+                    "PATH": "/usr/bin:/bin",
+                    "AGENCT_SANDBOX": "workspace-write",
+                    "AGENCT_ISOLATION": "bwrap",
+                    "CARGO_TARGET_DIR": outside_target,
+                },
+            )
+            self.assertEqual(env_rw["CARGO_TARGET_DIR"], str((wt / ".cache" / "target").resolve()))
+            self.assertEqual(env_rw["NPM_CONFIG_CACHE"], str((wt / ".cache" / "npm").resolve()))
+            self.assertEqual((wt / ".cache" / ".gitignore").read_text(encoding="utf-8"), "*\n")
+
+    def test_resolve_main_repo_finds_single_child_git_repo_under_non_git_parent(self) -> None:
+        if not verify.shutil.which("git"):
+            self.skipTest("git unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            parent = Path(td) / "parent"
+            child = parent / "agenct"
+            child.mkdir(parents=True)
+            subprocess.run(["git", "init", "-b", "master"], cwd=str(child), check=True, capture_output=True)
+            stderr_buf = io.StringIO()
+            with mock.patch("sys.stderr", stderr_buf):
+                resolved = verify.resolve_main_repo(parent)
+            self.assertEqual(resolved, child.resolve())
+            self.assertIn("not a git repository", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

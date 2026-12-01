@@ -62,12 +62,37 @@ def _node_major(node_bin: str) -> int:
     return ver[0] if ver else 0
 
 
+def _is_path_within(cand: Path, root: Path) -> bool:
+    cand_res = cand.resolve()
+    root_res = root.resolve()
+    return cand_res == root_res or str(cand_res).startswith(str(root_res) + os.sep)
+
+
+def _can_write_dir(cand: Path) -> bool:
+    cur = cand
+    while not cur.exists():
+        if cur.parent == cur:
+            return False
+        cur = cur.parent
+    return os.access(str(cur), os.W_OK)
+
+
+def _ensure_local_cache_root(workdir: Path) -> Path:
+    cache_root = workdir.resolve() / ".cache"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    gi = cache_root / ".gitignore"
+    if not gi.exists():
+        gi.write_text("*\n", encoding="utf-8")
+    return cache_root
+
+
 def resolve_main_repo(workdir: Path) -> Path:
-    """Return the main repository root (resolves linked git worktrees back to their main repo)."""
+    """Return the main repository root (resolves linked worktrees and single-child non-git parents)."""
+    wd_resolved = workdir.resolve()
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--git-common-dir"],
-            cwd=str(workdir),
+            cwd=str(wd_resolved),
             text=True,
             capture_output=True,
             timeout=10,
@@ -76,16 +101,43 @@ def resolve_main_repo(workdir: Path) -> Path:
         if proc.returncode == 0 and proc.stdout.strip():
             common = Path(proc.stdout.strip())
             if not common.is_absolute():
-                common = (workdir / common).resolve()
+                common = (wd_resolved / common).resolve()
             if common.name == ".git":
-                return common.parent
+                return common.parent.resolve()
+            top = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=str(wd_resolved),
+                text=True,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            if top.returncode == 0 and top.stdout.strip():
+                return Path(top.stdout.strip()).resolve()
     except (OSError, subprocess.TimeoutExpired):
         pass
-    return workdir.resolve()
+
+    if wd_resolved.is_dir():
+        try:
+            sub_repos = [
+                entry.resolve()
+                for entry in sorted(wd_resolved.iterdir())
+                if not entry.name.startswith(".") and entry.is_dir() and (entry / ".git").exists()
+            ]
+        except OSError:
+            sub_repos = []
+        if len(sub_repos) == 1:
+            print(
+                f"[verify] workdir '{wd_resolved}' is not a git repository; using child git repo '{sub_repos[0]}'",
+                file=sys.stderr,
+                flush=True,
+            )
+            return sub_repos[0]
+    return wd_resolved
 
 
 def build_gate_env(workdir: Path, base_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Ensure cargo and Node >=20 are on PATH in headless shells and reuse Cargo target cache."""
+    """Ensure cargo and Node >=20 are on PATH and keep build caches writable inside sandboxes."""
     env_src = os.environ if base_env is None else base_env
     env = dict(env_src)
     parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
@@ -113,9 +165,51 @@ def build_gate_env(workdir: Path, base_env: dict[str, str] | None = None) -> dic
                 prepend(cands[0][1])
 
     env["PATH"] = os.pathsep.join(parts)
-    if not env.get("CARGO_TARGET_DIR"):
-        main_repo = resolve_main_repo(workdir)
-        env["CARGO_TARGET_DIR"] = str((main_repo / "hub" / "target").resolve())
+    sandbox_mode = str(env.get("AGENCT_SANDBOX") or "").strip().lower()
+    if sandbox_mode == "readonly":
+        return env
+
+    wd_resolved = workdir.resolve()
+    main_repo = resolve_main_repo(wd_resolved)
+    is_linked_worktree = main_repo != wd_resolved
+    os_isolated = str(env.get("AGENCT_ISOLATION") or "").strip().lower() in ("bwrap", "seatbelt")
+    cur_target = str(env.get("CARGO_TARGET_DIR") or "").strip()
+
+    if sandbox_mode == "workspace-write" and (is_linked_worktree or os_isolated):
+        if cur_target and _is_path_within(Path(cur_target), wd_resolved):
+            env["CARGO_TARGET_DIR"] = str(Path(cur_target).resolve())
+        else:
+            cache_root = _ensure_local_cache_root(wd_resolved)
+            env["CARGO_TARGET_DIR"] = str((cache_root / "target").resolve())
+        for key, sub in (
+            ("NPM_CONFIG_CACHE", "npm"),
+            ("PIP_CACHE_DIR", "pip"),
+            ("UV_CACHE_DIR", "uv"),
+            ("GOCACHE", "go-build"),
+        ):
+            val = str(env.get(key) or "").strip()
+            if not val or not _is_path_within(Path(val), wd_resolved):
+                cache_root = _ensure_local_cache_root(wd_resolved)
+                env[key] = str((cache_root / sub).resolve())
+        return env
+
+    wt_local_target = wd_resolved / ".cache" / "target"
+    wt_populated = wt_local_target.is_dir() and any(
+        entry.name != ".gitignore" for entry in wt_local_target.iterdir()
+    )
+    if cur_target:
+        if not _can_write_dir(Path(cur_target)) and _can_write_dir(wd_resolved):
+            cache_root = _ensure_local_cache_root(wd_resolved)
+            env["CARGO_TARGET_DIR"] = str((cache_root / "target").resolve())
+    elif is_linked_worktree and wt_populated:
+        env["CARGO_TARGET_DIR"] = str(wt_local_target.resolve())
+    else:
+        shared_target = (main_repo / "hub" / "target").resolve()
+        if not _can_write_dir(shared_target) and _can_write_dir(wd_resolved):
+            cache_root = _ensure_local_cache_root(wd_resolved)
+            env["CARGO_TARGET_DIR"] = str((cache_root / "target").resolve())
+        else:
+            env["CARGO_TARGET_DIR"] = str(shared_target)
     return env
 
 
@@ -299,6 +393,10 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     workdir = Path(args.workdir).resolve()
+    if not (workdir / "hub" / "Cargo.toml").is_file() and not (workdir / ".git").exists():
+        resolved_wd = resolve_main_repo(workdir)
+        if resolved_wd != workdir and (resolved_wd / "hub" / "Cargo.toml").is_file():
+            workdir = resolved_wd
     skip = {s.strip() for s in args.skip.split(",") if s.strip()}
     only = {s.strip() for s in args.only.split(",") if s.strip()}
     skipped: list[dict[str, Any]] = []
