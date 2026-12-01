@@ -1141,13 +1141,16 @@ async fn apply_manage_goal(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result
                 done_criteria: call.done_criteria.clone(),
                 risk_tier: call.risk_tier,
                 project: call.project.clone().or_else(|| call.project_id.clone()),
+                target_branch: call.branch.clone(),
                 thread_id,
                 max_iterations: call.max_iterations,
                 max_work_orders: call.max_work_orders,
                 auto_start: call.auto_start,
+                auto_triggered: !ctx.interactive,
             };
             match crate::goals::create_goal_service(hub, user_id, input).await {
                 Ok(goal) => {
+                    ctx.created_goals.push(goal.id.clone());
                     if goal.thread_id.is_some() {
                         ctx.active_thread_id = goal.thread_id.clone();
                     }

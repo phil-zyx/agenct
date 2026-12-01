@@ -125,6 +125,7 @@ pub(super) async fn agent_loop(
         matched_rule_target: snap.matched_rule.as_ref().map(|r| r.target_node_id.clone()),
         active_thread_id: mode.initial_thread_id.clone(),
         dispatched_tasks: Vec::new(),
+        created_goals: Vec::new(),
         approval_prompts: Vec::new(),
         done_keys: HashSet::new(),
         interactive: mode.interactive,
@@ -290,6 +291,7 @@ pub(super) async fn agent_loop(
         reply: final_reply,
         thread_id: ctx.active_thread_id,
         tasks: ctx.dispatched_tasks,
+        goals_created: ctx.created_goals,
         user_context: prepared.persist_context,
     })
 }

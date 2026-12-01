@@ -561,16 +561,23 @@ const CRON_RETRY_BASE_SECS: i64 = 60;
 const CRON_RETRY_MAX_SECS: i64 = 1800;
 
 /// Tools a cron-triggered brain run may call: no self-replicating crons/rules, no memory edits,
-/// no cross-user delegation.
-const CRON_ALLOWED_TOOLS: &[&str] = &["fetch_gitlab_commits", "dispatch_node", "manage_thread"];
+/// no cross-user delegation. `manage_goal` is allowed under strict control-plane guardrails
+/// (single active goal per project, daily budget cap, and consecutive-blocked circuit breaker).
+const CRON_ALLOWED_TOOLS: &[&str] = &[
+    "fetch_gitlab_commits",
+    "dispatch_node",
+    "manage_thread",
+    "manage_goal",
+];
 
 const CRON_PROMPT_SUFFIX: &str = "
 
 === 当前运行模式：定时任务自动触发 ===
 - 这不是用户的实时发言，用户此刻不在线等待；本轮「用户消息」就是定时任务指令本身。
 - 直接执行并输出简洁的 Markdown 汇报结论，不要反问、不要寒暄。
-- 需要数据时调用工具（如 fetch_gitlab_commits / dispatch_node），只基于工具真实结果汇报；拿不到数据就如实说明。
-- 本模式只允许调用：fetch_gitlab_commits、dispatch_node、manage_thread。";
+- 需要数据时调用工具（如 fetch_gitlab_commits / dispatch_node），需要自主持续推进小步研发时可调用 `manage_goal(action=\"create\", ...)`（受同项目单活、每日上限与连续阻塞熔断保护）。
+- 若本轮巡检判断应跳过（例如已有未结束目标、已触及今日上限、或暂无高价值改进），请勿创建目标或派单，仅输出一行以 `[SKIP]` 开头的简短说明（系统将静默记入审计日志，不刷屏打扰用户）。
+- 本模式只允许调用：fetch_gitlab_commits、dispatch_node、manage_thread、manage_goal。";
 
 /// In-process scheduler bookkeeping (single Hub instance by design).
 pub struct SchedulerState {
@@ -746,9 +753,16 @@ async fn execute_cron_job(
         .await
         .map_err(|e| e.1.to_owned())?;
         let report = out.reply;
+        let trimmed_report = report.trim();
+        if out.tasks.is_empty()
+            && out.goals_created.is_empty()
+            && trimmed_report.starts_with("[SKIP]")
+        {
+            return Ok(truncate_bytes(trimmed_report, 240));
+        }
         let msg = format!("**[定时汇报]** {}\n\n{}", job.instruction, report);
         let uid = user_id.to_owned();
-        let thread_id: Option<String> = None;
+        let thread_id: Option<String> = out.thread_id.clone();
         hub.db
             .write(move |conn| {
                 conn.execute(
@@ -770,12 +784,14 @@ async fn execute_cron_job(
             &report,
         )
         .await;
-        let dispatched = if out.tasks.is_empty() {
-            String::new()
-        } else {
-            format!("（派发 {} 个任务）", out.tasks.len())
-        };
-        return Ok(truncate_bytes(&format!("{dispatched}{report}"), 240));
+        let mut prefix = String::new();
+        if !out.goals_created.is_empty() {
+            prefix.push_str(&format!("（立项 {} 个目标）", out.goals_created.len()));
+        }
+        if !out.tasks.is_empty() {
+            prefix.push_str(&format!("（派发 {} 个任务）", out.tasks.len()));
+        }
+        return Ok(truncate_bytes(&format!("{prefix}{report}"), 240));
     }
 
     // Explicit node target: resolve optional squad role & on_complete callback and enqueue directly.

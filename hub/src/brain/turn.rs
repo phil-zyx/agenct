@@ -604,6 +604,7 @@ pub(super) struct TurnContext<'a> {
     pub(super) matched_rule_target: Option<String>,
     pub(super) active_thread_id: Option<String>,
     pub(super) dispatched_tasks: Vec<Value>,
+    pub(super) created_goals: Vec<String>,
     /// Guaranteed `(code, markdown_note)` prompts for pending one-shot elevation requests.
     pub(super) approval_prompts: Vec<(String, String)>,
     /// Keys of side-effecting calls that already succeeded this turn (prevents follow-up
@@ -634,6 +635,7 @@ pub struct AgentOutput {
     pub reply: String,
     pub thread_id: Option<String>,
     pub tasks: Vec<Value>,
+    pub goals_created: Vec<String>,
     /// Model-only context derived from the user message (e.g. image captions), persisted so
     /// follow-up turns can still refer to it.
     pub user_context: String,

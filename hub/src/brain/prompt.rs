@@ -183,6 +183,7 @@ pub(super) fn tool_definitions(allowed_tools: Option<&[&str]>) -> Vec<Value> {
                     "done_criteria": {"type": "string", "description": "create 时可选：客观完成判据（如门禁通过、独立 review 无阻断项）"},
                     "risk_tier": {"type": "integer", "enum": [0, 1, 2], "description": "风险分级：0=低风险全自动，1=标准（默认，持久分支隔离），2=高风险（最终交付前需人工确认）"},
                     "project": {"type": "string", "description": "create 时可选：绑定已注册项目名称或 ID（自动分配持久分支 agenct/<goal_id>）"},
+                    "target_branch": {"type": "string", "description": "create 时可选：显式指定持久演进分支（如 agenct/self-evolve），必须不同于项目 base_branch；用于多轮持续迭代积累绿灯提交而不触碰主分支"},
                     "thread_id": {"type": "string", "description": "create 时可选：绑定已有 thr_xxx；省略自动新建专属话题"},
                     "max_iterations": {"type": "integer", "description": "create 时可选：最大自主唤醒轮数（默认 6，上限 12）"},
                     "max_work_orders": {"type": "integer", "description": "create 时可选：最大节点工单数（默认 8，上限 20）"},

@@ -1036,3 +1036,356 @@ async fn goal_add_fact_continues_same_turn_and_wait_human_exposes_structured_dec
 
     server.abort();
 }
+
+#[tokio::test]
+async fn self_evolution_branch_isolation_single_active_circuit_breaker_and_long_options() {
+    let hub = Hub::open(test_config("https://git.example.com")).unwrap();
+    let (_cookie, _csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+
+    let proj = agenct_hub::projects::upsert_project_service(
+        &hub,
+        "u-alice",
+        agenct_hub::projects::SaveProjectInput {
+            name: "agenct".into(),
+            scope: Some("group".into()),
+            node_id: Some("homelab".into()),
+            repo_path: "agenct".into(),
+            base_branch: Some("master".into()),
+            verify_cmd: Some("python3 scripts/verify.py --json".into()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1) target_branch without bound project is rejected.
+    let err_no_proj = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "无项目指定分支".into(),
+            objective: "应拒绝".into(),
+            target_branch: Some("agenct/self-evolve".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_no_proj.0, StatusCode::BAD_REQUEST);
+
+    // 2) target_branch equal to project's base_branch (`master`) is rejected to protect main branch.
+    let err_main = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "试图直接写主分支".into(),
+            objective: "应拒绝".into(),
+            project: Some(proj.name.clone()),
+            target_branch: Some("master".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_main.0, StatusCode::BAD_REQUEST);
+
+    // 3) Valid evolution branch `agenct/self-evolve` succeeds.
+    let g1 = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "自主演进第 1 轮".into(),
+            objective: "在演进分支做边界加固".into(),
+            project: Some(proj.name.clone()),
+            target_branch: Some("agenct/self-evolve".into()),
+            auto_start: Some(false),
+            auto_triggered: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(g1.artifact_branch, "agenct/self-evolve");
+
+    // 4) Concurrent goal on the SAME branch (even manual) is rejected.
+    let err_branch_busy = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "并发写同分支".into(),
+            objective: "应拒绝".into(),
+            project: Some(proj.name.clone()),
+            target_branch: Some("agenct/self-evolve".into()),
+            auto_start: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_branch_busy.0, StatusCode::BAD_REQUEST);
+
+    // 5) Auto-triggered goal on the SAME project while g1 is `waiting` is rejected (single-active-per-project).
+    let err_proj_busy = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "同项目并发自驱".into(),
+            objective: "应拒绝".into(),
+            project: Some(proj.name.clone()),
+            auto_start: Some(false),
+            auto_triggered: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_proj_busy.0, StatusCode::BAD_REQUEST);
+
+    // 6) Long Chinese decision options (>80 UTF-8 bytes, <=180 bytes) are preserved intact without mid-word truncation.
+    let long_opt =
+        "接受现状：改动留在演进分支 agenct/self-evolve（未合入 master、未 push），本轮按已交付结项";
+    assert!(long_opt.len() > 80 && long_opt.len() <= 180);
+    let paused = agenct_hub::goals::pause_or_block_goal_with_options_service(
+        &hub,
+        "u-alice",
+        &g1.id,
+        "waiting",
+        "请确认本轮演进分支收口方式",
+        &[long_opt.to_owned()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        paused.pending_decision.unwrap().options,
+        vec![long_opt.to_owned()]
+    );
+
+    // 7) Two consecutive blocked goals trip the auto-triggered circuit breaker.
+    agenct_hub::goals::pause_or_block_goal_service(
+        &hub,
+        "u-alice",
+        &g1.id,
+        "blocked",
+        "环境故障 1",
+    )
+    .await
+    .unwrap();
+    let g2 = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "自主演进第 2 轮".into(),
+            objective: "重试演进".into(),
+            project: Some(proj.name.clone()),
+            target_branch: Some("agenct/self-evolve".into()),
+            auto_start: Some(false),
+            auto_triggered: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    agenct_hub::goals::pause_or_block_goal_service(
+        &hub,
+        "u-alice",
+        &g2.id,
+        "blocked",
+        "环境故障 2",
+    )
+    .await
+    .unwrap();
+
+    let err_breaker = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "自主演进第 3 轮（应熔断）".into(),
+            objective: "连续阻塞后不应盲目继续".into(),
+            project: Some(proj.name.clone()),
+            target_branch: Some("agenct/self-evolve".into()),
+            auto_start: Some(false),
+            auto_triggered: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_breaker.0, StatusCode::BAD_REQUEST);
+    assert!(err_breaker.1.contains("circuit breaker"));
+}
+
+#[tokio::test]
+async fn cron_self_evolution_creates_branch_goal_and_silently_skips_when_busy() {
+    let call_num = Arc::new(AtomicUsize::new(0));
+    let call_srv = call_num.clone();
+    let mock_llm = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(_body): axum::Json<Value>| {
+            let counter = call_srv.clone();
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return axum::Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_cron_create_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "manage_goal",
+                                        "arguments": json!({
+                                            "action": "create",
+                                            "title": "自主演进巡检第 1 轮",
+                                            "objective": "在演进分支做边界加固",
+                                            "project": "agenct",
+                                            "target_branch": "agenct/self-evolve",
+                                            "auto_start": false
+                                        }).to_string()
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    }));
+                }
+                axum::Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "[SKIP] 项目 agenct 已有未结束的演进目标，跳过本轮巡检。"
+                        },
+                        "finish_reason": "stop"
+                    }]
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_llm).await;
+    });
+
+    let mut cfg = test_config("https://git.example.com");
+    cfg.allow_private_outbound = true;
+    let hub = Hub::open(cfg).unwrap();
+    let (cookie, csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let router = app(hub.clone());
+
+    let (st_m, _) = req_json(
+        &router,
+        "PUT",
+        "/api/settings/models",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "brain": {
+                "url": format!("http://{addr}/v1/chat/completions"),
+                "model": "mock-brain",
+                "api_key": "sk-mock"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_m, StatusCode::OK);
+
+    agenct_hub::projects::upsert_project_service(
+        &hub,
+        "u-alice",
+        agenct_hub::projects::SaveProjectInput {
+            name: "agenct".into(),
+            scope: Some("group".into()),
+            node_id: Some("homelab".into()),
+            repo_path: "agenct".into(),
+            base_branch: Some("master".into()),
+            verify_cmd: Some("python3 scripts/verify.py --json".into()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let cron = agenct_hub::automation::create_cron_service(
+        &hub,
+        "u-alice",
+        agenct_hub::automation::CreateCronInput {
+            interval_minutes: 60,
+            daily_time_cst: None,
+            instruction: "自主巡检 agenct 仓库并在 agenct/self-evolve 上开展一轮高价值小步演进"
+                .into(),
+            target: Some("cloud".into()),
+            role: String::new(),
+            on_complete: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Mark cron immediately due for Run #1: Cron triggers brain -> creates evolution Goal on `agenct/self-evolve`.
+    let cid0 = cron.id.clone();
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET last_run_at = 0 WHERE id = ?1",
+                rusqlite::params![cid0],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let ran1 = agenct_hub::automation::run_due_crons(&hub).await.unwrap();
+    assert_eq!(ran1, 1);
+
+    let (st_g, gbody) = req_json(&router, "GET", "/api/goals", Some(&cookie), None, None).await;
+    assert_eq!(st_g, StatusCode::OK);
+    let goals = gbody.as_array().unwrap();
+    assert_eq!(goals.len(), 1);
+    assert_eq!(goals[0]["artifact_branch"], "agenct/self-evolve");
+
+    let msg_count_after_run1: i64 = hub
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE user_id = 'u-alice'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+
+    // Reset last_run_at so cron is due again immediately -> Run #2 returns `[SKIP]` silently.
+    let cid = cron.id.clone();
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET last_run_at = 0 WHERE id = ?1",
+                rusqlite::params![cid],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let ran2 = agenct_hub::automation::run_due_crons(&hub).await.unwrap();
+    assert_eq!(ran2, 1);
+
+    let msg_count_after_run2: i64 = hub
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE user_id = 'u-alice'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        msg_count_after_run2, msg_count_after_run1,
+        "[SKIP] cron turn must NOT spam chat messages"
+    );
+
+    server.abort();
+}

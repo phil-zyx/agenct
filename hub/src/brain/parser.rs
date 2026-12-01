@@ -103,7 +103,7 @@ pub(super) struct ToolCall {
     pub(super) base_branch: Option<String>,
     #[serde(default)]
     pub(super) verify_cmd: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "target_branch")]
     pub(super) branch: Option<String>,
 }
 

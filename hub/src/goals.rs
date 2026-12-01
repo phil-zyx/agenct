@@ -34,7 +34,19 @@ pub const MAX_GOAL_CRITERIA_BYTES: usize = 2000;
 pub const MAX_GOAL_SUMMARY_BYTES: usize = 2000;
 pub const MAX_GOAL_REASON_BYTES: usize = 1000;
 pub const MAX_GOAL_NOTE_BYTES: usize = 1000;
+const MAX_DECISION_OPTION_BYTES: usize = 180;
 const MAX_FACT_PAYLOAD_INPUT_BYTES: usize = 65_536;
+const DEFAULT_MAX_DAILY_AUTO_GOALS: i64 = 4;
+const MAX_ALLOWED_DAILY_AUTO_GOALS: i64 = 20;
+const CONSECUTIVE_BLOCKED_CIRCUIT_BREAKER: usize = 2;
+
+fn max_daily_auto_goals() -> i64 {
+    std::env::var("AGENCT_MAX_DAILY_AUTO_GOALS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|n| n.clamp(1, MAX_ALLOWED_DAILY_AUTO_GOALS))
+        .unwrap_or(DEFAULT_MAX_DAILY_AUTO_GOALS)
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct GoalDriverSlot {
@@ -176,6 +188,10 @@ pub struct CreateGoalInput {
     pub risk_tier: Option<i64>,
     #[serde(default)]
     pub project: Option<String>,
+    /// Optional explicit persistent branch (e.g. `agenct/self-evolve`). Must differ from
+    /// the project's `base_branch` so main/master stays isolated. Defaults to `agenct/<goal_id>`.
+    #[serde(default)]
+    pub target_branch: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
     #[serde(default)]
@@ -185,6 +201,10 @@ pub struct CreateGoalInput {
     /// When false, starts in `waiting` until human approves; default `true` (`active`).
     #[serde(default)]
     pub auto_start: Option<bool>,
+    /// Internal flag set for headless/cron self-evolution triggers to enforce single-active-per-project,
+    /// daily goal budget, and consecutive-blocked circuit breaker.
+    #[serde(skip)]
+    pub auto_triggered: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -808,6 +828,7 @@ pub async fn create_goal_service(
         None => DEFAULT_MAX_WORK_ORDERS,
     };
     let auto_start = input.auto_start.unwrap_or(true);
+    let auto_triggered = input.auto_triggered;
     let project_query = match input
         .project
         .as_deref()
@@ -822,6 +843,18 @@ pub async fn create_goal_service(
         )?),
         None => None,
     };
+    let explicit_target_branch = match input
+        .target_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(b) => Some(crate::projects::normalize_branch_name(b)?),
+        None => None,
+    };
+    if explicit_target_branch.is_some() && project_query.is_none() {
+        return Err(invalid("target_branch requires a bound project"));
+    }
     let requested_thread = match input.thread_id.as_deref().map(str::trim).filter(|s| {
         !s.is_empty() && !s.eq_ignore_ascii_case("new") && !s.eq_ignore_ascii_case("none")
     }) {
@@ -829,6 +862,7 @@ pub async fn create_goal_service(
         None => None,
     };
 
+    let daily_auto_cap = max_daily_auto_goals();
     let view = hub
         .db
         .write(move |conn| {
@@ -843,6 +877,91 @@ pub async fn create_goal_service(
                 }
                 None => None,
             };
+
+            if let (Some(proj), Some(tb)) =
+                (resolved_project.as_ref(), explicit_target_branch.as_deref())
+            {
+                if tb.eq_ignore_ascii_case(proj.base_branch.trim()) {
+                    return Err(invalid(
+                        "target_branch must differ from project base_branch to keep main branch isolated",
+                    ));
+                }
+            }
+
+            if auto_triggered {
+                let since = now - 86_400;
+                let created_last_24h: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM goals
+                     WHERE user_id = ?1 AND status != 'canceled' AND created_at >= ?2",
+                    params![uid, since],
+                    |r| r.get(0),
+                )?;
+                if created_last_24h >= daily_auto_cap {
+                    return Err(invalid(
+                        "daily autonomous goal budget reached; pausing until next window",
+                    ));
+                }
+                if let Some(proj) = resolved_project.as_ref() {
+                    let active_exists: bool = tx.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM goals
+                             WHERE user_id = ?1 AND project_id = ?2 AND status IN ('active', 'waiting')
+                         )",
+                        params![uid, proj.id],
+                        |r| r.get(0),
+                    )?;
+                    if active_exists {
+                        return Err(invalid(
+                            "project already has an active or waiting goal; skip concurrent auto-creation",
+                        ));
+                    }
+                    let mut recent_stmt = tx.prepare(
+                        "SELECT status FROM goals
+                         WHERE user_id = ?1 AND project_id = ?2 AND status != 'canceled'
+                         ORDER BY updated_at DESC, created_at DESC
+                         LIMIT ?3",
+                    )?;
+                    let recent_statuses: Vec<String> = recent_stmt
+                        .query_map(
+                            params![uid, proj.id, CONSECUTIVE_BLOCKED_CIRCUIT_BREAKER as i64],
+                            |r| r.get(0),
+                        )?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    if recent_statuses.len() == CONSECUTIVE_BLOCKED_CIRCUIT_BREAKER
+                        && recent_statuses.iter().all(|s| s == "blocked")
+                    {
+                        return Err(invalid(
+                            "consecutive blocked goals tripped self-evolution circuit breaker",
+                        ));
+                    }
+                }
+            }
+
+            let goal_id = format!("gol_{}", &Uuid::new_v4().simple().to_string()[..10]);
+            let artifact_branch = if resolved_project.is_some() {
+                explicit_target_branch.unwrap_or_else(|| format!("agenct/{goal_id}"))
+            } else {
+                String::new()
+            };
+
+            if let Some(proj) = resolved_project.as_ref() {
+                if !artifact_branch.is_empty() {
+                    let branch_busy: bool = tx.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM goals
+                             WHERE user_id = ?1 AND project_id = ?2 AND artifact_branch = ?3
+                               AND status IN ('active', 'waiting')
+                         )",
+                        params![uid, proj.id, artifact_branch],
+                        |r| r.get(0),
+                    )?;
+                    if branch_busy {
+                        return Err(invalid(
+                            "target_branch already has an active or waiting goal",
+                        ));
+                    }
+                }
+            }
 
             let thread_id = if let Some(tid) = requested_thread {
                 let exists: bool = tx.query_row(
@@ -887,12 +1006,6 @@ pub async fn create_goal_service(
                 new_tid
             };
 
-            let goal_id = format!("gol_{}", &Uuid::new_v4().simple().to_string()[..10]);
-            let artifact_branch = if resolved_project.is_some() {
-                format!("agenct/{goal_id}")
-            } else {
-                String::new()
-            };
             let initial_status = if auto_start { "active" } else { "waiting" };
             let waiting_reason = if auto_start {
                 ""
@@ -1446,7 +1559,7 @@ pub async fn pause_or_block_goal_with_options_service(
     )?;
     let clean_options: Vec<String> = options
         .iter()
-        .map(|s| truncate_bytes(s.trim(), 80))
+        .map(|s| truncate_bytes(s.trim(), MAX_DECISION_OPTION_BYTES))
         .filter(|s| !s.is_empty())
         .take(4)
         .collect();
@@ -1923,7 +2036,8 @@ async fn drive_goal_turn_inner(hub: Hub, user_id: String, goal_id: String, from_
         let suffix = "\n\n=== 当前运行模式：Goal 自主推进调度回合 ===\n\
             - 你只负责基于结构化事实做下一步决策并调用原子工具，不要复述长篇原始日志。\n\
             - 严禁空口宣布完成：只有在【已采集的结构化事实】满足完成判据时才调用 `manage_goal(action=\"complete\")`。\n\
-            - 如派发节点任务，务必带上 `goal_id` 参数以自动绑定持久分支、项目规范与回流唤醒。";
+            - 如派发节点任务，务必带上 `goal_id` 参数以自动绑定持久分支、项目规范与回流唤醒。\n\
+            - 当绑定持久分支（如 `agenct/self-evolve` 或 `agenct/<goal_id>`）时，节点绿灯提交会隔离留在该分支上（绝不修改主分支、绝不自动 push），只读 `planner`/`reviewer` 也会自动挂载该分支最新代码快照。";
 
         let out = crate::brain::run_headless_with_thread(
             &hub,

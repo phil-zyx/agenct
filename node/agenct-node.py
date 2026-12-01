@@ -4346,13 +4346,73 @@ class WorktreeSession:
         base_commit: str,
         work_branch: str,
         path: str,
+        branch_only: bool = False,
+        branch_preexisted: bool = False,
+        readonly_snapshot: bool = False,
     ) -> None:
         self.main_repo = main_repo
         self.base_branch = base_branch
         self.base_commit = base_commit
         self.work_branch = work_branch
         self.path = path
+        self.branch_only = branch_only
+        self.branch_preexisted = branch_preexisted
+        self.readonly_snapshot = readonly_snapshot
         self._cleaned = False
+
+    @classmethod
+    def prepare_readonly_snapshot(
+        cls,
+        workdir: str,
+        task_id: str,
+        *,
+        hint_text: str = "",
+        project: dict | None = None,
+        target_branch: str = "",
+        allow_outside: bool = False,
+    ) -> "WorktreeSession | None":
+        """Create a detached read-only worktree pointing at an existing `target_branch`.
+
+        Lets read-only `planner`/`reviewer` roles inspect the latest commits on a persistent
+        evolution branch (e.g. `agenct/self-evolve`) without touching `main_repo` or locking
+        the branch ref. Returns `None` if the repo or branch does not exist yet.
+        """
+        explicit_branch = (target_branch or "").strip()
+        if not explicit_branch:
+            return None
+        main_repo = _resolve_target_git_repo(
+            workdir, hint_text=hint_text, project=project, allow_outside=allow_outside
+        )
+        if not main_repo:
+            return None
+        ref_proc = _run_git(main_repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{explicit_branch}")
+        if ref_proc.returncode != 0 or not ref_proc.stdout.strip():
+            return None
+        snap_commit = ref_proc.stdout.strip()
+        branch_proc = _run_git(main_repo, "symbolic-ref", "--quiet", "--short", "HEAD")
+        base_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
+
+        _run_git(main_repo, "worktree", "prune")
+        wt_root = os.path.join(tempfile.gettempdir(), "agenct-worktrees")
+        os.makedirs(wt_root, mode=0o700, exist_ok=True)
+        safe_tid = re.sub(r"[^A-Za-z0-9._-]", "_", task_id or "ro")[:32] or "ro"
+        suffix = uuid.uuid4().hex[:6]
+        wt_path = os.path.join(wt_root, f"ro-{safe_tid}-{suffix}")
+        add_proc = _run_git(main_repo, "worktree", "add", "--detach", wt_path, snap_commit, timeout=60)
+        if add_proc.returncode != 0:
+            raise WorktreeSetupError(
+                f"[worktree-readonly] 创建只读分支快照失败（{explicit_branch}）：{_git_first_error(add_proc)}"
+            )
+        return cls(
+            main_repo=main_repo,
+            base_branch=base_branch,
+            base_commit=snap_commit,
+            work_branch=explicit_branch,
+            path=wt_path,
+            branch_only=True,
+            branch_preexisted=True,
+            readonly_snapshot=True,
+        )
 
     @classmethod
     def prepare(
@@ -4383,13 +4443,16 @@ class WorktreeSession:
             raise WorktreeSetupError("[worktree-no-head] 主仓库尚无初始提交，无法创建 worktree。")
         base_commit = head_proc.stdout.strip()
 
-        dirty_proc = _run_git(main_repo, "status", "--porcelain")
-        if dirty_proc.returncode != 0:
-            raise WorktreeSetupError(f"[worktree-status] 检查主工作区状态失败：{_git_first_error(dirty_proc)}")
-        if dirty_proc.stdout.strip():
-            raise WorktreeSetupError(
-                "[worktree-dirty] 主工作区存在未提交改动，已阻止隔离执行以避免合入冲突。"
-            )
+        explicit_branch = (target_branch or "").strip()
+        branch_only = bool(explicit_branch) and explicit_branch != base_branch
+        if not branch_only:
+            dirty_proc = _run_git(main_repo, "status", "--porcelain")
+            if dirty_proc.returncode != 0:
+                raise WorktreeSetupError(f"[worktree-status] 检查主工作区状态失败：{_git_first_error(dirty_proc)}")
+            if dirty_proc.stdout.strip():
+                raise WorktreeSetupError(
+                    "[worktree-dirty] 主工作区存在未提交改动，已阻止隔离执行以避免合入冲突。"
+                )
 
         _run_git(main_repo, "worktree", "prune")
         # Keep worktrees outside both main_repo (zero status pollution) and state_dir
@@ -4398,26 +4461,32 @@ class WorktreeSession:
         os.makedirs(wt_root, mode=0o700, exist_ok=True)
         safe_tid = re.sub(r"[^A-Za-z0-9._-]", "_", task_id or "task")[:32] or "task"
         suffix = uuid.uuid4().hex[:6]
-        explicit_branch = (target_branch or "").strip()
         work_branch = explicit_branch or f"agenct-wt/{safe_tid}-{suffix}"
         wt_path = os.path.join(wt_root, f"{safe_tid}-{suffix}")
 
-        branch_exists = (
-            bool(explicit_branch)
-            and _run_git(main_repo, "show-ref", "--verify", "--quiet", f"refs/heads/{work_branch}").returncode == 0
-        )
+        branch_ref = _run_git(main_repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{work_branch}")
+        branch_exists = bool(explicit_branch) and branch_ref.returncode == 0 and bool(branch_ref.stdout.strip())
         if branch_exists:
+            start_commit = branch_ref.stdout.strip()
             add_proc = _run_git(main_repo, "worktree", "add", wt_path, work_branch, timeout=60)
         else:
-            add_proc = _run_git(main_repo, "worktree", "add", "-b", work_branch, wt_path, base_commit, timeout=60)
+            start_commit = base_commit
+            if branch_only and project and str(project.get("base_branch") or "").strip():
+                proj_base = str(project.get("base_branch") or "").strip()
+                pb_ref = _run_git(main_repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{proj_base}")
+                if pb_ref.returncode == 0 and pb_ref.stdout.strip():
+                    start_commit = pb_ref.stdout.strip()
+            add_proc = _run_git(main_repo, "worktree", "add", "-b", work_branch, wt_path, start_commit, timeout=60)
         if add_proc.returncode != 0:
             raise WorktreeSetupError(f"[worktree-create] 创建隔离 worktree 失败：{_git_first_error(add_proc)}")
         return cls(
             main_repo=main_repo,
             base_branch=base_branch,
-            base_commit=base_commit,
+            base_commit=start_commit,
             work_branch=work_branch,
             path=wt_path,
+            branch_only=branch_only,
+            branch_preexisted=branch_exists,
         )
 
     def changed_files(self) -> list[str]:
@@ -4449,20 +4518,26 @@ class WorktreeSession:
         return True, head_sha, self.diff_stat()
 
     def land_changes(self, title: str) -> tuple[bool, str]:
-        """Squash worktree changes into one clean commit and fast-forward merge into main."""
-        dirty_main = _run_git(self.main_repo, "status", "--porcelain")
-        if dirty_main.returncode != 0 or dirty_main.stdout.strip():
-            return False, "主工作区在执行期间出现未提交改动，已中止合并并保留隔离分支。"
-        cur_branch = _run_git(self.main_repo, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
-        cur_head = _run_git(self.main_repo, "rev-parse", "HEAD").stdout.strip()
-        if cur_branch != self.base_branch or cur_head != self.base_commit:
-            return (
-                False,
-                f"主仓库基线已变动（{self.base_branch}@{self.base_commit[:7]} -> {cur_branch}@{cur_head[:7]}），已中止合并并保留隔离分支。",
-            )
+        """Squash this task's worktree changes into one clean commit.
+
+        When `self.branch_only` is True (an explicit persistent target/evolution branch),
+        the commit stays exclusively on `self.work_branch` without touching `main_repo`.
+        Otherwise, fast-forward merge into `self.base_branch`.
+        """
+        if not self.branch_only:
+            dirty_main = _run_git(self.main_repo, "status", "--porcelain")
+            if dirty_main.returncode != 0 or dirty_main.stdout.strip():
+                return False, "主工作区在执行期间出现未提交改动，已中止合并并保留隔离分支。"
+            cur_branch = _run_git(self.main_repo, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
+            cur_head = _run_git(self.main_repo, "rev-parse", "HEAD").stdout.strip()
+            if cur_branch != self.base_branch or cur_head != self.base_commit:
+                return (
+                    False,
+                    f"主仓库基线已变动（{self.base_branch}@{self.base_commit[:7]} -> {cur_branch}@{cur_head[:7]}），已中止合并并保留隔离分支。",
+                )
 
         # Preserve a single clean agent commit message if the agent already made exactly one commit
-        # with no dirty files; otherwise collapse all changes into a single commit.
+        # with no dirty files; otherwise collapse all changes from this turn into a single commit.
         wt_dirty = _run_git(self.path, "status", "--porcelain").stdout.strip()
         rev_cnt_raw = _run_git(self.path, "rev-list", "--count", f"{self.base_commit}..HEAD").stdout.strip()
         rev_cnt = int(rev_cnt_raw) if rev_cnt_raw.isdigit() else 0
@@ -4486,6 +4561,8 @@ class WorktreeSession:
                 return False, f"隔离工作区提交失败：{_git_first_error(commit_p)}"
 
         landed_sha = _run_git(self.path, "rev-parse", "--short", "HEAD").stdout.strip()
+        if self.branch_only:
+            return True, landed_sha
         merge_p = _run_git(self.main_repo, "merge", "--ff-only", self.work_branch)
         if merge_p.returncode != 0:
             return False, f"快进合入 {self.base_branch} 失败：{_git_first_error(merge_p)}"
@@ -4502,7 +4579,7 @@ class WorktreeSession:
                 _run_git(self.main_repo, "worktree", "prune")
         else:
             _run_git(self.main_repo, "worktree", "prune")
-        if delete_branch:
+        if delete_branch and not self.readonly_snapshot and not self.branch_preexisted:
             flag = "-D" if force_branch else "-d"
             _run_git(self.main_repo, "branch", flag, self.work_branch)
 
@@ -4604,6 +4681,26 @@ def execute_job(
                 os.path.join(wt.main_repo, "hub", "Cargo.toml")
             ):
                 extra_env["CARGO_TARGET_DIR"] = os.path.join(wt.main_repo, "hub", "target")
+    elif worktree_isolate and eff_sandbox == "readonly" and target_branch:
+        hint_text = f"{job.get('title') or ''}\n{job.get('instruction') or ''}"
+        try:
+            wt = WorktreeSession.prepare_readonly_snapshot(
+                workdir,
+                str(job.get("task_id") or ""),
+                hint_text=hint_text,
+                project=project_cfg,
+                target_branch=target_branch,
+                allow_outside=False,
+            )
+        except WorktreeSetupError as exc:
+            err_text = str(exc)
+            _record_receipt(outcome="failed", failure_kind="env", summary=err_text)
+            return "failed", err_text, []
+        if wt is not None:
+            exec_workdir = wt.path
+            if meta_out is not None:
+                meta_out["worktree_branch"] = wt.work_branch
+                meta_out["worktree_repo"] = os.path.basename(wt.main_repo)
 
     eff_verify_cmd = _resolve_verify_cmd(
         verify_cmd, wt.path if wt is not None else exec_workdir, project=project_cfg
@@ -4631,7 +4728,7 @@ def execute_job(
             extra_env=extra_env,
             cleanup_ephemeral=cleanup_ephemeral,
         )
-        if wt is not None:
+        if wt is not None and not wt.readonly_snapshot:
             if status == "completed":
                 changed = wt.changed_files()
                 if not changed:
@@ -4798,28 +4895,49 @@ def execute_job(
                         attachments,
                     )
                 landed_ok = True
+                if wt.branch_only:
+                    keep_branch = True
                 if land_info:
                     if meta_out is not None:
                         meta_out["worktree_commit"] = land_info
-                    _record_receipt(
-                        outcome="ok",
-                        failure_kind="none",
-                        branch_kept=False,
-                        merged=True,
-                        head_commit=land_info,
-                        files_changed=changed,
-                        diff_stat=dstat,
-                        gates=last_gates,
-                        repair_attempts=repair_attempts,
-                        summary=f"已合入 {wt.base_branch}@{land_info}（{len(changed)} 个文件）",
-                    )
-                    content = truncate_utf8(
-                        f"{content}{verify_note}\n\n[worktree] 已合入 {wt.base_branch}@{land_info}（{len(changed)} 个文件，未推送远端）。"
-                    )
+                    if wt.branch_only:
+                        _record_receipt(
+                            outcome="ok",
+                            failure_kind="none",
+                            branch_kept=True,
+                            merged=False,
+                            head_commit=land_info,
+                            files_changed=changed,
+                            diff_stat=dstat,
+                            gates=last_gates,
+                            repair_attempts=repair_attempts,
+                            summary=f"已提交到隔离分支 {wt.work_branch}@{land_info}（{len(changed)} 个文件，未合入 {wt.base_branch}）",
+                        )
+                        content = truncate_utf8(
+                            f"{content}{verify_note}\n\n[worktree] 已提交到持久分支 {wt.work_branch}@{land_info}（{len(changed)} 个文件，未合入 {wt.base_branch}、未推送远端）。"
+                        )
+                    else:
+                        _record_receipt(
+                            outcome="ok",
+                            failure_kind="none",
+                            branch_kept=False,
+                            merged=True,
+                            head_commit=land_info,
+                            files_changed=changed,
+                            diff_stat=dstat,
+                            gates=last_gates,
+                            repair_attempts=repair_attempts,
+                            summary=f"已合入 {wt.base_branch}@{land_info}（{len(changed)} 个文件）",
+                        )
+                        content = truncate_utf8(
+                            f"{content}{verify_note}\n\n[worktree] 已合入 {wt.base_branch}@{land_info}（{len(changed)} 个文件，未推送远端）。"
+                        )
                 else:
                     _record_receipt(
                         outcome="ok",
                         failure_kind="none",
+                        branch_kept=wt.branch_only and wt.branch_preexisted,
+                        merged=False,
                         gates=last_gates,
                         repair_attempts=repair_attempts,
                         summary="外置门禁通过，无文件变更",

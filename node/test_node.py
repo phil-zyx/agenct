@@ -2992,10 +2992,112 @@ time.sleep(10)
             self.assertEqual(st2, "completed", msg=out2)
             rec2 = meta2.get("receipt") or {}
             self.assertEqual(rec2.get("outcome"), "ok")
-            self.assertTrue(rec2.get("merged"))
+            # Explicit target_branch stays isolated on the persistent branch and NEVER mutates master.
+            self.assertFalse(rec2.get("merged"))
+            self.assertTrue(rec2.get("branch_kept"))
+            self.assertEqual(rec2.get("branch"), "agenct/goal-persist")
+            self.assertTrue(rec2.get("head_commit"))
             self.assertEqual(rec2.get("gates"), [{"name": "unit", "status": "pass", "secs": 0.1, "error": ""}])
             with open(os.path.join(repo_dir, "app.txt"), encoding="utf-8") as fh:
-                self.assertEqual(fh.read(), "step1\nstep2\n")
+                self.assertEqual(fh.read(), "v1\n")
+            branch_blob = subprocess.run(
+                ["git", "show", "agenct/goal-persist:app.txt"],
+                cwd=repo_dir,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            self.assertEqual(branch_blob, "step1\nstep2\n")
+
+            # 3. Read-only reviewer/planner on the same target_branch mounts a detached snapshot
+            #    and sees `step1\nstep2\n` even though master is still `v1\n` (and even if master is dirty!).
+            with open(os.path.join(repo_dir, "local_wip.txt"), "w", encoding="utf-8") as fh:
+                fh.write("user dirty file\n")
+            ro_cmd = shlex.join([
+                sys.executable,
+                "-c",
+                "data = open('app.txt').read(); assert data == 'step1\\nstep2\\n', repr(data); print('RO_SEES_EVOLVE')",
+            ])
+            meta3: dict = {}
+            st3, out3, _ = node.execute_job(
+                f"custom:{ro_cmd}",
+                {
+                    "task_id": "t_env_3",
+                    "title": "Read-only review on target_branch",
+                    "instruction": "Review evolution branch",
+                    "target_branch": "agenct/goal-persist",
+                    "project": {
+                        "id": "prj_1",
+                        "name": "proj-x",
+                        "repo_path": "proj-x",
+                        "base_branch": "master",
+                    },
+                },
+                parent_dir,
+                "readonly",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                meta_out=meta3,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+            )
+            self.assertEqual(st3, "completed", msg=out3)
+            self.assertIn("RO_SEES_EVOLVE", out3)
+
+            # 4. A third writable evolution round appends a NEW incremental commit on `agenct/goal-persist`
+            #    (preserving prior commit history) even while master has an uncommitted local file.
+            step3_cmd = shlex.join([
+                sys.executable,
+                "-c",
+                "cur = open('app.txt').read(); open('app.txt', 'w').write(cur + 'step3\\n'); print('wrote step3')",
+            ])
+            meta4: dict = {}
+            st4, out4, _ = node.execute_job(
+                f"custom:{step3_cmd}",
+                {
+                    "task_id": "t_env_4",
+                    "title": "Step 3 incremental evolve",
+                    "instruction": "Append step3",
+                    "target_branch": "agenct/goal-persist",
+                    "project": {
+                        "id": "prj_1",
+                        "name": "proj-x",
+                        "repo_path": "proj-x",
+                        "base_branch": "master",
+                        "verify_cmd": json_ok_gate,
+                    },
+                },
+                parent_dir,
+                "workspace-write",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                meta_out=meta4,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+            )
+            self.assertEqual(st4, "completed", msg=out4)
+            rev_count = subprocess.run(
+                ["git", "rev-list", "--count", "master..agenct/goal-persist"],
+                cwd=repo_dir,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertGreaterEqual(int(rev_count), 2)
+            branch_blob3 = subprocess.run(
+                ["git", "show", "agenct/goal-persist:app.txt"],
+                cwd=repo_dir,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            self.assertEqual(branch_blob3, "step1\nstep2\nstep3\n")
+            with open(os.path.join(repo_dir, "app.txt"), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "v1\n")
 
     def test_build_agy_argv_omits_effort_when_model_embeds_effort_suffix(self):
         argv_conflict = node._build_agy_argv(
