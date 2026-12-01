@@ -4,8 +4,9 @@ use super::{
     turn::{build_snapshot_sync, AgentMode},
 };
 use crate::{
-    config::{now_unix, truncate_bytes},
+    config::{now_unix, truncate_bytes, truncate_head_tail_bytes},
     db::record_audit,
+    receipt::{format_receipt_for_brain, TaskReceipt},
     Hub,
 };
 use rusqlite::params;
@@ -84,6 +85,7 @@ pub async fn run_task_callback(
     task_thread_id: Option<String>,
     callback_depth: i64,
     approval_footer: Option<String>,
+    receipt: Option<TaskReceipt>,
 ) {
     let next_depth = callback_depth + 1;
     if next_depth > MAX_CALLBACK_DEPTH {
@@ -103,19 +105,26 @@ pub async fn run_task_callback(
         &["update_memory", "manage_thread"]
     };
 
-    let truncated_result = truncate_bytes(result_content.trim(), 6000);
+    // Preserve BOTH head (agent summary) and tail (host verify/worktree/error markers) so
+    // trailing failure diagnostics are NEVER truncated away.
+    let truncated_result = truncate_head_tail_bytes(result_content.trim(), 2400, 3200);
+    let receipt_block = receipt
+        .as_ref()
+        .map(|r| format!("{}\n\n", format_receipt_for_brain(r)))
+        .unwrap_or_default();
     let (instruction, prompt_suffix, audit_action, msg_header, im_title) = if has_followup {
         let instr = format!(
             "{}\n任务「{}」（id=`{}`，执行节点：{}，状态：{}）已返回结果。\n\
              既定后续验收/跟进要求：{}\n\n\
-             【节点执行结果】\n{}\n\n\
-             请用自然简洁的中文总结给用户（3～5 句、≤6 行以内）：直接说清结果与关键事实，最后如有具体文件/commit/任务ID/附件或链接顺手带一句（没有就别凑）；禁止套用「待审批：」「结论：」「来源：」这种机械前缀；节点原始报告已保存在右侧抽屉「查看结果」，切勿重复粘贴；如需要可调用允许的工具更新长期记忆、归档线程{}。",
+             {}【节点执行结果】\n{}\n\n\
+             请用自然简洁的中文总结给用户（3～5 句、≤6 行以内）：一切事实必须严格以【系统结构化回执】和尾部节点标记为准，严禁编造或猜测失败原因；直接说清结果与关键事实，最后如有具体文件/commit/分支/任务ID/附件或链接顺手带一句（没有就别凑）；禁止套用「待审批：」「结论：」「来源：」这种机械前缀；节点原始报告已保存在右侧抽屉「查看结果」，切勿重复粘贴；如需要可调用允许的工具更新长期记忆、归档线程{}。",
             crate::llm::TASK_CALLBACK_MARKER,
             task_title,
             task_id,
             node_name,
             task_status,
             on_complete.trim(),
+            receipt_block,
             truncated_result,
             if allow_followup_dispatch {
                 "或继续派发下一步节点任务"
@@ -125,8 +134,9 @@ pub async fn run_task_callback(
         );
         let suffix = "\n\n=== 当前运行模式：异步任务回流自动验收 ===\n\
             - 这是节点完成任务后的唯一面向用户的汇总回执，用户可能不在屏幕前；**像靠谱的人类助理一样自然汇报（3～5 句、≤6 行以内）**。\n\
+            - **事实红线**：所有成败、故障分类、分支是否保留/合入、门禁结果一律以【系统结构化回执】和节点真实回执为准，严禁忽略尾部错误或凭空猜测原因。\n\
             - 默认在已有授权范围内直接执行并给结论，不反问。仅当同时存在至少两个可续接的活跃线程或节点回执，且无法唯一判断用户指的是哪一个时，第一句用一句话反问确认（例如「你是指刚才的 A 还是 B？」），当轮禁止调用 `dispatch_node` 或其他变更类工具。普通派发或信息不足但可合理默认时，按默认规则执行。\n\
-            - 直接说清核心结果与关键事实；如有具体依据（`file:line`、commit、任务 ID、附件或链接）文末顺手带一句，无则省略。\n\
+            - 直接说清核心结果与关键事实；如有具体依据（`file:line`、commit、分支、任务 ID、附件或链接）文末顺手带一句，无则省略。\n\
             - **禁止套用「待审批：」「结论：」「来源：」这类表单前缀**，严禁堆砌多级标题或大表格，严禁复述节点原始全文，不要寒暄。";
         (
             instr,
@@ -138,16 +148,18 @@ pub async fn run_task_callback(
     } else {
         let instr = format!(
             "{}\n任务「{}」（id=`{}`，执行节点：{}，状态：{}）已完成。\n\n\
-             【节点执行结果】\n{}\n\n\
+             {}【节点执行结果】\n{}\n\n\
              请将上述节点执行结果提炼成给用户看的简短聊天回复（**3～5 句、≤6 行以内，尽量 ≤200 字**）：\n\
-             1. 若需要用户拍板/审批/二选一，第一句直接点明决策项；否则直接给核心结论与 1～3 个关键事实。\n\
-             2. 文末如有具体 `file:line`、commit、URL 或附件顺手带一句，没有就别凑。\n\
-             3. 节点完整原始报告已存入右侧抽屉「查看结果」，切勿照搬排障过程、逐文件清单、命令输出、大表格、多级标题，也不要套用「待审批：」「结论：」「来源：」等表单标签。",
+             1. 若存在【系统结构化回执】，成败状态、故障分类、分支保留/合入情况与失败门禁必须 100% 如实转达，严禁违背回执或凭空编造原因。\n\
+             2. 若需要用户拍板/审批/二选一，第一句直接点明决策项；否则直接给核心结论与 1～3 个关键事实。\n\
+             3. 文末如有具体 `file:line`、commit、分支、URL 或附件顺手带一句，没有就别凑。\n\
+             4. 节点完整原始报告已存入右侧抽屉「查看结果」，切勿照搬排障过程、逐文件清单、命令输出、大表格、多级标题，也不要套用「待审批：」「结论：」「来源：」等表单标签。",
             crate::llm::TASK_DIGEST_MARKER,
             task_title,
             task_id,
             node_name,
             task_status,
+            receipt_block,
             truncated_result,
         );
         let suffix = "\n\n=== 当前运行模式：节点结果精简提炼 ===\n\

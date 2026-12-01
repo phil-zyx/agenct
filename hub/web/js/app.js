@@ -16,6 +16,7 @@ const state = {
   messages: [],
   has_more_messages: false,
   tasks: [],
+  projects: [],
   chains: [],
   nodes: [],
   permissions: {},

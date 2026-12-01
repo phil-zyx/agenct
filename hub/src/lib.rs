@@ -12,6 +12,8 @@ pub mod integrations;
 pub mod llm;
 pub mod models;
 pub mod nodes;
+pub mod projects;
+pub mod receipt;
 pub mod secrets;
 
 use axum::{
@@ -201,7 +203,9 @@ pub fn app(hub: Hub) -> Router {
             post(attachments::upload).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route("/api/attachments/{id}", get(attachments::download))
-        // Unified Execution Nodes (PC & Cloud Runners)
+        // Unified Execution Nodes (PC & Cloud Runners) & Projects
+        .route("/api/projects", get(projects::list).post(projects::upsert))
+        .route("/api/projects/{id}", delete(projects::remove))
         .route("/api/nodes", get(nodes::list).post(nodes::create))
         .route("/api/nodes/{id}/token", post(nodes::rotate_token))
         .route("/api/nodes/{id}", put(nodes::update).delete(nodes::remove))

@@ -2565,7 +2565,7 @@ time.sleep(10)
             hdr = node.build_env_header("pc", "codex", repo_dir, ["codex"], worktree_isolate=True)
             self.assertIn("worktree:1", hdr)
 
-            # 1. Verify gate failure discards isolated worktree and leaves main repo untouched.
+            # 1. Verify gate failure cleans temp worktree dir, preserves checkpoint branch, and leaves main repo untouched.
             write_cmd = shlex.join([sys.executable, "-c", "open('app.txt', 'w').write('bad\\n'); print('edited')"])
             fail_gate = shlex.join([sys.executable, "-c", "import sys; sys.stderr.write('clippy fail\\n'); sys.exit(1)"])
             meta_fail: dict = {}
@@ -2582,11 +2582,24 @@ time.sleep(10)
                 sandbox_backend="cli-native",
                 worktree_isolate=True,
                 verify_cmd=fail_gate,
+                verify_retries=0,
             )
             self.assertEqual(st_fail, "failed")
             self.assertIn("[verify-gate-failed]", out_fail)
             self.assertIn("clippy fail", out_fail)
             self.assertTrue(meta_fail.get("verify_failed"))
+            rec_fail = meta_fail.get("receipt") or {}
+            self.assertEqual(rec_fail.get("failure_kind"), "code_verify")
+            self.assertTrue(rec_fail.get("branch_kept"))
+            self.assertFalse(rec_fail.get("merged"))
+            kept_branch = rec_fail.get("branch")
+            self.assertTrue(kept_branch)
+            # Preserved branch still exists locally so work is never lost, while master stays clean.
+            br_check = subprocess.run(
+                ["git", "-C", repo_dir, "show-ref", "--verify", "--quiet", f"refs/heads/{kept_branch}"],
+                check=False,
+            )
+            self.assertEqual(br_check.returncode, 0)
             with open(os.path.join(repo_dir, "app.txt"), "r", encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "v1\n")
             wt_list = subprocess.run(
@@ -2876,6 +2889,113 @@ time.sleep(10)
                 "agy", "/bin/agy", "hi", "/w", "readonly", "/ev", None, model="gemini-4-carbon-high"
             )
             self.assertEqual(argv_explicit[argv_explicit.index("--model") + 1], "gemini-4-carbon-high")
+
+    def test_env_verify_failure_skips_self_heal_preserves_branch_and_resumes_on_target_branch(self) -> None:
+        if not node.shutil.which("git"):
+            self.skipTest("git unavailable in this environment")
+        with tempfile.TemporaryDirectory() as base:
+            parent_dir = os.path.join(base, "ws")
+            repo_dir = os.path.join(parent_dir, "proj-x")
+            os.makedirs(repo_dir, exist_ok=True)
+            subprocess.run(["git", "init", "-b", "master"], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True, capture_output=True)
+            with open(os.path.join(repo_dir, "app.txt"), "w", encoding="utf-8") as fh:
+                fh.write("v1\n")
+            subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+            # 1. Verify gate fails with env error (missing Playwright Chromium) -> MUST NOT trigger LLM self-heal,
+            #    MUST classify failure_kind="env", and MUST preserve target_branch with checkpoint commit!
+            env_fail_gate = shlex.join([
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write(\"Executable doesn't exist at chromium; run npx playwright install\\n\"); sys.exit(1)",
+            ])
+            edit_cmd = shlex.join([sys.executable, "-c", "open('app.txt', 'w').write('step1\\n'); print('wrote step1')"])
+            meta1: dict = {}
+            st1, out1, _ = node.execute_job(
+                f"custom:{edit_cmd}",
+                {
+                    "task_id": "t_env_1",
+                    "title": "Step 1 work",
+                    "instruction": "Do work without mentioning repo name",
+                    "target_branch": "agenct/goal-persist",
+                    "project": {
+                        "id": "prj_1",
+                        "name": "proj-x",
+                        "repo_path": "proj-x",
+                        "base_branch": "master",
+                        "verify_cmd": env_fail_gate,
+                    },
+                },
+                parent_dir,
+                "workspace-write",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                meta_out=meta1,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+                verify_retries=2,
+            )
+            self.assertEqual(st1, "failed")
+            rec1 = meta1.get("receipt") or {}
+            self.assertEqual(rec1.get("failure_kind"), "env")
+            self.assertEqual(rec1.get("verify_repair_attempts"), 0)
+            self.assertTrue(rec1.get("branch_kept"))
+            self.assertEqual(rec1.get("branch"), "agenct/goal-persist")
+            self.assertIn("环境故障已熔断", out1)
+            # Master stays untouched at v1.
+            with open(os.path.join(repo_dir, "app.txt"), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "v1\n")
+
+            # 2. Resume on the SAME `target_branch` sees `step1` already present and lands cleanly with JSON gates!
+            json_ok_gate = shlex.join([
+                sys.executable,
+                "-c",
+                "import json; assert 'step1' in open('app.txt').read(); "
+                "print(json.dumps({'ok': True, 'summary': 'unit ok 0.1s', 'gates': [{'name': 'unit', 'status': 'pass', 'secs': 0.1, 'error': ''}]}))",
+            ])
+            append_cmd = shlex.join([
+                sys.executable,
+                "-c",
+                "cur = open('app.txt').read(); open('app.txt', 'w').write(cur + 'step2\\n'); print('wrote step2')",
+            ])
+            meta2: dict = {}
+            st2, out2, _ = node.execute_job(
+                f"custom:{append_cmd}",
+                {
+                    "task_id": "t_env_2",
+                    "title": "Step 2 resume",
+                    "instruction": "Continue on branch",
+                    "target_branch": "agenct/goal-persist",
+                    "project": {
+                        "id": "prj_1",
+                        "name": "proj-x",
+                        "repo_path": "proj-x",
+                        "base_branch": "master",
+                        "verify_cmd": json_ok_gate,
+                    },
+                },
+                parent_dir,
+                "workspace-write",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                meta_out=meta2,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+            )
+            self.assertEqual(st2, "completed", msg=out2)
+            rec2 = meta2.get("receipt") or {}
+            self.assertEqual(rec2.get("outcome"), "ok")
+            self.assertTrue(rec2.get("merged"))
+            self.assertEqual(rec2.get("gates"), [{"name": "unit", "status": "pass", "secs": 0.1, "error": ""}])
+            with open(os.path.join(repo_dir, "app.txt"), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "step1\nstep2\n")
 
 
 if __name__ == "__main__":

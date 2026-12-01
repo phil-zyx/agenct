@@ -1532,6 +1532,15 @@ label.toggle input[type="checkbox"]:focus-visible { outline: 2px solid var(--bra
 .deck-chain-pill.is-failed {
   color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); font-weight: 600;
 }
+.receipt-strip { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
+.receipt-chip {
+  font-size: 11px; line-height: 1.25; padding: 2px 7px; border-radius: 99px;
+  background: var(--soft); border: 1px solid var(--line); color: var(--muted);
+}
+.receipt-chip.is-ok { color: var(--ok, #16a34a); border-color: color-mix(in srgb, var(--ok, #16a34a) 38%, var(--line)); }
+.receipt-chip.is-fail { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); font-weight: 600; }
+.receipt-chip.is-warn { color: var(--warn, #d97706); border-color: color-mix(in srgb, var(--warn, #d97706) 45%, var(--line)); }
+.receipt-chip.is-skip { opacity: .75; }
 .hold-btn::before {
   content: ""; position: absolute; inset: 0; border-radius: inherit;
   background: color-mix(in srgb, var(--danger) 24%, transparent);

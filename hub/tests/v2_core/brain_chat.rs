@@ -620,6 +620,7 @@ async fn async_task_callback_feeds_node_result_back_to_brain_with_depth_cap() {
         None,
         0,
         None,
+        None,
     )
     .await;
     let att_msg: String = hub
@@ -659,6 +660,7 @@ async fn async_task_callback_feeds_node_result_back_to_brain_with_depth_cap() {
         "再触发".into(),
         None,
         agenct_hub::brain::MAX_CALLBACK_DEPTH,
+        None,
         None,
     )
     .await;
@@ -711,6 +713,7 @@ async fn async_task_callback_feeds_node_result_back_to_brain_with_depth_cap() {
         "总结".into(),
         None,
         0,
+        None,
         None,
     )
     .await;

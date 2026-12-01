@@ -135,6 +135,7 @@ async fn run_tool(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result<ToolOutc
             Ok(ToolOutcome::done(tool, "已更新人设/长期记忆。"))
         }
         "manage_thread" => apply_manage_thread(ctx, call).await,
+        "manage_project" => apply_manage_project(ctx, call).await,
         "manage_plan" => apply_manage_plan(ctx, call).await,
         "manage_cron" => {
             ctx.stage("正在更新定时任务…");
@@ -359,12 +360,62 @@ async fn run_tool(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result<ToolOutc
                     .unwrap_or_default(),
             };
 
+            let resolved_project = if let Some(raw_proj) = call
+                .project
+                .as_deref()
+                .or(call.project_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let uid_p = user_id.to_owned();
+                let q = raw_proj.to_owned();
+                let found = hub
+                    .db
+                    .read(move |conn| crate::projects::resolve_project_sync(conn, &uid_p, &q))
+                    .await?;
+                if found.is_none() {
+                    return Ok(ToolOutcome::failed(
+                        tool,
+                        format!("未找到名为 `{raw_proj}` 的已注册项目。"),
+                        format!("（未找到已注册项目 `{raw_proj}`。）"),
+                    ));
+                }
+                found
+            } else {
+                None
+            };
+            let target_branch = match call
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_b) => match crate::projects::normalize_branch_name(raw_b) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        return Ok(ToolOutcome::failed(
+                            tool,
+                            format!("分支名无效 `{raw_b}`：{}。", err.1),
+                            format!("（分支名 `{raw_b}` 无效。）"),
+                        ));
+                    }
+                },
+                None => String::new(),
+            };
+
             let preferred_node = call
                 .node_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
+                .or_else(|| {
+                    resolved_project
+                        .as_ref()
+                        .map(|p| p.node_id.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
                 .or_else(|| {
                     role_opt
                         .as_ref()
@@ -436,6 +487,8 @@ async fn run_tool(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result<ToolOutc
                 &title,
                 &instr,
                 task_thread_id.as_deref(),
+                resolved_project.as_ref().map(|p| p.id.as_str()),
+                &target_branch,
                 on_complete,
                 ctx.callback_depth,
             )
@@ -1156,6 +1209,71 @@ async fn apply_manage_plan(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result
     }
 }
 
+async fn apply_manage_project(ctx: &TurnContext<'_>, call: &ToolCall) -> Result<ToolOutcome> {
+    let hub = ctx.hub;
+    let user_id = ctx.user_id;
+    let tool = "manage_project";
+    let action = call
+        .action
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match action.as_str() {
+        "upsert" => {
+            ctx.stage("正在保存项目配置…");
+            let input = crate::projects::SaveProjectInput {
+                name: call
+                    .name
+                    .clone()
+                    .or_else(|| call.project.clone())
+                    .unwrap_or_default(),
+                scope: call.scope.clone(),
+                node_id: call.node_id.clone(),
+                repo_path: call.repo_path.clone().unwrap_or_default(),
+                base_branch: call.base_branch.clone(),
+                verify_cmd: call.verify_cmd.clone(),
+            };
+            match crate::projects::upsert_project_service(hub, user_id, input).await {
+                Ok(p) => Ok(ToolOutcome::done(
+                    tool,
+                    format!(
+                        "已保存项目 `{}`（id=`{}`，scope={}，路径={}，基线={}）。",
+                        p.name, p.id, p.scope, p.repo_path, p.base_branch
+                    ),
+                )),
+                Err(err) => Ok(ToolOutcome::failed(
+                    tool,
+                    format!("保存项目失败：{}。", err.1),
+                    format!("（保存项目失败：{}。）", err.1),
+                )),
+            }
+        }
+        "delete" => {
+            ctx.stage("正在删除项目…");
+            let pid = call
+                .project_id
+                .as_deref()
+                .or(call.project.as_deref())
+                .unwrap_or("")
+                .trim();
+            match crate::projects::delete_project_service(hub, user_id, pid).await {
+                Ok(()) => Ok(ToolOutcome::done(tool, format!("已删除项目 `{pid}`。"))),
+                Err(err) => Ok(ToolOutcome::failed(
+                    tool,
+                    format!("删除项目失败：{}。", err.1),
+                    format!("（删除项目失败：{}。）", err.1),
+                )),
+            }
+        }
+        _ => Ok(ToolOutcome::failed(
+            tool,
+            "manage_project.action 仅支持 upsert 或 delete。",
+            "（无效的项目操作。）",
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_to_node(
     hub: &Hub,
@@ -1171,6 +1289,8 @@ async fn dispatch_to_node(
     title: &str,
     instruction: &str,
     thread_id: Option<&str>,
+    project_id: Option<&str>,
+    target_branch: &str,
     on_complete: &str,
     callback_depth: i64,
 ) -> Result<std::result::Result<Value, String>> {
@@ -1184,6 +1304,8 @@ async fn dispatch_to_node(
     let t = title.to_owned();
     let instr = instruction.to_owned();
     let thr = thread_id.map(str::to_owned);
+    let proj_db = project_id.map(str::to_owned);
+    let branch_db = target_branch.to_owned();
     let cb = on_complete.to_owned();
     let route_hint = format!("{t} {instr}");
     let res = hub
@@ -1248,6 +1370,8 @@ async fn dispatch_to_node(
                     &instr,
                     nodes::EnqueueOptions {
                         thread_id: thr.as_deref(),
+                        project_id: proj_db.as_deref(),
+                        target_branch: &branch_db,
                         on_complete: &cb,
                         callback_depth,
                         agent: &job_agent,
@@ -1299,6 +1423,8 @@ async fn dispatch_to_node(
                 "manual",
                 nodes::EnqueueOptions {
                     thread_id: thr.as_deref(),
+                    project_id: proj_db.as_deref(),
+                    target_branch: &branch_db,
                     on_complete: &cb,
                     callback_depth,
                     agent: &job_agent,

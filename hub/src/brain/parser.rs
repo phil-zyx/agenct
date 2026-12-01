@@ -73,6 +73,20 @@ pub(super) struct ToolCall {
     pub(super) auto_start: Option<bool>,
     #[serde(default)]
     pub(super) steps: Option<Vec<crate::chains::CreateChainStepInput>>,
+    #[serde(default)]
+    pub(super) project: Option<String>,
+    #[serde(default)]
+    pub(super) project_id: Option<String>,
+    #[serde(default)]
+    pub(super) scope: Option<String>,
+    #[serde(default)]
+    pub(super) repo_path: Option<String>,
+    #[serde(default)]
+    pub(super) base_branch: Option<String>,
+    #[serde(default)]
+    pub(super) verify_cmd: Option<String>,
+    #[serde(default)]
+    pub(super) branch: Option<String>,
 }
 
 fn minimal_tool_call(name: &str) -> ToolCall {
@@ -125,6 +139,9 @@ pub(super) fn strip_thread_tags(reply: &str) -> String {
 }
 
 pub(super) fn default_reply_for_tools(tools: &[ToolCall]) -> String {
+    if tools.iter().any(|t| t.tool == "manage_project") {
+        return "已更新项目配置。".into();
+    }
     if tools.iter().any(|t| t.tool == "manage_plan") {
         return "已更新多步推进计划。".into();
     }

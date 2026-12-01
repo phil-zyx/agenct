@@ -147,6 +147,31 @@ export function createActionDeckController({
             || steps.find((s) => s.status === 'pending')
             || steps[steps.length - 1];
           const liveTask = curStep ? taskById.get(curStep.task_id) : null;
+          const liveReceipt = liveTask?.receipt && typeof liveTask.receipt === 'object' ? liveTask.receipt : null;
+          const receiptBits = [];
+          if (liveReceipt) {
+            if (liveReceipt.outcome !== 'ok' && liveReceipt.failure_kind && liveReceipt.failure_kind !== 'none') {
+              const fkMap = {
+                env: '环境故障',
+                auth: '认证失效',
+                sandbox: '沙箱受阻',
+                code_verify: '代码门禁失败',
+                merge_conflict: '基线冲突',
+                timeout: '执行超时',
+                stuck: '死循环',
+              };
+              receiptBits.push(`<span class="receipt-chip is-fail">${esc(fkMap[liveReceipt.failure_kind] || liveReceipt.failure_kind)}</span>`);
+            }
+            if (liveReceipt.branch_kept && liveReceipt.branch) {
+              receiptBits.push(`<span class="receipt-chip is-warn">已保留分支 ${esc(liveReceipt.branch)}</span>`);
+            }
+            for (const g of (liveReceipt.gates || []).slice(0, 6)) {
+              const cls = g.status === 'pass' ? 'is-ok' : g.status === 'skip' ? 'is-skip' : 'is-fail';
+              const ic = g.status === 'pass' ? '✓' : g.status === 'skip' ? '⏭' : '✕';
+              receiptBits.push(`<span class="receipt-chip ${cls}"${g.error ? ` title="${esc(g.error)}"` : ''}>${ic} ${esc(g.name)}</span>`);
+            }
+          }
+          const receiptRowHtml = receiptBits.length ? `<div class="receipt-strip">${receiptBits.join('')}</div>` : '';
           const tailLines = String(liveTask?.log_tail || '')
             .split(/\r?\n/)
             .map((s) => s.trim())
@@ -201,6 +226,7 @@ export function createActionDeckController({
               </div>
               <div class="chain-bar" aria-hidden="true"><span style="width:${pct}%"></span></div>
               ${ch.pause_reason && ch.status !== 'running' ? `<div class="decision-sub">${esc(ch.pause_reason)}</div>` : ''}
+              ${receiptRowHtml}
               ${liveLine ? `<div class="deck-chain-live">${esc(liveLine.slice(0, 140))}</div>` : ''}
               <div class="deck-chain-pills">${pillsHtml}</div>
               ${btns.length ? `<div class="row mt-6">${btns.join('')}</div>` : ''}

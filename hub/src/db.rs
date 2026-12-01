@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -89,6 +89,21 @@ CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(user_id, thread_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(user_id, reply_to);
 
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL DEFAULT 'personal' CHECK(scope IN ('personal','group')),
+    name TEXT NOT NULL,
+    node_id TEXT NOT NULL DEFAULT '',
+    repo_path TEXT NOT NULL,
+    base_branch TEXT NOT NULL DEFAULT 'master',
+    verify_cmd TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(owner_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_projects_scope ON projects(scope, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS task_chains (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -110,6 +125,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     chain_id TEXT REFERENCES task_chains(id) ON DELETE SET NULL,
     step_order INTEGER NOT NULL DEFAULT 0,
     step_gate TEXT NOT NULL DEFAULT 'auto' CHECK(step_gate IN ('auto','human')),
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    target_branch TEXT NOT NULL DEFAULT '',
+    receipt_json TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL,
     instruction TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('pending','running','done','failed','canceled')),
@@ -489,6 +507,49 @@ fn migrate(writer: &mut Connection) -> std::result::Result<(), Box<dyn std::erro
             if !cols.iter().any(|c| c == "step_gate") {
                 tx.execute(
                     "ALTER TABLE tasks ADD COLUMN step_gate TEXT NOT NULL DEFAULT 'auto' CHECK(step_gate IN ('auto','human'))",
+                    [],
+                )?;
+            }
+        }
+    }
+    if (1..19).contains(&current_version) {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS projects (
+                 id TEXT PRIMARY KEY,
+                 owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 scope TEXT NOT NULL DEFAULT 'personal' CHECK(scope IN ('personal','group')),
+                 name TEXT NOT NULL,
+                 node_id TEXT NOT NULL DEFAULT '',
+                 repo_path TEXT NOT NULL,
+                 base_branch TEXT NOT NULL DEFAULT 'master',
+                 verify_cmd TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 UNIQUE(owner_id, name)
+             );
+             CREATE INDEX IF NOT EXISTS idx_projects_scope ON projects(scope, updated_at DESC);",
+        )?;
+        if table_exists("tasks")? {
+            let cols: Vec<String> = tx
+                .prepare("PRAGMA table_info(tasks)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !cols.iter().any(|c| c == "project_id") {
+                tx.execute(
+                    "ALTER TABLE tasks ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE SET NULL",
+                    [],
+                )?;
+            }
+            if !cols.iter().any(|c| c == "target_branch") {
+                tx.execute(
+                    "ALTER TABLE tasks ADD COLUMN target_branch TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            if !cols.iter().any(|c| c == "receipt_json") {
+                tx.execute(
+                    "ALTER TABLE tasks ADD COLUMN receipt_json TEXT NOT NULL DEFAULT ''",
                     [],
                 )?;
             }
@@ -1511,6 +1572,71 @@ mod tests {
             )
             .unwrap();
         assert!(chain_table_exists);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_v18_adds_projects_and_task_receipt() {
+        let dir =
+            std::env::temp_dir().join(format!("agenct_v18_mig_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("agenct.sqlite3");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE users (id TEXT PRIMARY KEY, gitlab_id INTEGER UNIQUE, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, is_admin INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', created_at INTEGER NOT NULL);
+                 CREATE TABLE task_chains (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, thread_id TEXT, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running', pause_reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE tasks (
+                     id TEXT PRIMARY KEY,
+                     requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                     thread_id TEXT,
+                     chain_id TEXT REFERENCES task_chains(id) ON DELETE SET NULL,
+                     step_order INTEGER NOT NULL DEFAULT 0,
+                     step_gate TEXT NOT NULL DEFAULT 'auto',
+                     title TEXT NOT NULL,
+                     instruction TEXT NOT NULL,
+                     status TEXT NOT NULL,
+                     result TEXT,
+                     blocked_reason TEXT NOT NULL DEFAULT '',
+                     revision INTEGER NOT NULL DEFAULT 0,
+                     on_complete TEXT NOT NULL DEFAULT '',
+                     callback_depth INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO users VALUES ('u1', 1, 'alice', 'Alice', 1, 'active', 100);
+                 INSERT INTO tasks(id, requester_id, owner_id, title, instruction, status, created_at, updated_at)
+                   VALUES ('tsk_v18', 'u1', 'u1', 'old task', 'echo hi', 'done', 100, 100);
+                 PRAGMA user_version = 18;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&db_path).unwrap();
+        drop(db);
+        let conn = Connection::open(&db_path).unwrap();
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        let (pid, branch, receipt): (Option<String>, String, String) = conn
+            .query_row(
+                "SELECT project_id, target_branch, receipt_json FROM tasks WHERE id = 'tsk_v18'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(pid, None);
+        assert_eq!(branch, "");
+        assert_eq!(receipt, "");
+        let projects_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(projects_exists);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

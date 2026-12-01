@@ -217,6 +217,40 @@ export function createTasksTab({
       return `<details class="node-repos"><summary>执行记录 (${runs.length})</summary>${rows}</details>`;
     }
 
+    const FAILURE_KIND_LABEL = {
+      env: '环境/依赖故障',
+      auth: '认证失效',
+      sandbox: '沙箱受阻',
+      code_verify: '代码门禁失败',
+      merge_conflict: '基线冲突',
+      timeout: '执行超时',
+      stuck: '死循环中止',
+      agent: '执行异常',
+    };
+
+    function renderReceiptHtml(t) {
+      const r = t?.receipt;
+      if (!r || typeof r !== 'object') return '';
+      const chips = [];
+      if (r.outcome && r.outcome !== 'ok' && r.failure_kind && r.failure_kind !== 'none') {
+        chips.push(`<span class="receipt-chip is-fail">${esc(FAILURE_KIND_LABEL[r.failure_kind] || r.failure_kind)}</span>`);
+      }
+      if (r.merged && r.head_commit) {
+        chips.push(`<span class="receipt-chip is-ok">已合入 ${esc(r.base_branch || 'master')}@${esc(r.head_commit)}</span>`);
+      } else if (r.branch_kept && r.branch) {
+        chips.push(`<span class="receipt-chip is-warn">保留分支 ${esc(r.branch)}</span>`);
+      }
+      const gates = Array.isArray(r.gates) ? r.gates : [];
+      for (const g of gates.slice(0, 8)) {
+        const st = g.status === 'pass' ? 'is-ok' : g.status === 'skip' ? 'is-skip' : 'is-fail';
+        const ic = g.status === 'pass' ? '✓' : g.status === 'skip' ? '⏭' : '✕';
+        const titleAttr = g.error ? ` title="${esc(g.error)}"` : '';
+        chips.push(`<span class="receipt-chip ${st}"${titleAttr}>${ic} ${esc(g.name)}</span>`);
+      }
+      if (!chips.length) return '';
+      return `<div class="receipt-strip">${chips.join('')}</div>`;
+    }
+
     function renderBlockedHtml(t) {
       if (!t) return '';
       if (t.status === 'pending' && t.sandbox === 'elevated') {
@@ -315,6 +349,7 @@ export function createTasksTab({
             </span>
           </div>
           ${renderChainBox(chain)}
+          ${renderReceiptHtml(latest)}
           ${renderBlockedHtml(latest)}
           ${chain ? '' : previewHtml}
           ${renderTaskProgress(latest)}

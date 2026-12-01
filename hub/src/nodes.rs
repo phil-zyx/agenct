@@ -558,6 +558,8 @@ pub fn pick_node_sync(
 #[derive(Default)]
 pub struct EnqueueOptions<'a> {
     pub thread_id: Option<&'a str>,
+    pub project_id: Option<&'a str>,
+    pub target_branch: &'a str,
     pub on_complete: &'a str,
     pub callback_depth: i64,
     pub agent: &'a str,
@@ -611,15 +613,18 @@ pub fn create_task_and_enqueue_with_options_sync(
     let clean_model = truncate_bytes(opts.model.trim(), 128);
     let clean_effort = truncate_bytes(opts.effort.trim(), 16);
     let clean_sandbox = truncate_bytes(opts.sandbox.trim(), 24);
+    let clean_branch = truncate_bytes(opts.target_branch.trim(), 120);
     let tx = conn.transaction()?;
     tx.execute(
-        "INSERT INTO tasks(id, requester_id, owner_id, thread_id, title, instruction, status, revision, on_complete, callback_depth, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', 1, ?7, ?8, ?9, ?9)",
+        "INSERT INTO tasks(id, requester_id, owner_id, thread_id, project_id, target_branch, title, instruction, status, revision, on_complete, callback_depth, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'running', 1, ?9, ?10, ?11, ?11)",
         params![
             task_id,
             requester_id,
             owner_id,
             opts.thread_id,
+            opts.project_id,
+            clean_branch,
             clean_title,
             clean_instr,
             clean_cb,
@@ -669,19 +674,22 @@ pub fn create_pending_elevated_task_sync(
     let clean_role = truncate_bytes(opts.role.trim(), 64);
     let clean_model = truncate_bytes(opts.model.trim(), 128);
     let clean_effort = truncate_bytes(opts.effort.trim(), 16);
+    let clean_branch = truncate_bytes(opts.target_branch.trim(), 120);
     let code = crate::auth::random_token()[..6].to_ascii_uppercase();
     let code_hash = crate::collab::approval_code_hash(owner_id, &code);
     let expires_at = now + crate::collab::ELEVATE_APPROVAL_TTL_SECS;
 
     let tx = conn.transaction()?;
     tx.execute(
-        "INSERT INTO tasks(id, requester_id, owner_id, thread_id, title, instruction, status, revision, on_complete, callback_depth, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', 0, ?7, ?8, ?9, ?9)",
+        "INSERT INTO tasks(id, requester_id, owner_id, thread_id, project_id, target_branch, title, instruction, status, revision, on_complete, callback_depth, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0, ?9, ?10, ?11, ?11)",
         params![
             task_id,
             requester_id,
             owner_id,
             opts.thread_id,
+            opts.project_id,
+            clean_branch,
             clean_title,
             clean_instr,
             clean_cb,
@@ -1258,6 +1266,8 @@ struct ClaimedWork {
     authorization: String,
     thread_id: Option<String>,
     agent_session_id: Option<String>,
+    target_branch: Option<String>,
+    project: Option<crate::projects::ProjectView>,
 }
 
 async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Option<ClaimedWork>> {
@@ -1302,6 +1312,8 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
                 title: String,
                 instruction: String,
                 thread_id: Option<String>,
+                project_id: Option<String>,
+                target_branch: String,
                 agent: String,
                 role: String,
                 model: String,
@@ -1312,6 +1324,7 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
             let pending: Option<PendingJob> = tx
                 .query_row(
                     "SELECT j.task_id, j.task_revision, t.title, t.instruction, t.thread_id,
+                            t.project_id, t.target_branch,
                             j.agent, j.role, j.model, j.effort, j.sandbox, j.authorization
                      FROM node_jobs j
                      JOIN tasks t ON t.id = j.task_id
@@ -1326,12 +1339,14 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
                             title: r.get(2)?,
                             instruction: r.get(3)?,
                             thread_id: r.get(4)?,
-                            agent: r.get(5)?,
-                            role: r.get(6)?,
-                            model: r.get(7)?,
-                            effort: r.get(8)?,
-                            sandbox: r.get(9)?,
-                            authorization: r.get(10)?,
+                            project_id: r.get(5)?,
+                            target_branch: r.get(6)?,
+                            agent: r.get(7)?,
+                            role: r.get(8)?,
+                            model: r.get(9)?,
+                            effort: r.get(10)?,
+                            sandbox: r.get(11)?,
+                            authorization: r.get(12)?,
                         })
                     },
                 )
@@ -1342,6 +1357,8 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
                 title,
                 instruction,
                 thread_id,
+                project_id,
+                target_branch,
                 agent: job_agent,
                 role: job_role,
                 model: job_model,
@@ -1352,6 +1369,10 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
             else {
                 tx.commit()?;
                 return Ok((None, failed_tasks));
+            };
+            let project = match project_id.as_deref() {
+                Some(pid) => crate::projects::get_project_sync(&tx, &uid, pid)?,
+                None => None,
             };
             let (detected_default, _) = extract_node_detected_agents(&node_caps);
             let requested_or_default = if !job_agent.trim().is_empty() {
@@ -1440,6 +1461,8 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
                     authorization: job_authorization,
                     thread_id,
                     agent_session_id,
+                    target_branch: opt_non_empty(target_branch),
+                    project,
                 }),
                 failed_tasks,
             ))
@@ -1496,6 +1519,8 @@ pub async fn work(
         authorization,
         thread_id,
         agent_session_id,
+        target_branch,
+        project,
     }) = claimed
     else {
         return Ok(Json(json!({
@@ -1536,6 +1561,14 @@ pub async fn work(
             "authorization": authorization,
             "thread_id": thread_id,
             "agent_session_id": agent_session_id,
+            "target_branch": target_branch,
+            "project": project.map(|p| json!({
+                "id": p.id,
+                "name": p.name,
+                "repo_path": p.repo_path,
+                "base_branch": p.base_branch,
+                "verify_cmd": p.verify_cmd,
+            })),
             "attachments": atts,
         }
     })))
@@ -1638,6 +1671,8 @@ pub struct SubmitResultInput {
     backend: Option<String>,
     #[serde(default)]
     blocked_reason: Option<String>,
+    #[serde(default)]
+    receipt: Option<Value>,
 }
 
 fn valid_session_id(raw: &str) -> Option<String> {
@@ -1839,6 +1874,15 @@ pub async fn submit_result(
         String::new()
     };
     let blocked_db = blocked_reason.clone();
+    let parsed_receipt =
+        crate::receipt::normalize_receipt(input.receipt.as_ref(), final_status, &blocked_reason);
+    let receipt_json_db = parsed_receipt
+        .as_ref()
+        .map(crate::receipt::serialize_receipt)
+        .unwrap_or_default();
+    let receipt_footer_opt = parsed_receipt
+        .as_ref()
+        .and_then(crate::receipt::format_receipt_footer_for_user);
     let submit_agent_db = input
         .agent
         .as_deref()
@@ -2005,9 +2049,10 @@ pub async fn submit_result(
             };
             tx.execute(
                 "UPDATE tasks
-                 SET status = ?2, result = ?3, blocked_reason = ?5, revision = revision + 1, updated_at = ?4
+                 SET status = ?2, result = ?3, blocked_reason = ?5, receipt_json = ?6,
+                     revision = revision + 1, updated_at = ?4
                  WHERE id = ?1",
-                params![tid, final_status, content_db, now, blocked_db],
+                params![tid, final_status, content_db, now, blocked_db, receipt_json_db],
             )?;
             let chain_transition = crate::chains::on_task_finished_in_tx(
                 &tx,
@@ -2022,6 +2067,12 @@ pub async fn submit_result(
                 Some(crate::chains::ChainTransition::Advanced { .. })
             );
             let mut approval_footer = approval_footer;
+            if let Some(ref rf) = receipt_footer_opt {
+                approval_footer = Some(match approval_footer {
+                    Some(existing) => format!("{rf}\n\n{existing}"),
+                    None => rf.clone(),
+                });
+            }
             match &chain_transition {
                 Some(crate::chains::ChainTransition::PausedAtGate {
                     chain_title,
@@ -2189,6 +2240,9 @@ pub async fn submit_result(
         if let Some(ref backend) = submit_backend {
             task_event["backend"] = json!(backend);
         }
+        if let Some(ref r) = parsed_receipt {
+            task_event["receipt"] = json!(r);
+        }
         hub.events.emit(user_id.clone(), "task", task_event);
         let mut suppress_im = false;
         let mut chain_im_override: Option<(String, String)> = None;
@@ -2304,6 +2358,7 @@ pub async fn submit_result(
                     task_thread_id,
                     cb_depth,
                     approval_footer,
+                    parsed_receipt,
                 )
                 .await;
             } else if let Some((im_title, im_body)) = chain_im_override {

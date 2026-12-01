@@ -191,6 +191,8 @@ def select_gates(
     auto_e2e_on_ui: bool = False,
     skip: set[str] | None = None,
     only: set[str] | None = None,
+    skipped_out: list[dict[str, Any]] | None = None,
+    quiet: bool = False,
 ) -> list[Gate]:
     gates = list(DEFAULT_GATES)
     if include_e2e:
@@ -199,10 +201,11 @@ def select_gates(
         if playwright_chromium_available(workdir):
             gates.append(E2E_GATE)
         else:
-            print(
-                "[web_e2e] SKIP (Playwright Chromium 未安装；如需启用 UI E2E 请在主仓库执行 npx playwright install chromium)",
-                flush=True,
-            )
+            msg = "Playwright Chromium 未安装；如需启用 UI E2E 请在主仓库执行 npx playwright install chromium"
+            if skipped_out is not None:
+                skipped_out.append({"name": E2E_GATE.name, "ok": True, "status": "skip", "rc": 0, "secs": 0.0, "error": msg})
+            if not quiet:
+                print(f"[web_e2e] SKIP ({msg})", file=sys.stderr, flush=True)
     if only:
         gates = [g for g in gates if g.name in only]
     if skip:
@@ -249,6 +252,7 @@ def run_verify(
                 entry = {
                     "name": gate.name,
                     "ok": ok,
+                    "status": "pass" if ok else "fail",
                     "rc": proc.returncode,
                     "secs": dur,
                     "error": "" if ok else first_error_line(proc.stdout, proc.stderr),
@@ -257,6 +261,7 @@ def run_verify(
                 entry = {
                     "name": gate.name,
                     "ok": False,
+                    "status": "fail",
                     "rc": 124,
                     "secs": round(time.monotonic() - t0, 2),
                     "error": f"timed out after {gate.timeout}s",
@@ -265,6 +270,7 @@ def run_verify(
                 entry = {
                     "name": gate.name,
                     "ok": False,
+                    "status": "fail",
                     "rc": 127,
                     "secs": round(time.monotonic() - t0, 2),
                     "error": str(exc),
@@ -295,12 +301,25 @@ def main(argv: list[str] | None = None) -> int:
     workdir = Path(args.workdir).resolve()
     skip = {s.strip() for s in args.skip.split(",") if s.strip()}
     only = {s.strip() for s in args.only.split(",") if s.strip()}
-    gates = select_gates(workdir, include_e2e=args.e2e, auto_e2e_on_ui=args.auto_e2e_on_ui, skip=skip, only=only)
+    skipped: list[dict[str, Any]] = []
+    gates = select_gates(
+        workdir,
+        include_e2e=args.e2e,
+        auto_e2e_on_ui=args.auto_e2e_on_ui,
+        skip=skip,
+        only=only,
+        skipped_out=skipped,
+        quiet=args.as_json,
+    )
     ok, results = run_verify(workdir, gates)
-    summary = " / ".join(f"{r['name']} {'ok' if r['ok'] else 'FAIL'} {r['secs']:.1f}s" for r in results)
+    all_results = [*results, *skipped] if ok else results
+    summary = " / ".join(
+        f"{r['name']} {('skip' if r.get('status') == 'skip' else ('ok' if r['ok'] else 'FAIL'))} {r['secs']:.1f}s"
+        for r in all_results
+    )
 
     if args.as_json:
-        print(json.dumps({"ok": ok, "summary": summary, "gates": results}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": ok, "summary": summary, "gates": all_results}, ensure_ascii=False, indent=2))
     else:
         for r in results:
             mark = "OK" if r["ok"] else f"FAIL ({r['error']})"

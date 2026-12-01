@@ -136,6 +136,8 @@ pub(super) fn tool_definitions(allowed_tools: Option<&[&str]>) -> Vec<Value> {
                     "thread_title": {"type": "string", "description": "仅当 thread_id=new 时可选：该 Topic 的简短主题名（如「移动端输入框修复」），省略则用 title"},
                     "role": {"type": "string", "description": "可选：按已配置的军团角色名派发（自动套用引擎/模型/推理强度/沙箱/提示词）"},
                     "node_id": {"type": "string", "description": "指定节点 ID 或名称，留空自动匹配"},
+                    "project": {"type": "string", "description": "可选：已注册项目名称或 ID（绑定仓库路径、基线分支与客观门禁命令，无需猜测目录）"},
+                    "branch": {"type": "string", "description": "可选：指定持久化隔离分支名（如 agenct/feat-x，在已有分支上继续迭代）"},
                     "agent": {"type": "string", "enum": ["claude", "codex", "agy", "opencode"], "description": "可选：指定或覆盖执行引擎"},
                     "model": {"type": "string", "description": "可选：临时指定或覆盖模型名"},
                     "effort": {"type": "string", "enum": ["", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "可选：临时指定或覆盖推理强度"},
@@ -147,6 +149,24 @@ pub(super) fn tool_definitions(allowed_tools: Option<&[&str]>) -> Vec<Value> {
                     "on_complete": {"type": "string", "description": "可选：节点完成后需要自动回流大脑继续验收/更新长期记忆/衔接后续的跟进目标"}
                 }),
                 &["title", "instruction"],
+            ),
+        ),
+        (
+            "manage_project",
+            fn_schema(
+                "manage_project",
+                "注册、更新或删除项目（个人或群体共享代码仓：明确 repo_path、base_branch 与 verify_cmd，供节点精准隔离与门禁验收）",
+                json!({
+                    "action": {"type": "string", "enum": ["upsert", "delete"]},
+                    "project_id": {"type": "string", "description": "delete 时必填"},
+                    "name": {"type": "string", "description": "upsert 时必填：项目短名（如 agenct）"},
+                    "scope": {"type": "string", "enum": ["personal", "group"], "description": "personal 仅自己可见，group 群体共享"},
+                    "node_id": {"type": "string", "description": "可选默认执行节点 ID"},
+                    "repo_path": {"type": "string", "description": "upsert 时必填：仓库相对节点 workdir 路径或绝对路径（如 agenct）"},
+                    "base_branch": {"type": "string", "description": "可选基线分支（默认 master）"},
+                    "verify_cmd": {"type": "string", "description": "可选客观门禁命令（如 python3 scripts/verify.py --auto-e2e-on-ui --json）"}
+                }),
+                &["action"],
             ),
         ),
         (
@@ -224,6 +244,7 @@ pub(super) fn build_system_prompt(
     roles: &[AgentRole],
     threads: &[ThreadView],
     node_list: &[nodes::NodeView],
+    projects: &[crate::projects::ProjectView],
     chains: &[crate::chains::ChainView],
     crons: &[automation::CronJob],
     rules: &[automation::DispatchRule],
@@ -340,6 +361,35 @@ pub(super) fn build_system_prompt(
             })
             .collect::<Vec<_>>()
             .join("\n")
+    };
+
+    let projects_str = if projects.is_empty() {
+        "（暂无已注册项目；可通过 manage_project 注册仓库路径与门禁）".into()
+    } else {
+        truncate_bytes(
+            &projects
+                .iter()
+                .take(15)
+                .map(|p| {
+                    let node_seg = if p.node_id.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | 节点={}", p.node_id)
+                    };
+                    let verify_seg = if p.verify_cmd.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | 门禁={}", truncate_bytes(&p.verify_cmd, 80))
+                    };
+                    format!(
+                        "- `{}` (id=`{}` | {} | 路径={} | 基线={}{}{})",
+                        p.name, p.id, p.scope, p.repo_path, p.base_branch, node_seg, verify_seg
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            1400,
+        )
     };
 
     let chains_str = if chains.is_empty() {
@@ -512,6 +562,9 @@ pub(super) fn build_system_prompt(
 【执行节点 (nodes: pc=个人电脑, cloud=云端常驻容器)】
 {nodes_str}
 
+【已注册项目 (projects)】
+{projects_str}
+
 【多步自动推进计划 (plans)】
 {chains_str}
 
@@ -547,7 +600,8 @@ mod tests {
             memory_md: long_mem,
             ..Default::default()
         };
-        let prompt = build_system_prompt(&profile, "", &[], &[], &[], &[], &[], &[], &[], false);
+        let prompt =
+            build_system_prompt(&profile, "", &[], &[], &[], &[], &[], &[], &[], &[], false);
         assert!(prompt.contains("开头背景摘要"));
         assert!(prompt.contains("新规则：默认 3–5 句简洁输出"));
         assert!(prompt.contains("遗留待办 P0-1：DB 版本推进与 FTS 崩溃恢复能力"));
@@ -583,8 +637,19 @@ mod tests {
             next_retry_at: None,
             created_at: 1000,
         };
-        let prompt =
-            build_system_prompt(&profile, "", &[], &[], &[], &[], &[cron], &[], &[], false);
+        let prompt = build_system_prompt(
+            &profile,
+            "",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[cron],
+            &[],
+            &[],
+            false,
+        );
         let cron_line = prompt
             .lines()
             .find(|l| l.contains("id=`crn_test1234`"))

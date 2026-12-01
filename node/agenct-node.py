@@ -3697,7 +3697,10 @@ def _default_cli_env(
     os_isolated: bool = False,
 ) -> dict[str, str]:
     _ = os_isolated
-    return dict(base_env)
+    env = dict(base_env)
+    # Prevent non-interactive git/ssh commands from hanging on host-key prompts.
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new")
+    return env
 
 
 def _opencode_cli_env(
@@ -3706,7 +3709,7 @@ def _opencode_cli_env(
     *,
     os_isolated: bool = False,
 ) -> dict[str, str]:
-    env = dict(base_env)
+    env = _default_cli_env(base_env, sandbox, os_isolated=os_isolated)
     if os_isolated or sandbox == "unsafe-full":
         env.pop("OPENCODE_PERMISSION", None)
     elif sandbox == "readonly":
@@ -4092,6 +4095,91 @@ def _git_first_error(proc: subprocess.CompletedProcess[str]) -> str:
     return f"exit code {proc.returncode}"
 
 
+_AUTH_FAILURE_PATTERNS = (
+    "authentication failed",
+    "waiting for authentication",
+    "login required",
+    "not logged in",
+    "invalid api key",
+    "401 unauthorized",
+    "oauth",
+)
+_ENV_FAILURE_PATTERNS = (
+    "plan model not specified",
+    "executable doesn't exist",
+    "playwright install",
+    "command not found",
+    "host key verification failed",
+    "no such file or directory: 'cargo'",
+    "no such file or directory: 'node'",
+    "no such file or directory: 'npm'",
+    "[worktree-dirty]",
+    "[worktree-detached]",
+    "[worktree-no-head]",
+)
+
+
+def _classify_failure_kind(
+    status: str,
+    text: str,
+    *,
+    blocked_reason: str = "",
+    meta_out: dict | None = None,
+    default: str = "agent",
+) -> str:
+    if status == "completed":
+        return "none"
+    if status == "timeout":
+        return "timeout"
+    if blocked_reason or (meta_out and meta_out.get("blocked_reason")):
+        return "sandbox"
+    if meta_out and meta_out.get("stuck_loop"):
+        return "stuck"
+    low = (text or "").lower()
+    if any(p in low for p in _AUTH_FAILURE_PATTERNS):
+        return "auth"
+    if any(p in low for p in _ENV_FAILURE_PATTERNS):
+        return "env"
+    return default
+
+
+def _parse_verify_json_gates(stdout: str) -> tuple[str, list[dict]]:
+    text = (stdout or "").strip()
+    if not text.startswith("{"):
+        return "", []
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return "", []
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("gates"), list):
+        return "", []
+    gates: list[dict] = []
+    for raw in parsed["gates"][:20]:
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name") or "").strip()[:48]
+        if not name:
+            continue
+        raw_st = str(raw.get("status") or "").strip().lower()
+        if raw_st in ("pass", "fail", "skip"):
+            st = raw_st
+        else:
+            st = "pass" if raw.get("ok") else "fail"
+        try:
+            secs = round(max(0.0, float(raw.get("secs") or 0.0)), 2)
+        except (TypeError, ValueError):
+            secs = 0.0
+        gates.append(
+            {
+                "name": name,
+                "status": st,
+                "secs": secs,
+                "error": str(raw.get("error") or "").strip()[:240],
+            }
+        )
+    return str(parsed.get("summary") or "").strip(), gates
+
+
 def _run_external_verify_gate(
     verify_cmd: str,
     cwd: str,
@@ -4099,8 +4187,11 @@ def _run_external_verify_gate(
     main_repo: str | None = None,
     timeout: int = DEFAULT_VERIFY_TIMEOUT,
     progress_cb=None,
-) -> tuple[bool, str]:
-    """Run an external host-side verification command outside the agent's control."""
+) -> tuple[bool, str, list[dict], str]:
+    """Run an external host-side verification command outside the agent's control.
+
+    Returns `(ok, summary_text, structured_gates, failure_kind)`.
+    """
     if progress_cb is not None:
         progress_cb("正在运行外置门禁验收…", verify_cmd[:120])
     env = os.environ.copy()
@@ -4120,40 +4211,74 @@ def _run_external_verify_gate(
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return False, f"外置门禁超时（>{timeout}s）：{verify_cmd}"
+        msg = f"外置门禁超时（>{timeout}s）：{verify_cmd}"
+        return False, msg, [{"name": "verify", "status": "fail", "secs": float(timeout), "error": msg[:240]}], "timeout"
     except OSError as exc:
-        return False, f"外置门禁启动失败：{exc}"
-    elapsed = time.monotonic() - started
+        msg = f"外置门禁启动失败：{exc}"
+        return False, msg, [{"name": "verify", "status": "fail", "secs": 0.0, "error": msg[:240]}], "env"
+    elapsed = round(time.monotonic() - started, 2)
     out = strip_ansi(proc.stdout or "").strip()
     err = strip_ansi(proc.stderr or "").strip()
+    json_summary, parsed_gates = _parse_verify_json_gates(out)
     if proc.returncode == 0:
-        last_line = (out.splitlines()[-1] if out else "all checks passed")[:180]
-        return True, f"外置门禁通过（{elapsed:.1f}s）：{last_line}"
+        headline = json_summary or (out.splitlines()[-1] if out else "all checks passed")
+        gates = parsed_gates or [{"name": "verify", "status": "pass", "secs": elapsed, "error": ""}]
+        return True, f"外置门禁通过（{elapsed:.1f}s）：{headline[:180]}", gates, "none"
+
     first_err = ""
-    for stream in (err, out):
-        for raw in stream.splitlines():
-            s = raw.strip()
-            if s:
-                first_err = s[:220]
+    if parsed_gates:
+        failed_gate = next((g for g in parsed_gates if g["status"] == "fail"), None)
+        if failed_gate:
+            first_err = f"{failed_gate['name']}: {failed_gate['error']}" if failed_gate["error"] else failed_gate["name"]
+    if not first_err:
+        for stream in (err, out):
+            for raw in stream.splitlines():
+                s = raw.strip()
+                if s:
+                    first_err = s[:220]
+                    break
+            if first_err:
                 break
-        if first_err:
-            break
-    tail = "\n".join((err or out).splitlines()[-12:])[-1200:]
+    combined = f"{first_err}\n{err}\n{out}"
+    fk = _classify_failure_kind("failed", combined, default="code_verify")
+    gates = parsed_gates or [{"name": "verify", "status": "fail", "secs": elapsed, "error": (first_err or "failed")[:240]}]
+    tail_src = json_summary or "\n".join((err or out).splitlines()[-12:])[-1200:]
     summary = f"外置门禁失败（rc={proc.returncode}，{elapsed:.1f}s）：{first_err or 'failed'}"
-    if tail:
-        summary = f"{summary}\n{tail}"
-    return False, summary
+    if tail_src:
+        summary = f"{summary}\n{tail_src}"
+    return False, summary, gates, fk
 
 
-def _resolve_target_git_repo(workdir: str, hint_text: str = "") -> str | None:
+def _resolve_target_git_repo(
+    workdir: str,
+    hint_text: str = "",
+    *,
+    project: dict | None = None,
+    allow_outside: bool = False,
+) -> str | None:
     """Resolve the single git repo root for worktree isolation.
 
-    Supports both single-repo workdirs (`workdir == repo root`) and multi-repo parent
-    directories (when `hint_text` unambiguously matches exactly one child git repo).
+    Priority:
+      1. Explicit registered `project["repo_path"]` (resolved relative to workdir unless absolute).
+      2. Single-repo workdir (`workdir == repo root`).
+      3. Multi-repo parent directory when `hint_text` unambiguously matches one child git repo.
     """
     if not workdir or not os.path.isdir(workdir) or not shutil.which("git"):
         return None
     real_wd = os.path.realpath(workdir)
+
+    if isinstance(project, dict) and str(project.get("repo_path") or "").strip():
+        raw_rp = str(project["repo_path"]).strip()
+        cand = raw_rp if os.path.isabs(raw_rp) else os.path.join(real_wd, raw_rp)
+        if os.path.isdir(cand):
+            real_cand = os.path.realpath(cand)
+            inside = real_cand == real_wd or real_cand.startswith(real_wd + os.sep)
+            if inside or allow_outside:
+                top_p = _run_git(real_cand, "rev-parse", "--show-toplevel")
+                if top_p.returncode == 0:
+                    return os.path.realpath(top_p.stdout.strip())
+        return None
+
     top = _run_git(workdir, "rev-parse", "--show-toplevel")
     if top.returncode == 0:
         main_repo = os.path.realpath(top.stdout.strip())
@@ -4189,13 +4314,14 @@ def _resolve_target_git_repo(workdir: str, hint_text: str = "") -> str | None:
     return None
 
 
-def _resolve_verify_cmd(verify_cmd: str, repo_dir: str) -> str:
-    raw = (verify_cmd or "").strip()
+def _resolve_verify_cmd(verify_cmd: str, repo_dir: str, *, project: dict | None = None) -> str:
+    proj_cmd = str((project or {}).get("verify_cmd") or "").strip() if isinstance(project, dict) else ""
+    raw = proj_cmd or (verify_cmd or "").strip()
     if not raw:
         return ""
     if raw.lower() == "auto":
         if repo_dir and os.path.isfile(os.path.join(repo_dir, "scripts", "verify.py")):
-            return "python3 scripts/verify.py --auto-e2e-on-ui"
+            return "python3 scripts/verify.py --auto-e2e-on-ui --json"
         return ""
     return raw
 
@@ -4231,8 +4357,14 @@ class WorktreeSession:
         task_id: str,
         state_dir: str | None = None,
         hint_text: str = "",
+        *,
+        project: dict | None = None,
+        target_branch: str = "",
+        allow_outside: bool = False,
     ) -> "WorktreeSession | None":
-        main_repo = _resolve_target_git_repo(workdir, hint_text=hint_text)
+        main_repo = _resolve_target_git_repo(
+            workdir, hint_text=hint_text, project=project, allow_outside=allow_outside
+        )
         if not main_repo:
             return None
 
@@ -4262,10 +4394,18 @@ class WorktreeSession:
         os.makedirs(wt_root, mode=0o700, exist_ok=True)
         safe_tid = re.sub(r"[^A-Za-z0-9._-]", "_", task_id or "task")[:32] or "task"
         suffix = uuid.uuid4().hex[:6]
-        work_branch = f"agenct-wt/{safe_tid}-{suffix}"
+        explicit_branch = (target_branch or "").strip()
+        work_branch = explicit_branch or f"agenct-wt/{safe_tid}-{suffix}"
         wt_path = os.path.join(wt_root, f"{safe_tid}-{suffix}")
 
-        add_proc = _run_git(main_repo, "worktree", "add", "-b", work_branch, wt_path, base_commit, timeout=60)
+        branch_exists = (
+            bool(explicit_branch)
+            and _run_git(main_repo, "show-ref", "--verify", "--quiet", f"refs/heads/{work_branch}").returncode == 0
+        )
+        if branch_exists:
+            add_proc = _run_git(main_repo, "worktree", "add", wt_path, work_branch, timeout=60)
+        else:
+            add_proc = _run_git(main_repo, "worktree", "add", "-b", work_branch, wt_path, base_commit, timeout=60)
         if add_proc.returncode != 0:
             raise WorktreeSetupError(f"[worktree-create] 创建隔离 worktree 失败：{_git_first_error(add_proc)}")
         return cls(
@@ -4283,17 +4423,38 @@ class WorktreeSession:
         untracked = _run_git(self.path, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
         return sorted({p.strip() for p in (*committed, *unstaged, *staged, *untracked) if p.strip()})
 
+    def diff_stat(self) -> str:
+        proc = _run_git(self.path, "diff", "--shortstat", self.base_commit)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()[:240]
+        proc2 = _run_git(self.path, "diff", "--shortstat", f"{self.base_commit}..HEAD")
+        return proc2.stdout.strip()[:240] if proc2.returncode == 0 else ""
+
+    def preserve_checkpoint(self, title: str) -> tuple[bool, str, str]:
+        """Save any uncommitted or committed changes onto `self.work_branch` so work is never lost."""
+        changed = self.changed_files()
+        if not changed:
+            return False, "", ""
+        wt_dirty = _run_git(self.path, "status", "--porcelain").stdout.strip()
+        if wt_dirty:
+            add_p = _run_git(self.path, "add", "-A")
+            if add_p.returncode == 0 and _run_git(self.path, "diff", "--cached", "--name-only").stdout.strip():
+                clean_title = " ".join((title or "node task").splitlines()).strip()[:100]
+                _run_git(self.path, "commit", "-m", f"wip: {clean_title}")
+        head_sha = _run_git(self.path, "rev-parse", "--short", "HEAD").stdout.strip()
+        return True, head_sha, self.diff_stat()
+
     def land_changes(self, title: str) -> tuple[bool, str]:
         """Squash worktree changes into one clean commit and fast-forward merge into main."""
         dirty_main = _run_git(self.main_repo, "status", "--porcelain")
         if dirty_main.returncode != 0 or dirty_main.stdout.strip():
-            return False, "主工作区在执行期间出现未提交改动，已中止合并并丢弃隔离分支。"
+            return False, "主工作区在执行期间出现未提交改动，已中止合并并保留隔离分支。"
         cur_branch = _run_git(self.main_repo, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
         cur_head = _run_git(self.main_repo, "rev-parse", "HEAD").stdout.strip()
         if cur_branch != self.base_branch or cur_head != self.base_commit:
             return (
                 False,
-                f"主仓库基线已变动（{self.base_branch}@{self.base_commit[:7]} -> {cur_branch}@{cur_head[:7]}），已中止合并并丢弃隔离分支。",
+                f"主仓库基线已变动（{self.base_branch}@{self.base_commit[:7]} -> {cur_branch}@{cur_head[:7]}），已中止合并并保留隔离分支。",
             )
 
         # Preserve a single clean agent commit message if the agent already made exactly one commit
@@ -4326,7 +4487,7 @@ class WorktreeSession:
             return False, f"快进合入 {self.base_branch} 失败：{_git_first_error(merge_p)}"
         return True, landed_sha
 
-    def cleanup(self, *, force_branch: bool = True) -> None:
+    def cleanup(self, *, delete_branch: bool = False, force_branch: bool = True) -> None:
         if self._cleaned:
             return
         self._cleaned = True
@@ -4337,8 +4498,9 @@ class WorktreeSession:
                 _run_git(self.main_repo, "worktree", "prune")
         else:
             _run_git(self.main_repo, "worktree", "prune")
-        flag = "-D" if force_branch else "-d"
-        _run_git(self.main_repo, "branch", flag, self.work_branch)
+        if delete_branch:
+            flag = "-D" if force_branch else "-d"
+            _run_git(self.main_repo, "branch", flag, self.work_branch)
 
 
 def execute_job(
@@ -4364,9 +4526,54 @@ def execute_job(
     cleanup_ephemeral: bool = False,
 ) -> tuple[str, str, list[dict]]:
     eff_sandbox = resolve_job_sandbox(sandbox, job, allow_elevated=allow_elevated)
+    project_cfg = job.get("project") if isinstance(job.get("project"), dict) else None
+    target_branch = str(job.get("target_branch") or "").strip()
     wt: WorktreeSession | None = None
     exec_workdir = workdir
     extra_env: dict[str, str] = {}
+
+    def _record_receipt(
+        *,
+        outcome: str,
+        failure_kind: str = "none",
+        branch_kept: bool = False,
+        merged: bool = False,
+        head_commit: str = "",
+        files_changed: list[str] | None = None,
+        diff_stat: str = "",
+        gates: list[dict] | None = None,
+        repair_attempts: int = 0,
+        summary: str = "",
+    ) -> None:
+        if meta_out is None:
+            return
+        repo_path = wt.main_repo if wt is not None else (
+            str(project_cfg.get("repo_path") or "") if project_cfg else ""
+        )
+        repo_name = (
+            os.path.basename(wt.main_repo)
+            if wt is not None
+            else (str(project_cfg.get("name") or "") if project_cfg else "")
+        )
+        meta_out["receipt"] = {
+            "outcome": outcome,
+            "failure_kind": failure_kind,
+            "repo": repo_name,
+            "repo_path": repo_path,
+            "base_branch": wt.base_branch if wt is not None else (
+                str(project_cfg.get("base_branch") or "") if project_cfg else ""
+            ),
+            "base_commit": wt.base_commit[:12] if wt is not None else "",
+            "branch": wt.work_branch if wt is not None else target_branch,
+            "branch_kept": bool(branch_kept),
+            "merged": bool(merged),
+            "head_commit": head_commit,
+            "files_changed": list(files_changed or [])[:50],
+            "diff_stat": diff_stat,
+            "gates": list(gates or [])[:20],
+            "verify_repair_attempts": int(repair_attempts),
+            "summary": summary[:600],
+        }
 
     if worktree_isolate and eff_sandbox != "readonly":
         hint_text = f"{job.get('title') or ''}\n{job.get('instruction') or ''}"
@@ -4376,9 +4583,14 @@ def execute_job(
                 str(job.get("task_id") or ""),
                 state_dir=state_dir,
                 hint_text=hint_text,
+                project=project_cfg,
+                target_branch=target_branch,
+                allow_outside=(eff_sandbox == "unsafe-full"),
             )
         except WorktreeSetupError as exc:
-            return "failed", str(exc), []
+            err_text = str(exc)
+            _record_receipt(outcome="failed", failure_kind="env", summary=err_text)
+            return "failed", err_text, []
         if wt is not None:
             exec_workdir = wt.path
             if meta_out is not None:
@@ -4389,9 +4601,12 @@ def execute_job(
             ):
                 extra_env["CARGO_TARGET_DIR"] = os.path.join(wt.main_repo, "hub", "target")
 
-    eff_verify_cmd = _resolve_verify_cmd(verify_cmd, wt.path if wt is not None else exec_workdir)
+    eff_verify_cmd = _resolve_verify_cmd(
+        verify_cmd, wt.path if wt is not None else exec_workdir, project=project_cfg
+    )
     max_verify_repairs = max(0, int(verify_retries))
     landed_ok = False
+    keep_branch = False
     try:
         status, content, attachments = _execute_job_inner(
             agent,
@@ -4416,14 +4631,17 @@ def execute_job(
             if status == "completed":
                 changed = wt.changed_files()
                 if not changed:
+                    _record_receipt(outcome="ok", failure_kind="none", summary="执行完成，无文件改动")
                     return status, content, attachments
                 verify_note = ""
+                last_gates: list[dict] = []
+                repair_attempts = 0
                 if eff_verify_cmd:
-                    repair_attempts = 0
                     gate_ok = False
                     gate_msg = ""
+                    gate_fk = "code_verify"
                     for attempt in range(max_verify_repairs + 1):
-                        ok_gate, gate_msg = _run_external_verify_gate(
+                        ok_gate, gate_msg, last_gates, gate_fk = _run_external_verify_gate(
                             eff_verify_cmd,
                             wt.path,
                             main_repo=wt.main_repo,
@@ -4433,7 +4651,8 @@ def execute_job(
                         if ok_gate:
                             gate_ok = True
                             break
-                        if attempt >= max_verify_repairs or cancel_event.is_set():
+                        # Hard guardrail: NEVER burn LLM self-heal rounds on env/auth/timeout failures.
+                        if gate_fk in ("env", "auth", "timeout") or attempt >= max_verify_repairs or cancel_event.is_set():
                             break
                         repair_attempts = attempt + 1
                         if progress_cb is not None:
@@ -4481,35 +4700,71 @@ def execute_job(
                         if r_attachments:
                             attachments = r_attachments
                         if r_status != "completed":
+                            kept, head_sha, dstat = wt.preserve_checkpoint(str(job.get("title") or ""))
+                            keep_branch = kept
+                            fk = _classify_failure_kind(r_status, r_content, meta_out=meta_out, default="code_verify")
                             if meta_out is not None:
                                 meta_out["verify_failed"] = True
                                 meta_out["verify_repair_attempts"] = repair_attempts
+                            branch_note = (
+                                f"[worktree] 已保留进度分支 {wt.work_branch}（{head_sha}），主工作区未受影响。"
+                                if kept
+                                else "[worktree] 隔离工作区已清理，主工作区未受影响。"
+                            )
+                            _record_receipt(
+                                outcome="failed",
+                                failure_kind=fk,
+                                branch_kept=kept,
+                                head_commit=head_sha,
+                                files_changed=wt.changed_files(),
+                                diff_stat=dstat,
+                                gates=last_gates,
+                                repair_attempts=repair_attempts,
+                                summary=f"自动修复第 {repair_attempts} 次未完成（status={r_status}）",
+                            )
                             return (
                                 "failed",
                                 truncate_utf8(
-                                    f"{content}\n\n[verify-gate-failed] 自动修复第 {repair_attempts} 次未完成（status={r_status}）。\n"
-                                    "[worktree] 隔离工作区已销毁，主工作区未受影响。"
+                                    f"{content}\n\n[verify-gate-failed] 自动修复第 {repair_attempts} 次未完成（status={r_status}）。\n{branch_note}"
                                 ),
                                 attachments,
                             )
                         changed = wt.changed_files()
                         if not changed:
+                            _record_receipt(outcome="ok", failure_kind="none", summary="修复后无残留改动")
                             return r_status, content, attachments
 
                     if not gate_ok:
+                        kept, head_sha, dstat = wt.preserve_checkpoint(str(job.get("title") or ""))
+                        keep_branch = kept
                         if meta_out is not None:
                             meta_out["verify_failed"] = True
                             meta_out["verify_repair_attempts"] = repair_attempts
                         retry_note = (
                             f"（已自动修复 {repair_attempts} 次仍未通过）"
                             if repair_attempts > 0
-                            else ""
+                            else ("（环境故障已熔断，未触发盲目自修）" if gate_fk in ("env", "auth") else "")
+                        )
+                        branch_note = (
+                            f"[worktree] 已保留进度分支 {wt.work_branch}（{head_sha}），主工作区未受影响。"
+                            if kept
+                            else "[worktree] 隔离工作区已清理，主工作区未受影响。"
+                        )
+                        _record_receipt(
+                            outcome="failed",
+                            failure_kind=gate_fk,
+                            branch_kept=kept,
+                            head_commit=head_sha,
+                            files_changed=changed,
+                            diff_stat=dstat,
+                            gates=last_gates,
+                            repair_attempts=repair_attempts,
+                            summary=gate_msg.splitlines()[0],
                         )
                         return (
                             "failed",
                             truncate_utf8(
-                                f"{content}\n\n[verify-gate-failed] {gate_msg}{retry_note}\n"
-                                "[worktree] 隔离工作区已销毁，主工作区未受影响。"
+                                f"{content}\n\n[verify-gate-failed] {gate_msg}{retry_note}\n{branch_note}"
                             ),
                             attachments,
                         )
@@ -4517,8 +4772,22 @@ def execute_job(
                         meta_out["verify_repair_attempts"] = repair_attempts
                     heal_tag = f"（同工作区自动修复 {repair_attempts} 次后通过）" if repair_attempts > 0 else ""
                     verify_note = f"\n[verify-gate] {gate_msg}{heal_tag}"
+                dstat = wt.diff_stat()
                 ok_land, land_info = wt.land_changes(str(job.get("title") or ""))
                 if not ok_land:
+                    kept, head_sha, dstat_fb = wt.preserve_checkpoint(str(job.get("title") or ""))
+                    keep_branch = kept
+                    _record_receipt(
+                        outcome="failed",
+                        failure_kind="merge_conflict",
+                        branch_kept=kept,
+                        head_commit=head_sha,
+                        files_changed=changed,
+                        diff_stat=dstat_fb or dstat,
+                        gates=last_gates,
+                        repair_attempts=repair_attempts,
+                        summary=land_info,
+                    )
                     return (
                         "failed",
                         truncate_utf8(f"{content}{verify_note}\n\n[worktree-merge-failed] {land_info}"),
@@ -4528,22 +4797,57 @@ def execute_job(
                 if land_info:
                     if meta_out is not None:
                         meta_out["worktree_commit"] = land_info
+                    _record_receipt(
+                        outcome="ok",
+                        failure_kind="none",
+                        branch_kept=False,
+                        merged=True,
+                        head_commit=land_info,
+                        files_changed=changed,
+                        diff_stat=dstat,
+                        gates=last_gates,
+                        repair_attempts=repair_attempts,
+                        summary=f"已合入 {wt.base_branch}@{land_info}（{len(changed)} 个文件）",
+                    )
                     content = truncate_utf8(
                         f"{content}{verify_note}\n\n[worktree] 已合入 {wt.base_branch}@{land_info}（{len(changed)} 个文件，未推送远端）。"
                     )
-                elif verify_note:
-                    content = truncate_utf8(f"{content}{verify_note}")
+                else:
+                    _record_receipt(
+                        outcome="ok",
+                        failure_kind="none",
+                        gates=last_gates,
+                        repair_attempts=repair_attempts,
+                        summary="外置门禁通过，无文件变更",
+                    )
+                    if verify_note:
+                        content = truncate_utf8(f"{content}{verify_note}")
                 return status, content, attachments
-            # Non-completed status: worktree will be discarded in finally.
-            return (
-                status,
-                truncate_utf8(f"{content}\n\n[worktree] 任务未完成，隔离工作区已销毁，主工作区未受影响。"),
-                attachments,
+
+            # Non-completed status: preserve any partial changes on `wt.work_branch` instead of losing work.
+            kept, head_sha, dstat = wt.preserve_checkpoint(str(job.get("title") or ""))
+            keep_branch = kept
+            fk = _classify_failure_kind(status, content, meta_out=meta_out)
+            outcome_val = "blocked" if fk == "sandbox" else "failed"
+            branch_note = (
+                f"[worktree] 任务未完成，已保留进度分支 {wt.work_branch}（{head_sha}），主工作区未受影响。"
+                if kept
+                else "[worktree] 任务未完成，隔离工作区已清理，主工作区未受影响。"
             )
+            _record_receipt(
+                outcome=outcome_val,
+                failure_kind=fk,
+                branch_kept=kept,
+                head_commit=head_sha,
+                files_changed=wt.changed_files() if kept else [],
+                diff_stat=dstat,
+                summary=content.splitlines()[0][:240] if content.strip() else f"status={status}",
+            )
+            return status, truncate_utf8(f"{content}\n\n{branch_note}"), attachments
 
         # Non-worktree mode with an explicit verify_cmd: still enforce host-side verification on writable runs.
         if eff_verify_cmd and eff_sandbox != "readonly" and status == "completed":
-            ok_gate, gate_msg = _run_external_verify_gate(
+            ok_gate, gate_msg, last_gates, gate_fk = _run_external_verify_gate(
                 eff_verify_cmd,
                 exec_workdir,
                 main_repo=exec_workdir,
@@ -4553,12 +4857,27 @@ def execute_job(
             if not ok_gate:
                 if meta_out is not None:
                     meta_out["verify_failed"] = True
+                _record_receipt(
+                    outcome="failed",
+                    failure_kind=gate_fk,
+                    gates=last_gates,
+                    summary=gate_msg.splitlines()[0],
+                )
                 return "failed", truncate_utf8(f"{content}\n\n[verify-gate-failed] {gate_msg}"), attachments
+            _record_receipt(outcome="ok", failure_kind="none", gates=last_gates, summary=gate_msg.splitlines()[0])
             content = truncate_utf8(f"{content}\n\n[verify-gate] {gate_msg}")
+            return status, content, attachments
+
+        fk = _classify_failure_kind(status, content, meta_out=meta_out)
+        _record_receipt(
+            outcome="ok" if status == "completed" else ("blocked" if fk == "sandbox" else "failed"),
+            failure_kind=fk,
+            summary=content.splitlines()[0][:240] if content.strip() else status,
+        )
         return status, content, attachments
     finally:
         if wt is not None:
-            wt.cleanup(force_branch=not landed_ok)
+            wt.cleanup(delete_branch=not keep_branch, force_branch=not landed_ok)
 
 
 _UUID_CONV_RE = re.compile(
@@ -4977,6 +5296,42 @@ def _execute_job_inner(
         shutil.rmtree(evidence_dir, ignore_errors=True)
 
 
+def run_startup_preflight(
+    workdir: str,
+    allowed_agents: list[str],
+    sandbox: str,
+    os_sandbox_backend: SandboxBackend,
+    worktree_isolate: bool,
+) -> list[str]:
+    """Emit early startup warnings for common host environment misconfigurations."""
+    warnings: list[str] = []
+    if worktree_isolate and not shutil.which("git"):
+        warnings.append("git not found on PATH; --worktree-isolate cannot isolate repositories")
+    if sandbox != "unsafe-full" and not os_sandbox_backend.os_isolated:
+        warnings.append(f"OS sandbox inactive ({os_sandbox_backend.name}); falling back to CLI-native sandbox")
+    if "agy" in allowed_agents and not _default_agy_model():
+        has_settings_model = False
+        for rel in (".gemini/settings.json", ".gemini/antigravity/settings.json"):
+            fp = os.path.join(os.path.expanduser("~"), rel)
+            if os.path.isfile(fp):
+                try:
+                    data = json.load(open(fp, encoding="utf-8"))
+                    if data.get("model") or data.get("defaultModel"):
+                        has_settings_model = True
+                        break
+                except Exception:
+                    pass
+        if not has_settings_model:
+            warnings.append(
+                f"agy enabled without {NODE_AGY_DEFAULT_MODEL_ENV} or settings model; unroled agy tasks may fail"
+            )
+    if not os.path.isdir(workdir):
+        warnings.append(f"workdir missing: {workdir}")
+    for w in warnings:
+        print(f"[agenct-node] preflight warning: {w}", file=sys.stderr, flush=True)
+    return warnings
+
+
 def run_node_loop(args: argparse.Namespace) -> int:
     hub = args.hub.rstrip("/")
     token = args.token or os.environ.get("AGENCT_NODE_TOKEN", "").strip()
@@ -5041,6 +5396,7 @@ def run_node_loop(args: argparse.Namespace) -> int:
         f"idle_timeout={args.idle_timeout}s workdir={workdir}",
         flush=True,
     )
+    run_startup_preflight(workdir, allowed_agents, sandbox, os_sandbox_backend, worktree_isolate)
 
     def flush_journal() -> None:
         for rec in journal.pending_submissions():
@@ -5191,6 +5547,8 @@ def run_node_loop(args: argparse.Namespace) -> int:
             payload["backend"] = meta_out["backend"]
         if meta_out.get("blocked_reason"):
             payload["blocked_reason"] = meta_out["blocked_reason"]
+        if meta_out.get("receipt"):
+            payload["receipt"] = meta_out["receipt"]
         journal.write(
             task_id,
             rev,
