@@ -198,6 +198,18 @@ pub struct GoalFactView {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct GoalDecisionPrompt {
+    /// `"start"` | `"decision"` | `"signoff"` | `"paused"` | `"blocked"`
+    pub kind: String,
+    /// Clear, concise explanation of what the user is being asked to confirm or decide.
+    pub prompt: String,
+    /// Latest objective context (review conclusion, commit/gates, or latest note) so the user never guesses.
+    pub context: String,
+    /// Concrete clickable choice buttons (each resumes the Goal with that option recorded as a `human` decision).
+    pub options: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct GoalView {
     pub id: String,
     pub thread_id: Option<String>,
@@ -218,6 +230,7 @@ pub struct GoalView {
     pub created_at: i64,
     pub updated_at: i64,
     pub facts: Vec<GoalFactView>,
+    pub pending_decision: Option<GoalDecisionPrompt>,
 }
 
 /// Deterministic control-plane outcome when a node task belonging to a Goal finishes.
@@ -309,7 +322,151 @@ fn has_in_flight_tasks_sync(
     Ok(exists)
 }
 
+fn is_generic_parked_reply(s: &str) -> bool {
+    matches!(
+        s.trim(),
+        "" | "已更新自主推进目标。"
+            | "好的，已处理。"
+            | "已更新项目配置。"
+            | "已更新工作线程。"
+            | "好的，已记录。"
+    )
+}
+
+fn summarize_recent_goal_context(facts: &[GoalFactView]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for f in facts.iter().rev() {
+        if parts.len() >= 2 {
+            break;
+        }
+        match f.kind.as_str() {
+            "note" | "evidence" | "review" => {
+                if f.payload["decision_kind"].is_string()
+                    && f.payload["summary"]
+                        .as_str()
+                        .is_none_or(|s| s.trim().is_empty())
+                {
+                    continue;
+                }
+                let sum = f.payload["summary"].as_str().map(str::trim).unwrap_or("");
+                if !sum.is_empty() {
+                    parts.push(format!("{}：{}", f.title, truncate_bytes(sum, 260)));
+                } else if !f.title.trim().is_empty() {
+                    parts.push(f.title.clone());
+                }
+            }
+            "receipt" => {
+                let sum = f.payload["summary"].as_str().map(str::trim).unwrap_or("");
+                if !sum.is_empty() {
+                    parts.push(format!("{}：{}", f.title, truncate_bytes(sum, 220)));
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.reverse();
+    truncate_bytes(&parts.join("\n"), 480)
+}
+
+fn derive_pending_decision(
+    hdr: &GoalHeaderRow,
+    facts: &[GoalFactView],
+) -> Option<GoalDecisionPrompt> {
+    if hdr.status == "blocked" {
+        return Some(GoalDecisionPrompt {
+            kind: "blocked".into(),
+            prompt: if hdr.block_reason.trim().is_empty() {
+                "目标触发保护熔断，需要人工排查后恢复".into()
+            } else {
+                hdr.block_reason.clone()
+            },
+            context: summarize_recent_goal_context(facts),
+            options: Vec::new(),
+        });
+    }
+    if hdr.status != "waiting" {
+        return None;
+    }
+    // Waiting on an in-flight node task is NOT a human decision point.
+    if hdr.waiting_reason.starts_with("等待节点执行") || hdr.waiting_reason == "等待节点重试完成"
+    {
+        return None;
+    }
+
+    // Look for the latest structured decision/signoff fact emitted AFTER the last human/work_order turn.
+    let mut active_decision_fact: Option<&GoalFactView> = None;
+    for f in facts.iter().rev() {
+        if matches!(f.kind.as_str(), "human" | "work_order") {
+            break;
+        }
+        if f.payload["decision_kind"].as_str().is_some() {
+            active_decision_fact = Some(f);
+            break;
+        }
+    }
+
+    let context = summarize_recent_goal_context(facts);
+    if let Some(df) = active_decision_fact {
+        let kind = df.payload["decision_kind"]
+            .as_str()
+            .unwrap_or("decision")
+            .to_owned();
+        let prompt = df.payload["prompt"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| hdr.waiting_reason.clone());
+        let options: Vec<String> = df.payload["options"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(4)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ctx_override = df.payload["summary"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_bytes(s, 480))
+            .unwrap_or(context);
+        return Some(GoalDecisionPrompt {
+            kind,
+            prompt,
+            context: ctx_override,
+            options,
+        });
+    }
+
+    if hdr.work_orders_used == 0 && facts.is_empty() {
+        return Some(GoalDecisionPrompt {
+            kind: "start".into(),
+            prompt: "目标已就绪，等待你确认后开始自主推进".into(),
+            context: truncate_bytes(&hdr.objective, 360),
+            options: Vec::new(),
+        });
+    }
+
+    let prompt = if is_generic_parked_reply(&hdr.waiting_reason) {
+        "目标当前处于暂停状态，请查看下方最新进展并决定继续推进或确认完成".into()
+    } else {
+        hdr.waiting_reason.clone()
+    };
+    Some(GoalDecisionPrompt {
+        kind: "paused".into(),
+        prompt,
+        context,
+        options: Vec::new(),
+    })
+}
+
 fn build_goal_view(hdr: GoalHeaderRow, facts: Vec<GoalFactView>) -> GoalView {
+    let pending_decision = derive_pending_decision(&hdr, &facts);
     GoalView {
         id: hdr.id,
         thread_id: hdr.thread_id,
@@ -330,6 +487,7 @@ fn build_goal_view(hdr: GoalHeaderRow, facts: Vec<GoalFactView>) -> GoalView {
         created_at: hdr.created_at,
         updated_at: hdr.updated_at,
         facts,
+        pending_decision,
     }
 }
 
@@ -1105,9 +1263,19 @@ pub async fn complete_goal_service(
                     if changed != 1 {
                         return Err(invalid("goal state changed concurrently"));
                     }
-                    if !sum.is_empty() {
-                        append_fact_in_tx(&tx, &gid, "note", "", "待最终确认摘要", &json!({"summary": sum}), now)?;
-                    }
+                    append_fact_in_tx(
+                        &tx,
+                        &gid,
+                        "note",
+                        "",
+                        "待最终确认摘要",
+                        &json!({
+                            "decision_kind": "signoff",
+                            "prompt": wait_msg,
+                            "summary": if sum.is_empty() { "已完成执行与门禁校验，请确认验收交付。" } else { sum.as_str() }
+                        }),
+                        now,
+                    )?;
                     let msg_body = format!(
                         "**[目标待最终确认 · {}]**\n\n{}\n\n> {wait_msg}。回复「确认完成」或在卡片点击「确认交付」。",
                         goal.title,
@@ -1252,6 +1420,19 @@ pub async fn pause_or_block_goal_service(
     target_status: &str,
     reason: &str,
 ) -> Result<GoalView> {
+    pause_or_block_goal_with_options_service(hub, user_id, goal_id, target_status, reason, &[])
+        .await
+}
+
+/// Puts an active Goal into `waiting` (with optional clickable decision options) or `blocked`.
+pub async fn pause_or_block_goal_with_options_service(
+    hub: &Hub,
+    user_id: &str,
+    goal_id: &str,
+    target_status: &str,
+    reason: &str,
+    options: &[String],
+) -> Result<GoalView> {
     let uid = validate_safe_id(user_id, "invalid user_id")?.to_owned();
     let gid = validate_goal_id(goal_id)?.to_owned();
     if !matches!(target_status, "waiting" | "blocked") {
@@ -1263,6 +1444,12 @@ pub async fn pause_or_block_goal_service(
         MAX_GOAL_REASON_BYTES,
         "reason must be 1..1000 safe bytes",
     )?;
+    let clean_options: Vec<String> = options
+        .iter()
+        .map(|s| truncate_bytes(s.trim(), 80))
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .collect();
     let st = target_status.to_owned();
     let view = hub
         .db
@@ -1294,12 +1481,38 @@ pub async fn pause_or_block_goal_service(
             if changed != 1 {
                 return Err(invalid("goal state changed concurrently"));
             }
+            if st == "waiting" {
+                append_fact_in_tx(
+                    &tx,
+                    &gid,
+                    "note",
+                    "",
+                    "待人工拍板",
+                    &json!({
+                        "decision_kind": "decision",
+                        "prompt": clean_reason,
+                        "options": clean_options,
+                    }),
+                    now,
+                )?;
+            }
             let header = if st == "waiting" {
-                format!("**[目标等待确认 · {}]**", goal.title)
+                format!("**[目标待你拍板 · {}]**", goal.title)
             } else {
                 format!("**[目标受阻 · {}]**", goal.title)
             };
-            let body = format!("{header}\n\n{clean_reason}");
+            let opts_block = if st == "waiting" && !clean_options.is_empty() {
+                let lines = clean_options
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, opt)| format!("{}. {opt}", idx + 1))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("\n\n可选方案（也可直接在下方卡片一键点选）：\n{lines}")
+            } else {
+                String::new()
+            };
+            let body = format!("{header}\n\n{clean_reason}{opts_block}");
             tx.execute(
                 "INSERT INTO messages(user_id, thread_id, role, content, status, created_at)
                  VALUES (?1, ?2, 'assistant', ?3, 'complete', ?4)",
@@ -1690,8 +1903,8 @@ async fn drive_goal_turn_inner(hub: Hub, user_id: String, goal_id: String, from_
              请基于上述结构化事实，自由选择最合适的下一步原子动作（不拘泥固定流程）：\n\
              1. 需要查代码/写代码/跑校验/独立只读审查 → 调用 `dispatch_node(goal_id=\"{}\", ...)`；\n\
              2. 需要同事提供资料或验收 → 调用 `delegate_colleague(...)` 并用 `manage_goal(action=\"wait_human\", ...)` 说明等待事项；\n\
-             3. 遇到高风险拍板或歧义 → 调用 `manage_goal(action=\"wait_human\", goal_id=\"{}\", reason=...)`；\n\
-             4. 客观证据已满足完成判据 → 调用 `manage_goal(action=\"complete\", goal_id=\"{}\", summary=...)`。",
+             3. 遇到高风险拍板、分支/落地偏差或歧义 → 调用 `manage_goal(action=\"wait_human\", goal_id=\"{}\", reason=..., options=[...])`，务必用人话说清「当前完成了什么、需要用户拍板什么」并尽量给出 2～4 个具体可点选项；\n\
+             4. 客观证据已满足完成判据 → 调用 `manage_goal(action=\"complete\", goal_id=\"{}\", summary=...)`（如顺手调了 `add_fact`，同回合内请继续调 `complete` 或 `wait_human` 完成收尾）。",
             goal.title,
             goal.id,
             goal.risk_tier,
@@ -1757,8 +1970,13 @@ async fn drive_goal_turn_inner(hub: Hub, user_id: String, goal_id: String, from_
                     record_audit(&tx, &uid_chk, "goal_blocked", "blocked", &cur.title, &r)?;
                     ("blocked", r)
                 } else {
-                    let r = if reply_text.is_empty() {
-                        "本轮未派发新动作，等待人工确认或补充指示".to_owned()
+                    let latest_ctx = summarize_recent_goal_context(&cur.facts);
+                    let r = if is_generic_parked_reply(&reply_text) {
+                        if latest_ctx.is_empty() {
+                            "本轮未派发新动作，等待你确认下一步方向".to_owned()
+                        } else {
+                            format!("本轮暂未自动完结，请确认下一步：{}", truncate_bytes(&latest_ctx, 200))
+                        }
                     } else {
                         truncate_bytes(&reply_text, 240)
                     };
@@ -1773,11 +1991,17 @@ async fn drive_goal_turn_inner(hub: Hub, user_id: String, goal_id: String, from_
                     record_audit(&tx, &uid_chk, "goal_parked", "waiting", &cur.title, &r)?;
                     ("waiting", r)
                 };
-                let msg_body = format!(
-                    "**[目标暂停 · {}]**\n\n{}",
-                    cur.title,
-                    if reply_text.is_empty() { &reason } else { &reply_text }
-                );
+                let body_detail = if is_generic_parked_reply(&reply_text) {
+                    let latest_ctx = summarize_recent_goal_context(&cur.facts);
+                    if latest_ctx.is_empty() {
+                        reason.clone()
+                    } else {
+                        format!("{reason}\n\n最新进展：\n{latest_ctx}")
+                    }
+                } else {
+                    reply_text.clone()
+                };
+                let msg_body = format!("**[目标暂停 · {}]**\n\n{}", cur.title, body_detail);
                 tx.execute(
                     "INSERT INTO messages(user_id, thread_id, role, content, status, created_at)
                      VALUES (?1, ?2, 'assistant', ?3, 'complete', ?4)",

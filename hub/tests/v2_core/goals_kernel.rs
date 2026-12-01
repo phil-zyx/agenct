@@ -888,3 +888,151 @@ async fn goal_kernel_rejects_headless_self_approve_and_enforces_elevated_work_or
 
     server.abort();
 }
+
+#[tokio::test]
+async fn goal_add_fact_continues_same_turn_and_wait_human_exposes_structured_decision_options() {
+    let step_num = Arc::new(AtomicUsize::new(0));
+    let step_srv = step_num.clone();
+    let mock_llm = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let counter = step_srv.clone();
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                let all_text = msgs
+                    .iter()
+                    .filter_map(|m| m["content"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let gid = extract_goal_id(&all_text).unwrap();
+                // Step 1: call `add_fact` with empty content — MUST get a follow-up step in the same turn!
+                if n == 1 {
+                    return axum::Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_add_fact_first",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "manage_goal",
+                                        "arguments": json!({
+                                            "action": "add_fact",
+                                            "goal_id": gid,
+                                            "fact_kind": "evidence",
+                                            "title": "改动已合入本地 master",
+                                            "summary": "8 道门禁全绿，独立复核通过"
+                                        }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+                // Step 2 (same wakeup turn!): call `wait_human` with concrete clickable options.
+                axum::Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_wait_with_opts",
+                                "type": "function",
+                                "function": {
+                                    "name": "manage_goal",
+                                    "arguments": json!({
+                                        "action": "wait_human",
+                                        "goal_id": gid,
+                                        "reason": "代码已通过 8 道门禁与独立复核，请选择落地方式：",
+                                        "options": ["保留在本地 master 并完结", "拆到独立分支后再审查"]
+                                    }).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_llm).await;
+    });
+
+    let mut cfg = test_config("https://git.example.com");
+    cfg.allow_private_outbound = true;
+    let hub = Hub::open(cfg).unwrap();
+    let (cookie, csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let router = app(hub.clone());
+
+    let (st_m, _) = req_json(
+        &router,
+        "PUT",
+        "/api/settings/models",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "brain": {
+                "url": format!("http://{addr}/v1/chat/completions"),
+                "model": "mock-brain",
+                "api_key": "sk-mock"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_m, StatusCode::OK);
+
+    let goal = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "清晰决策卡片回归测试".into(),
+            objective: "验证 add_fact 后同回合继续并暴露结构化选项".into(),
+            risk_tier: Some(2),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    agenct_hub::goals::drive_goal_turn(hub.clone(), "u-alice".into(), goal.id.clone()).await;
+
+    let waiting = wait_for_goal_status(&router, &cookie, &goal.id, "waiting").await;
+    assert_eq!(
+        step_num.load(Ordering::SeqCst),
+        2,
+        "add_fact must trigger follow-up step within same turn"
+    );
+    assert_eq!(waiting["pending_decision"]["kind"], "decision");
+    assert!(waiting["pending_decision"]["prompt"]
+        .as_str()
+        .unwrap_or("")
+        .contains("请选择落地方式"));
+    assert_eq!(
+        waiting["pending_decision"]["options"],
+        json!(["保留在本地 master 并完结", "拆到独立分支后再审查"])
+    );
+
+    // Tier 2 complete -> pending_decision.kind == "signoff" with full summary.
+    let (signoff_view, marked_done) = agenct_hub::goals::complete_goal_service(
+        &hub,
+        "u-alice",
+        &goal.id,
+        "全部 8 道门禁通过，请确认验收交付。",
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!marked_done);
+    let pd = signoff_view
+        .pending_decision
+        .expect("Tier 2 signoff must populate pending_decision");
+    assert_eq!(pd.kind, "signoff");
+    assert!(pd.context.contains("全部 8 道门禁通过"));
+
+    server.abort();
+}

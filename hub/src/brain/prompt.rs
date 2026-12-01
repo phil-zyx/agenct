@@ -189,7 +189,8 @@ pub(super) fn tool_definitions(allowed_tools: Option<&[&str]>) -> Vec<Value> {
                     "auto_start": {"type": "boolean", "description": "create 时可选，默认 true（立即启动首轮自主推进）；设 false 则先停在 waiting 等确认"},
                     "fact_kind": {"type": "string", "enum": ["evidence", "review", "note"], "description": "add_fact 时的事实类型"},
                     "summary": {"type": "string", "description": "add_fact 时的结构化结论，或 complete 时的最终交付摘要"},
-                    "reason": {"type": "string", "description": "wait_human 或 block 时说明等待/受阻原因"},
+                    "reason": {"type": "string", "description": "wait_human 或 block 时说明具体等待/拍板问题或受阻原因（必须让用户一眼看懂需要确认什么）"},
+                    "options": {"type": "array", "items": {"type": "string"}, "description": "wait_human 时推荐提供 2..4 个具体可选方案（前端直接渲染为清晰可点按钮，避免用户盲猜）"},
                     "note": {"type": "string", "description": "approve / resume / pause 时附加的人工指示或备注"}
                 }),
                 &["action"],

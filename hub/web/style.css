@@ -1513,6 +1513,22 @@ label.toggle input[type="checkbox"]:focus-visible { outline: 2px solid var(--bra
 }
 .goal-fact-meta.ok { color: var(--ok, #16a34a); border-color: color-mix(in srgb, var(--ok, #16a34a) 38%, var(--line)); }
 .goal-fact-meta.fail { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); font-weight: 600; }
+.deck-goal-prompt {
+  font-size: var(--fs-ui); font-weight: 600; color: var(--text);
+  line-height: 1.45; margin: 6px 0 4px; word-break: break-word;
+}
+.deck-goal-context {
+  font-size: var(--fs-meta); color: var(--muted); line-height: 1.5;
+  padding: 6px 9px; margin: 4px 0 6px; border-radius: 8px;
+  background: var(--soft); border: 1px solid var(--line);
+  white-space: pre-line; word-break: break-word; overflow-wrap: anywhere;
+}
+.deck-goal-choices {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px;
+}
+.deck-choice-btn {
+  max-width: 100%; white-space: normal; text-align: left; line-height: 1.35;
+}
 .deck-goal-live {
   font-size: var(--fs-meta); color: var(--text); opacity: .88;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;

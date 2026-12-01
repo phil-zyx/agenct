@@ -90,6 +90,8 @@ pub(super) struct ToolCall {
     #[serde(default)]
     pub(super) note: Option<String>,
     #[serde(default)]
+    pub(super) options: Option<Vec<String>>,
+    #[serde(default)]
     pub(super) project: Option<String>,
     #[serde(default)]
     pub(super) project_id: Option<String>,

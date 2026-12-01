@@ -3851,7 +3851,11 @@ def _build_agy_argv(
     eff_model = model or _default_agy_model()
     if eff_model:
         argv.extend(["--model", eff_model])
-    if effort:
+    model_has_effort_suffix = bool(
+        eff_model
+        and eff_model.lower().endswith(("-minimal", "-low", "-medium", "-high", "-xhigh", "-max"))
+    )
+    if effort and not model_has_effort_suffix:
         ag_effort = "low" if effort == "minimal" else effort
         argv.extend(["--effort", ag_effort])
     if os_isolated or sandbox == "unsafe-full":

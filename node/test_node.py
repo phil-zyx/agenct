@@ -2997,6 +2997,36 @@ time.sleep(10)
             with open(os.path.join(repo_dir, "app.txt"), encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "step1\nstep2\n")
 
+    def test_build_agy_argv_omits_effort_when_model_embeds_effort_suffix(self):
+        argv_conflict = node._build_agy_argv(
+            "/usr/bin/agy",
+            "hello",
+            "/tmp/w",
+            "workspace-write",
+            "/tmp/e",
+            None,
+            model="gemini-4-carbon-high",
+            effort="medium",
+            os_isolated=True,
+        )
+        self.assertIn("--model", argv_conflict)
+        self.assertIn("gemini-4-carbon-high", argv_conflict)
+        self.assertNotIn("--effort", argv_conflict)
+
+        argv_plain = node._build_agy_argv(
+            "/usr/bin/agy",
+            "hello",
+            "/tmp/w",
+            "workspace-write",
+            "/tmp/e",
+            None,
+            model="gemini-3.8-flash",
+            effort="high",
+            os_isolated=True,
+        )
+        self.assertIn("--effort", argv_plain)
+        self.assertIn("high", argv_plain)
+
 
 if __name__ == "__main__":
     unittest.main()

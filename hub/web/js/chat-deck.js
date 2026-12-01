@@ -190,19 +190,38 @@ export function createActionDeckController({
             ? (liveBits.join(' · ') || `正在执行：${liveTask.title}`)
             : (g.status === 'active' ? '大脑正在基于结构化事实决策下一步…' : '');
 
+          const decision = liveTask?.status === 'running' ? null : (g.pending_decision || null);
+          const dKind = decision?.kind || '';
+          const BADGE_BY_KIND = {
+            start: { text: '待启动', cls: 'warn', card: 'is-warn' },
+            signoff: { text: '待你验收', cls: 'warn', card: 'is-warn' },
+            decision: { text: '待你拍板', cls: 'warn', card: 'is-warn' },
+            paused: { text: '已暂停', cls: 'warn', card: 'is-warn' },
+            blocked: { text: '受阻熔断', cls: 'danger', card: 'is-warn' },
+          };
           let badgeText = `推进中 ${g.iterations_used}/${g.max_iterations}`;
           let badgeCls = '';
           let cardCls = 'is-info';
-          if (g.status === 'blocked') {
+          if (decision && BADGE_BY_KIND[dKind]) {
+            badgeText = BADGE_BY_KIND[dKind].text;
+            badgeCls = BADGE_BY_KIND[dKind].cls;
+            cardCls = BADGE_BY_KIND[dKind].card;
+          } else if (g.status === 'blocked') {
             badgeText = '受阻熔断';
             badgeCls = 'danger';
             cardCls = 'is-warn';
           } else if (g.status === 'waiting') {
-            badgeText = liveTask?.status === 'running' ? `节点执行中 · 工单 ${g.work_orders_used}/${g.max_work_orders}` : '等待确认';
+            badgeText = liveTask?.status === 'running'
+              ? `节点执行中 · 工单 ${g.work_orders_used}/${g.max_work_orders}`
+              : '等待处理';
             badgeCls = 'warn';
             cardCls = liveTask?.status === 'running' ? 'is-info' : 'is-warn';
           }
-          const reasonText = g.status === 'blocked' ? g.block_reason : (g.status === 'waiting' && liveTask?.status !== 'running' ? g.waiting_reason : '');
+          const promptText = decision?.prompt
+            || (g.status === 'blocked' ? g.block_reason : (g.status === 'waiting' && liveTask?.status !== 'running' ? g.waiting_reason : ''));
+          const contextText = decision?.context || '';
+          const choiceOpts = Array.isArray(decision?.options) ? decision.options.filter(Boolean).slice(0, 4) : [];
+
           const pills = [
             `<span class="deck-goal-pill">Tier ${esc(String(g.risk_tier ?? 1))}</span>`,
             `<span class="deck-goal-pill">轮次 ${esc(String(g.iterations_used || 0))}/${esc(String(g.max_iterations || 0))}</span>`,
@@ -211,24 +230,44 @@ export function createActionDeckController({
           if (g.artifact_branch) {
             pills.push(`<span class="deck-goal-pill is-branch">${esc(g.artifact_branch)}</span>`);
           }
-          for (const f of (g.facts || []).slice(-3)) {
-            const ic = FACT_ICON[f.kind] || '·';
-            pills.push(`<span class="deck-goal-pill is-${esc(f.kind)}" title="${esc(f.title)}">${ic} ${esc(f.title.slice(0, 16))}</span>`);
-          }
-          const needsHumanInput = (g.status === 'blocked') || (g.status === 'waiting' && liveTask?.status !== 'running');
+          const needsHumanInput = Boolean(decision) && dKind !== 'start';
+          const placeholderByKind = {
+            signoff: '如需打回修改，在此输入具体修改意见…',
+            decision: choiceOpts.length ? '或输入你的自定义指示…' : '输入你的决定或补充指示…',
+            blocked: '可选：说明已修复环境/问题或补充新指示…',
+            paused: '可选：输入下一步指示或验收备注…',
+          };
           const noteRowHtml = needsHumanInput
-            ? `<div class="decision-deliver-row"><input type="text" class="decision-deliver-input" data-deck-goal-note="${esc(g.id)}" placeholder="可选：补充指示或验收备注…"></div>`
+            ? `<div class="decision-deliver-row"><input type="text" class="decision-deliver-input" data-deck-goal-note="${esc(g.id)}" placeholder="${esc(placeholderByKind[dKind] || '可选：补充指示…')}"></div>`
+            : '';
+          const choiceRowHtml = choiceOpts.length
+            ? `<div class="deck-goal-choices">${choiceOpts.map((opt) => `<button type="button" class="sm primary deck-choice-btn" data-deck-goal="${esc(g.id)}" data-deck-goal-act="resume" data-deck-goal-choice="${esc(opt)}">${esc(opt)}</button>`).join('')}</div>`
             : '';
           const btns = [];
-          if (g.status === 'waiting' && liveTask?.status !== 'running') {
-            btns.push(`<button type="button" class="sm primary" data-deck-goal="${esc(g.id)}" data-deck-goal-act="approve">批准继续</button>`);
-            if ((g.facts || []).length > 0) {
-              btns.push(`<button type="button" class="sm" data-deck-goal="${esc(g.id)}" data-deck-goal-act="complete">确认交付</button>`);
+          if (decision) {
+            if (dKind === 'start') {
+              btns.push(`<button type="button" class="sm primary" data-deck-goal="${esc(g.id)}" data-deck-goal-act="approve">开始执行</button>`);
+              btns.push(`<button type="button" class="sm danger" data-deck-goal="${esc(g.id)}" data-deck-goal-act="cancel">取消目标</button>`);
+            } else if (dKind === 'signoff') {
+              btns.push(`<button type="button" class="sm primary" data-deck-goal="${esc(g.id)}" data-deck-goal-act="complete">确认验收完成</button>`);
+              btns.push(`<button type="button" class="sm" data-deck-goal="${esc(g.id)}" data-deck-goal-act="resume">提意见打回修改</button>`);
+              btns.push(`<button type="button" class="sm danger" data-deck-goal="${esc(g.id)}" data-deck-goal-act="cancel">取消目标</button>`);
+            } else if (dKind === 'decision') {
+              btns.push(`<button type="button" class="sm${choiceOpts.length ? '' : ' primary'}" data-deck-goal="${esc(g.id)}" data-deck-goal-act="resume">${choiceOpts.length ? '按上方输入继续' : '回复并继续'}</button>`);
+              if ((g.facts || []).length > 0) {
+                btns.push(`<button type="button" class="sm" data-deck-goal="${esc(g.id)}" data-deck-goal-act="complete">直接验收完成</button>`);
+              }
+              btns.push(`<button type="button" class="sm danger" data-deck-goal="${esc(g.id)}" data-deck-goal-act="cancel">取消目标</button>`);
+            } else if (dKind === 'blocked') {
+              btns.push(`<button type="button" class="sm primary" data-deck-goal="${esc(g.id)}" data-deck-goal-act="resume">已处理，恢复推进</button>`);
+              btns.push(`<button type="button" class="sm danger" data-deck-goal="${esc(g.id)}" data-deck-goal-act="cancel">放弃目标</button>`);
+            } else {
+              btns.push(`<button type="button" class="sm primary" data-deck-goal="${esc(g.id)}" data-deck-goal-act="resume">继续推进</button>`);
+              if ((g.facts || []).length > 0) {
+                btns.push(`<button type="button" class="sm" data-deck-goal="${esc(g.id)}" data-deck-goal-act="complete">确认验收完成</button>`);
+              }
+              btns.push(`<button type="button" class="sm danger" data-deck-goal="${esc(g.id)}" data-deck-goal-act="cancel">取消目标</button>`);
             }
-            btns.push(`<button type="button" class="sm danger" data-deck-goal="${esc(g.id)}" data-deck-goal-act="cancel">取消目标</button>`);
-          } else if (g.status === 'blocked') {
-            btns.push(`<button type="button" class="sm primary" data-deck-goal="${esc(g.id)}" data-deck-goal-act="resume">恢复推进</button>`);
-            btns.push(`<button type="button" class="sm danger" data-deck-goal="${esc(g.id)}" data-deck-goal-act="cancel">取消目标</button>`);
           } else {
             btns.push(`<button type="button" class="sm" data-deck-goal="${esc(g.id)}" data-deck-goal-act="pause">暂停推进</button>`);
             btns.push(`<button type="button" class="sm danger" data-deck-goal="${esc(g.id)}" data-deck-goal-act="cancel">取消目标</button>`);
@@ -239,10 +278,12 @@ export function createActionDeckController({
                 <span class="decision-title"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-tasks"/></svg><span>${esc(g.title)}</span></span>
                 <span class="badge ${badgeCls}">${esc(badgeText)}</span>
               </div>
-              ${reasonText ? `<div class="decision-sub">${esc(reasonText)}</div>` : ''}
+              ${promptText ? `<div class="deck-goal-prompt">${esc(promptText)}</div>` : ''}
+              ${contextText ? `<div class="deck-goal-context">${esc(contextText)}</div>` : ''}
               ${receiptRowHtml}
               ${liveLine ? `<div class="deck-goal-live">${esc(liveLine.slice(0, 140))}</div>` : ''}
               <div class="deck-goal-pills">${pills.join('')}</div>
+              ${choiceRowHtml}
               ${noteRowHtml}
               ${btns.length ? `<div class="row mt-6">${btns.join('')}</div>` : ''}
             </div>`;
@@ -291,8 +332,9 @@ export function createActionDeckController({
         const gid = b.dataset.deckGoal;
         const action = b.dataset.deckGoalAct;
         if (!gid || !action) return;
+        const choice = b.dataset.deckGoalChoice || '';
         const noteInput = actionDeckEl.querySelector(`[data-deck-goal-note="${CSS.escape(gid)}"]`);
-        const note = noteInput?.value?.trim() || undefined;
+        const note = choice || noteInput?.value?.trim() || undefined;
         playTap();
         b.disabled = true;
         try {
@@ -301,10 +343,10 @@ export function createActionDeckController({
             body: note ? { action, note } : { action },
           });
           const labels = {
-            approve: '已批准目标继续推进',
-            resume: '已恢复目标推进',
+            approve: '目标已启动推进',
+            resume: choice ? `已选择「${choice}」，继续推进` : '已提交指示，继续推进',
             pause: '目标已暂停',
-            complete: '已确认交付完成',
+            complete: '已确认验收完成',
             cancel: '目标已取消',
           };
           showToast(labels[action] || '目标已更新');

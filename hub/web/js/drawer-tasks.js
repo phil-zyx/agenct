@@ -161,23 +161,50 @@ export function createTasksTab({
             </div>`;
         })
         .join('');
+      const decision = g.pending_decision || null;
+      const dKind = decision?.kind || '';
+      const choiceOpts = Array.isArray(decision?.options) ? decision.options.filter(Boolean).slice(0, 4) : [];
+      const choiceHtml = choiceOpts.length
+        ? `<div class="deck-goal-choices">${choiceOpts.map((opt) => `<button type="button" class="sm primary deck-choice-btn" data-goal-id="${esc(g.id)}" data-goal-action="resume" data-goal-choice="${esc(opt)}">${esc(opt)}</button>`).join('')}</div>`
+        : '';
       const btns = [];
-      if (g.status === 'waiting') {
-        btns.push(`<button type="button" class="sm primary" data-goal-id="${esc(g.id)}" data-goal-action="approve">批准继续</button>`);
-        if ((g.facts || []).length > 0) {
-          btns.push(`<button type="button" class="sm" data-goal-id="${esc(g.id)}" data-goal-action="complete">确认交付</button>`);
+      if (decision) {
+        if (dKind === 'start') {
+          btns.push(`<button type="button" class="sm primary" data-goal-id="${esc(g.id)}" data-goal-action="approve">开始执行</button>`);
+          btns.push(`<button type="button" class="sm danger" data-goal-id="${esc(g.id)}" data-goal-action="cancel">取消目标</button>`);
+        } else if (dKind === 'signoff') {
+          btns.push(`<button type="button" class="sm primary" data-goal-id="${esc(g.id)}" data-goal-action="complete">确认验收完成</button>`);
+          btns.push(`<button type="button" class="sm" data-goal-id="${esc(g.id)}" data-goal-action="resume">继续修改</button>`);
+          btns.push(`<button type="button" class="sm danger" data-goal-id="${esc(g.id)}" data-goal-action="cancel">取消目标</button>`);
+        } else if (dKind === 'decision') {
+          if (!choiceOpts.length) {
+            btns.push(`<button type="button" class="sm primary" data-goal-id="${esc(g.id)}" data-goal-action="resume">继续推进</button>`);
+          }
+          if ((g.facts || []).length > 0) {
+            btns.push(`<button type="button" class="sm" data-goal-id="${esc(g.id)}" data-goal-action="complete">确认验收完成</button>`);
+          }
+          btns.push(`<button type="button" class="sm danger" data-goal-id="${esc(g.id)}" data-goal-action="cancel">取消目标</button>`);
+        } else if (dKind === 'blocked') {
+          btns.push(`<button type="button" class="sm primary" data-goal-id="${esc(g.id)}" data-goal-action="resume">已处理，恢复推进</button>`);
+          btns.push(`<button type="button" class="sm danger" data-goal-id="${esc(g.id)}" data-goal-action="cancel">放弃目标</button>`);
+        } else {
+          btns.push(`<button type="button" class="sm primary" data-goal-id="${esc(g.id)}" data-goal-action="resume">继续推进</button>`);
+          if ((g.facts || []).length > 0) {
+            btns.push(`<button type="button" class="sm" data-goal-id="${esc(g.id)}" data-goal-action="complete">确认验收完成</button>`);
+          }
+          btns.push(`<button type="button" class="sm danger" data-goal-id="${esc(g.id)}" data-goal-action="cancel">取消目标</button>`);
         }
-        btns.push(`<button type="button" class="sm danger" data-goal-id="${esc(g.id)}" data-goal-action="cancel">取消目标</button>`);
-      } else if (g.status === 'blocked') {
-        btns.push(`<button type="button" class="sm primary" data-goal-id="${esc(g.id)}" data-goal-action="resume">恢复推进</button>`);
-        btns.push(`<button type="button" class="sm danger" data-goal-id="${esc(g.id)}" data-goal-action="cancel">取消目标</button>`);
-      } else if (g.status === 'active') {
+      } else if (g.status === 'active' || g.status === 'waiting') {
         btns.push(`<button type="button" class="sm" data-goal-id="${esc(g.id)}" data-goal-action="pause">暂停推进</button>`);
         btns.push(`<button type="button" class="sm danger" data-goal-id="${esc(g.id)}" data-goal-action="cancel">取消目标</button>`);
       }
-      const noteText = g.status === 'blocked' ? g.block_reason : (g.status === 'waiting' ? g.waiting_reason : '');
+      const noteText = decision?.prompt || (g.status === 'blocked' ? g.block_reason : (g.status === 'waiting' ? g.waiting_reason : ''));
+      const ctxText = decision?.context || '';
       const noteHtml = noteText
         ? `<div class="sandbox-block-note">${esc(noteText)}</div>`
+        : '';
+      const ctxHtml = ctxText
+        ? `<div class="deck-goal-context">${esc(ctxText)}</div>`
         : '';
       return `
         <div class="goal-box">
@@ -187,7 +214,9 @@ export function createTasksTab({
           </div>
           <div class="goal-meta-row">${metaChips.join('')}</div>
           ${noteHtml}
+          ${ctxHtml}
           ${factsHtml ? `<div class="goal-facts">${factsHtml}</div>` : ''}
+          ${choiceHtml}
           ${btns.length ? `<div class="row mt-6">${btns.join('')}</div>` : ''}
         </div>`;
     }
@@ -834,19 +863,20 @@ export function createTasksTab({
         ev.stopPropagation();
         const gid = b.dataset.goalId;
         const action = b.dataset.goalAction;
+        const choice = b.dataset.goalChoice || '';
         if (!gid || !action) return;
         playTap();
         b.disabled = true;
         try {
           await api(`/api/goals/${encodeURIComponent(gid)}/action`, {
             method: 'POST',
-            body: { action },
+            body: choice ? { action, note: choice } : { action },
           });
           const labels = {
-            approve: '已批准目标继续推进',
-            resume: '已恢复目标推进',
+            approve: '目标已启动推进',
+            resume: choice ? `已选择「${choice}」，继续推进` : '已恢复目标推进',
             pause: '目标已暂停',
-            complete: '已确认交付完成',
+            complete: '已确认验收完成',
             cancel: '目标已取消',
           };
           showToast(labels[action] || '目标已更新');

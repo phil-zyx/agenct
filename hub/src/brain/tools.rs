@@ -1221,15 +1221,18 @@ async fn apply_manage_goal(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result
             )
             .await
             {
-                Ok(g) => Ok(ToolOutcome::done(
-                    tool,
-                    format!(
-                        "已向目标「{}」（id=`{}`）追加 `{kind}` 事实（现有 {} 条事实）。",
+                Ok(g) => Ok(ToolOutcome {
+                    tool: tool.to_owned(),
+                    ok: true,
+                    observation: format!(
+                        "已向目标「{}」（id=`{}`）追加 `{kind}` 事实（现有 {} 条事实）。若本轮需要继续派发工单、请示人工（wait_human）或标记完成（complete），请接着调用对应工具。",
                         g.title,
                         g.id,
                         g.facts.len()
                     ),
-                )),
+                    user_note: String::new(),
+                    needs_followup: true,
+                }),
                 Err(err) => Ok(ToolOutcome::failed(
                     tool,
                     format!("记录目标事实失败：{}。", err.1),
@@ -1259,12 +1262,14 @@ async fn apply_manage_goal(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result
                 } else {
                     "遇到阻断问题，需要人工介入"
                 });
-            match crate::goals::pause_or_block_goal_service(
+            let options = call.options.as_deref().unwrap_or(&[]);
+            match crate::goals::pause_or_block_goal_with_options_service(
                 hub,
                 user_id,
                 &goal_id,
                 target_status,
                 reason,
+                options,
             )
             .await
             {
