@@ -260,7 +260,8 @@ pub(super) async fn agent_loop(
         unresolved = outcomes;
     }
 
-    if final_reply.trim().is_empty() && called_any_tool {
+    let all_failed = !unresolved.is_empty() && unresolved.iter().all(|o| !o.ok);
+    if final_reply.trim().is_empty() && called_any_tool && !all_failed {
         final_reply = default_reply_for_tools(&last_tools);
     }
     for o in unresolved.iter().filter(|o| o.needs_followup) {

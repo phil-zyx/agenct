@@ -31,7 +31,7 @@ Web (原生 ESM + 单连接 SSE) ──▶ Rust Hub (单一 SQLite WAL) ──�
 | `hub/src/lib.rs` | `Hub` 状态容器、统一 `Error`/`Result`、全部 HTTP 路由与中间件装配 |
 | `hub/src/config.rs` | 环境变量解析、Origin 规范化、SSRF/外发 URL 校验、常量时间比较等安全原语 |
 | `hub/src/secrets.rs` | `AGENCT_MASTER_KEY` AES-256-GCM 静态加密（按 `scope` + `user_id` 绑定 AAD）、向后兼容读取与离线密钥轮换 |
-| `hub/src/db.rs` | SQLite Schema（当前 `SCHEMA_VERSION = 20`，含 `messages_fts` trigram 全文索引、军团角色 `agent_roles`、个人/群体项目注册表 `projects`、4 状态极简自主目标内核 `goals` + 结构化事实账本 `goal_facts`、强类型执行回执 `tasks.receipt_json`、定时任务角色与回调编排、多引擎节点配置与任务回调字段）、迁移、进程级 `.lock` 排他锁、`audit_logs` 只追加触发器 |
+| `hub/src/db.rs` | SQLite Schema（当前 `SCHEMA_VERSION = 21`，含 `messages_fts` trigram 全文索引、军团角色 `agent_roles`、个人/群体项目注册表 `projects`、4 状态极简自主目标内核 `goals` + 结构化事实账本 `goal_facts`、强类型执行回执 `tasks.receipt_json`、定时任务角色与回调编排、多引擎节点配置与任务回调字段）、迁移、进程级 `.lock` 排他锁、`audit_logs` 只追加触发器 |
 | `hub/src/projects.rs` | 个人/群体项目注册表（`projects`：`repo_path`/`base_branch`/`verify_cmd`）与 `/api/projects` 路由 |
 | `hub/src/receipt.rs` | Protocol 2 强类型结构化回执（`TaskReceipt`/`GateReceipt`/`failure_kind`）规范化与防幻觉事实格式化 |
 | `hub/src/auth.rs` | 单人本地令牌登录 & 可选 GitLab OAuth 2.0 (PKCE S256)、SQLite Session、Host/Origin/CSRF 守卫中间件与 `AuthUser` 提取器 |

@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 20;
+const SCHEMA_VERSION: i64 = 21;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -324,6 +324,20 @@ END;
 "#;
 
 fn migrate(writer: &mut Connection) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let pre_version: i64 = writer.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let disable_fk = (1..21).contains(&pre_version);
+    if disable_fk {
+        // SQLite requires `PRAGMA foreign_keys = OFF` outside a transaction when rebuilding tables.
+        writer.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    }
+    let res = migrate_in_tx(writer);
+    if disable_fk {
+        let _ = writer.execute_batch("PRAGMA foreign_keys = ON;");
+    }
+    res
+}
+
+fn migrate_in_tx(writer: &mut Connection) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current_version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if !(0..=SCHEMA_VERSION).contains(&current_version) {
@@ -633,6 +647,59 @@ fn migrate(writer: &mut Connection) -> std::result::Result<(), Box<dyn std::erro
              DROP INDEX IF EXISTS idx_task_chains_user;
              DROP TABLE IF EXISTS task_chains;",
         )?;
+    }
+    if (1..21).contains(&current_version) && table_exists("tasks")? {
+        let has_legacy_chain_col = tx
+            .prepare("PRAGMA table_info(tasks)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|c| c == "chain_id" || c == "step_order" || c == "step_gate");
+        let has_dangling_chain_fk = tx
+            .prepare("PRAGMA foreign_key_list(tasks)")?
+            .query_map([], |r| r.get::<_, String>(2))?
+            .filter_map(|r| r.ok())
+            .any(|tbl| tbl == "task_chains");
+        if has_legacy_chain_col || has_dangling_chain_fk {
+            // Standard SQLite table rebuild (with foreign_keys=OFF outside tx) to remove the
+            // dangling `chain_id REFERENCES task_chains(id)` foreign key after dropping task_chains.
+            tx.execute_batch(
+                "CREATE TABLE tasks_v21 (
+                     id TEXT PRIMARY KEY,
+                     requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                     thread_id TEXT,
+                     goal_id TEXT REFERENCES goals(id) ON DELETE SET NULL,
+                     project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+                     target_branch TEXT NOT NULL DEFAULT '',
+                     receipt_json TEXT NOT NULL DEFAULT '',
+                     title TEXT NOT NULL,
+                     instruction TEXT NOT NULL,
+                     status TEXT NOT NULL CHECK(status IN ('pending','running','done','failed','canceled')),
+                     result TEXT,
+                     blocked_reason TEXT NOT NULL DEFAULT '',
+                     revision INTEGER NOT NULL DEFAULT 0,
+                     on_complete TEXT NOT NULL DEFAULT '',
+                     callback_depth INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO tasks_v21(
+                     id, requester_id, owner_id, thread_id, goal_id, project_id, target_branch,
+                     receipt_json, title, instruction, status, result, blocked_reason, revision,
+                     on_complete, callback_depth, created_at, updated_at
+                 )
+                 SELECT
+                     id, requester_id, owner_id, thread_id, goal_id, project_id, target_branch,
+                     receipt_json, title, instruction, status, result, blocked_reason, revision,
+                     on_complete, callback_depth, created_at, updated_at
+                 FROM tasks;
+                 DROP TABLE tasks;
+                 ALTER TABLE tasks_v21 RENAME TO tasks;
+                 CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_tasks_requester ON tasks(requester_id, updated_at DESC);
+                 CREATE INDEX IF NOT EXISTS idx_tasks_goal ON tasks(goal_id, created_at DESC);",
+            )?;
+        }
     }
     // Idempotent: creates any table/index/trigger an older database never had.
     tx.execute_batch(SCHEMA)?;
@@ -1723,6 +1790,33 @@ mod tests {
             )
             .unwrap();
         assert!(projects_exists);
+        // Critical regression check: with foreign_keys=ON, inserting a new task after v18->v21
+        // migration must succeed with ZERO dangling `task_chains` foreign keys!
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let fk_targets: Vec<String> = conn
+            .prepare("PRAGMA foreign_key_list(tasks)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(2))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            !fk_targets.iter().any(|t| t == "task_chains"),
+            "dangling task_chains FK must be removed: {fk_targets:?}"
+        );
+        let fk_violations: i64 = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(1i64))
+            .unwrap()
+            .count() as i64;
+        assert_eq!(fk_violations, 0);
+        conn.execute(
+            "INSERT INTO tasks(id, requester_id, owner_id, title, instruction, status, created_at, updated_at)
+             VALUES ('tsk_after_v21', 'u1', 'u1', 'new task', 'echo ok', 'running', 200, 200)",
+            [],
+        )
+        .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

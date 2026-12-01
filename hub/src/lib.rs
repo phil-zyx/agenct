@@ -41,7 +41,8 @@ impl IntoResponse for Error {
 }
 
 impl From<rusqlite::Error> for Error {
-    fn from(_: rusqlite::Error) -> Self {
+    fn from(err: rusqlite::Error) -> Self {
+        eprintln!("[db] sqlite error: {err}");
         Self(StatusCode::INTERNAL_SERVER_ERROR, "storage error")
     }
 }
