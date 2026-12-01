@@ -940,11 +940,20 @@ def build_env_header(
     os_name = platform.system().lower()
     repos = []
     if os.path.isdir(workdir):
+        real_wd = os.path.realpath(os.path.abspath(workdir))
+        allow_out = sandbox == "unsafe-full"
         try:
-            for name in sorted(os.listdir(workdir)):
+            for name in sorted(os.listdir(real_wd)):
                 if name.startswith(".") or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
                     continue
-                if os.path.isdir(os.path.join(workdir, name, ".git")):
+                cand_dir = os.path.join(real_wd, name)
+                cand_real = os.path.realpath(cand_dir)
+                if not allow_out and not _is_same_or_parent_dir(real_wd, cand_real):
+                    continue
+                dot_git = os.path.join(cand_real, ".git")
+                if os.path.exists(dot_git):
+                    if not allow_out and not _is_same_or_parent_dir(real_wd, os.path.realpath(dot_git)):
+                        continue
                     repos.append(name)
                 if len(repos) >= 20:
                     break
@@ -4252,7 +4261,7 @@ def resolve_workspace_cache_env(
     for key, sub in _ISOLATED_BUILD_CACHE_SUBDIRS:
         cur = str(src.get(key) or "").strip()
         if cur and _is_path_within_dir(cur, workdir_real):
-            out[key] = os.path.abspath(cur)
+            out[key] = os.path.realpath(os.path.abspath(cur))
         elif force_all or bool(cur):
             out[key] = _cache_subdir(sub)
 
@@ -4295,9 +4304,10 @@ def _run_external_verify_gate(
         if not _is_dir_writable(cur_target) and cwd and _is_dir_writable(cwd):
             env["CARGO_TARGET_DIR"] = os.path.join(_ensure_workspace_cache_root(cwd), "target")
     elif main_repo and os.path.isfile(os.path.join(main_repo, "hub", "Cargo.toml")):
-        shared_target = os.path.join(main_repo, "hub", "target")
-        if _is_dir_writable(shared_target):
-            env["CARGO_TARGET_DIR"] = shared_target
+        main_real = os.path.realpath(os.path.abspath(main_repo))
+        shared_target = os.path.join(main_real, "hub", "target")
+        if _is_path_within_dir(shared_target, main_real) and _is_dir_writable(shared_target):
+            env["CARGO_TARGET_DIR"] = os.path.realpath(shared_target)
         elif cwd and _is_dir_writable(cwd):
             env["CARGO_TARGET_DIR"] = os.path.join(_ensure_workspace_cache_root(cwd), "target")
     started = time.monotonic()
@@ -4351,25 +4361,219 @@ def _run_external_verify_gate(
     return False, summary, gates, fk
 
 
-def _discover_child_git_repos(parent_real: str) -> list[tuple[str, str]]:
-    sub_repos: list[tuple[str, str]] = []
+_SKIP_REPO_SCAN_DIRS: frozenset[str] = frozenset(
+    {"node_modules", "target", "dist", "build", "vendor", "venv", ".venv", "__pycache__"}
+)
+
+
+def _resolve_bounded_git_root(
+    cand_path: str,
+    boundary_real: str,
+    *,
+    allow_outside: bool = False,
+    log_fn: Callable[[str], None] | None = None,
+) -> str | None:
+    """Resolve `cand_path` to a git toplevel via `os.path.realpath` and enforce boundary containment."""
+    if not cand_path or not boundary_real:
+        return None
+    boundary_norm = os.path.realpath(os.path.abspath(boundary_real))
+    cand_abs = os.path.abspath(cand_path)
+    cand_real = os.path.realpath(cand_abs)
+    if not allow_outside and not _is_same_or_parent_dir(boundary_norm, cand_real):
+        if log_fn:
+            log_fn(
+                f"[agenct-node] [repo-resolve] rejected out-of-bounds candidate '{cand_path}' -> "
+                f"'{cand_real}' (outside '{boundary_norm}')"
+            )
+        return None
+    if not os.path.isdir(cand_real):
+        return None
+
+    cand_dot_git = os.path.join(cand_real, ".git")
+    if os.path.islink(cand_dot_git) and not allow_outside:
+        dg_real = os.path.realpath(cand_dot_git)
+        if not _is_same_or_parent_dir(boundary_norm, dg_real):
+            if log_fn:
+                log_fn(
+                    f"[agenct-node] [repo-resolve] rejected candidate '{cand_real}' with out-of-bounds "
+                    f".git symlink -> '{dg_real}' (outside '{boundary_norm}')"
+                )
+            return None
+
+    top_p = _run_git(cand_real, "rev-parse", "--show-toplevel")
+    if top_p.returncode != 0 or not top_p.stdout.strip():
+        return None
+    repo_real = os.path.realpath(top_p.stdout.strip())
+    if not os.path.isdir(repo_real):
+        return None
+    if not allow_outside and not _is_same_or_parent_dir(boundary_norm, repo_real):
+        if log_fn:
+            log_fn(
+                f"[agenct-node] [repo-resolve] rejected git toplevel '{repo_real}' outside boundary '{boundary_norm}'"
+            )
+        return None
+
+    repo_dot_git = os.path.join(repo_real, ".git")
+    if os.path.islink(repo_dot_git) and not allow_outside:
+        rdg_real = os.path.realpath(repo_dot_git)
+        if not _is_same_or_parent_dir(boundary_norm, rdg_real):
+            if log_fn:
+                log_fn(
+                    f"[agenct-node] [repo-resolve] rejected repo '{repo_real}' with out-of-bounds "
+                    f".git symlink -> '{rdg_real}' (outside '{boundary_norm}')"
+                )
+            return None
+
+    if repo_real != boundary_norm and not allow_outside:
+        if not os.path.exists(repo_dot_git):
+            return None
+        rdg_real = os.path.realpath(repo_dot_git)
+        if not _is_same_or_parent_dir(boundary_norm, rdg_real):
+            if log_fn:
+                log_fn(
+                    f"[agenct-node] [repo-resolve] rejected child repo '{repo_real}' with out-of-bounds "
+                    f".git -> '{rdg_real}' (outside '{boundary_norm}')"
+                )
+            return None
+        common_p = _run_git(repo_real, "rev-parse", "--git-common-dir")
+        if common_p.returncode != 0 or not common_p.stdout.strip():
+            return None
+        common_raw = common_p.stdout.strip()
+        common_abs = common_raw if os.path.isabs(common_raw) else os.path.join(repo_real, common_raw)
+        common_real = os.path.realpath(common_abs)
+        if not _is_same_or_parent_dir(boundary_norm, common_real):
+            if log_fn:
+                log_fn(
+                    f"[agenct-node] [repo-resolve] rejected child repo '{repo_real}' with out-of-bounds "
+                    f"git-common-dir '{common_real}' (outside '{boundary_norm}')"
+                )
+            return None
+
+    return repo_real
+
+
+def _discover_child_git_repos(
+    parent_real: str,
+    *,
+    allow_outside: bool = False,
+    log_fn: Callable[[str], None] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Discover bounded child git repositories `(repo_name, rel_path, repo_real)` under `parent_real`."""
+    sub_repos: list[tuple[str, str, str]] = []
+    if not parent_real or not os.path.isdir(parent_real):
+        return sub_repos
+    root_real = os.path.realpath(os.path.abspath(parent_real))
     try:
-        entries = sorted(os.listdir(parent_real))
+        entries = sorted(os.listdir(root_real))
     except OSError:
         return sub_repos
+
     for name in entries:
         if name.startswith("."):
             continue
-        full = os.path.join(parent_real, name)
-        if not os.path.isdir(full):
+        full = os.path.join(root_real, name)
+        cand_real = os.path.realpath(full)
+        if not allow_outside and not _is_same_or_parent_dir(root_real, cand_real):
+            if os.path.islink(full) or os.path.exists(os.path.join(full, ".git")):
+                if log_fn:
+                    log_fn(
+                        f"[agenct-node] [repo-resolve] rejected out-of-bounds child symlink '{full}' -> "
+                        f"'{cand_real}' (outside '{root_real}')"
+                    )
             continue
-        if os.path.exists(os.path.join(full, ".git")):
-            top_p = _run_git(full, "rev-parse", "--show-toplevel")
-            if top_p.returncode == 0 and top_p.stdout.strip():
-                sub_repos.append((name, os.path.realpath(top_p.stdout.strip())))
-            else:
-                sub_repos.append((name, os.path.realpath(full)))
+        if not os.path.isdir(cand_real):
+            continue
+        dot_git = os.path.join(cand_real, ".git")
+        if os.path.exists(dot_git) or os.path.islink(dot_git):
+            repo_real = _resolve_bounded_git_root(
+                cand_real, root_real, allow_outside=allow_outside, log_fn=log_fn
+            )
+            if repo_real and repo_real == cand_real:
+                sub_repos.append((name, name, repo_real))
+            continue
+
+        if os.path.islink(full) or name.lower() in _SKIP_REPO_SCAN_DIRS:
+            continue
+        try:
+            nested_entries = sorted(os.listdir(cand_real))
+        except OSError:
+            continue
+        for sub_name in nested_entries:
+            if sub_name.startswith("."):
+                continue
+            sub_full = os.path.join(cand_real, sub_name)
+            sub_real = os.path.realpath(sub_full)
+            if not allow_outside and not _is_same_or_parent_dir(root_real, sub_real):
+                if os.path.islink(sub_full) or os.path.exists(os.path.join(sub_full, ".git")):
+                    if log_fn:
+                        log_fn(
+                            f"[agenct-node] [repo-resolve] rejected out-of-bounds nested symlink '{sub_full}' -> "
+                            f"'{sub_real}' (outside '{root_real}')"
+                        )
+                continue
+            if not os.path.isdir(sub_real):
+                continue
+            sub_dot_git = os.path.join(sub_real, ".git")
+            if os.path.exists(sub_dot_git) or os.path.islink(sub_dot_git):
+                repo_real = _resolve_bounded_git_root(
+                    sub_real, root_real, allow_outside=allow_outside, log_fn=log_fn
+                )
+                if repo_real and repo_real == sub_real:
+                    sub_repos.append((sub_name, f"{name}/{sub_name}", repo_real))
     return sub_repos
+
+
+def _match_unique_child_repo(
+    query: str,
+    child_repos: list[tuple[str, str, str]],
+    boundary_real: str,
+    *,
+    label: str,
+    log_fn: Callable[[str], None] | None = None,
+) -> str | None:
+    clean_q = query.strip().replace("\\", "/").strip("/")
+    if not clean_q:
+        return None
+    if clean_q.startswith("./"):
+        clean_q = clean_q[2:].strip("/")
+
+    rel_hits: dict[str, str] = {}
+    for _name, rel, rp in child_repos:
+        if rel == clean_q:
+            rel_hits[rp] = rel
+    if len(rel_hits) == 1:
+        chosen = next(iter(rel_hits))
+        if log_fn:
+            log_fn(
+                f"[agenct-node] [repo-resolve] resolved {label} '{query}' to child git repo '{chosen}'"
+            )
+        return chosen
+
+    name_hits: dict[str, str] = {}
+    for name, rel, rp in child_repos:
+        if name.lower() == clean_q.lower():
+            name_hits.setdefault(rp, rel)
+    if len(name_hits) == 1:
+        chosen = next(iter(name_hits))
+        if log_fn:
+            log_fn(
+                f"[agenct-node] [repo-resolve] resolved {label} '{query}' to child git repo '{chosen}'"
+            )
+        return chosen
+    if len(name_hits) > 1:
+        if log_fn:
+            rels = ", ".join(sorted(name_hits.values()))
+            log_fn(
+                f"[agenct-node] [repo-resolve] {label} '{query}' matched multiple same-name child git repos "
+                f"({rels}) under '{boundary_real}'; falling back to workdir"
+            )
+        return None
+    if log_fn:
+        log_fn(
+            f"[agenct-node] [repo-resolve] {label} '{query}' did not match any bounded child git repo "
+            f"under '{boundary_real}'; falling back to workdir"
+        )
+    return None
 
 
 def _resolve_target_git_repo(
@@ -4377,186 +4581,223 @@ def _resolve_target_git_repo(
     hint_text: str = "",
     *,
     project: dict | None = None,
+    explicit_repo: str = "",
     target_branch: str = "",
     allow_outside: bool = False,
     log_fn: Callable[[str], None] | None = None,
 ) -> str | None:
-    """Resolve the true git repo root before reading HEAD/branch/snapshots.
+    """Deterministically resolve the target git repository root within `workdir` boundary.
 
     Priority:
-      1. Explicit `project["repo_path"]` / `project["name"]` (resolving child repo when
-         `repo_path` points at a non-git parent workspace).
-      2. `workdir` itself when it is a git repository root (or inside one if `allow_outside`).
-      3. Non-git parent directory containing child git repositories, disambiguated by:
-         explicit path references in `hint_text`, `target_branch` ref or `<repo>/...` prefix,
-         unambiguous repo name in `hint_text`, or a single child git repository.
+      1. Explicit `project` (`repo_path` / `name`) or `explicit_repo` — never falls through
+         to heuristics if unmatched, ambiguous, or outside `os.path.realpath(workdir)`.
+      2. `workdir` itself when it is a valid bounded git repository root.
+      3. Multi-repo non-git parent directory ONLY when `hint_text` explicitly and uniquely
+         identifies one bounded child git repository (never guesses from `target_branch` or
+         single-child count; returns `None` on zero or multiple matches).
     """
     if not workdir or not os.path.isdir(workdir) or not shutil.which("git"):
         return None
-    real_wd = os.path.realpath(workdir)
+    real_wd = os.path.realpath(os.path.abspath(workdir))
 
     def _within_boundary(cand_real: str) -> bool:
         return _is_same_or_parent_dir(real_wd, cand_real) or allow_outside
 
-    def _git_toplevel(cand_dir: str) -> str | None:
-        if not os.path.isdir(cand_dir):
+    def _resolve_explicit_spec(raw_rp: str, repo_name: str, label: str) -> str | None:
+        if raw_rp:
+            cand_abs = os.path.abspath(raw_rp if os.path.isabs(raw_rp) else os.path.join(real_wd, raw_rp))
+            real_cand = os.path.realpath(cand_abs)
+            if not _within_boundary(real_cand):
+                if log_fn:
+                    log_fn(
+                        f"[agenct-node] [repo-resolve] {label} '{raw_rp}' resolved to '{real_cand}' "
+                        f"outside workdir boundary '{real_wd}'; falling back to workdir"
+                    )
+                return None
+            if not os.path.isdir(real_cand):
+                if log_fn:
+                    log_fn(
+                        f"[agenct-node] [repo-resolve] {label} '{raw_rp}' does not exist under '{real_wd}'; "
+                        "falling back to workdir"
+                    )
+                return None
+            top_root = _resolve_bounded_git_root(
+                real_cand, real_wd, allow_outside=allow_outside, log_fn=log_fn
+            )
+            if top_root:
+                if top_root != real_wd and log_fn:
+                    log_fn(
+                        f"[agenct-node] [repo-resolve] resolved {label} git root '{top_root}' from '{real_wd}'"
+                    )
+                return top_root
+            if repo_name:
+                scoped_children = _discover_child_git_repos(
+                    real_cand, allow_outside=allow_outside, log_fn=log_fn
+                )
+                return _match_unique_child_repo(
+                    repo_name,
+                    scoped_children,
+                    real_wd,
+                    label=f"{label} name",
+                    log_fn=log_fn,
+                )
+            if log_fn:
+                log_fn(
+                    f"[agenct-node] [repo-resolve] {label} '{raw_rp}' is not a git repository and no "
+                    f"explicit child repo name was provided; falling back to workdir"
+                )
             return None
-        top_p = _run_git(cand_dir, "rev-parse", "--show-toplevel")
-        if top_p.returncode == 0 and top_p.stdout.strip():
-            root = os.path.realpath(top_p.stdout.strip())
-            if _within_boundary(root):
-                return root
+
+        if repo_name:
+            if "/" not in repo_name.replace("\\", "/") and (
+                os.path.exists(os.path.join(real_wd, ".git"))
+                or os.path.islink(os.path.join(real_wd, ".git"))
+            ):
+                wd_self = _resolve_bounded_git_root(
+                    real_wd, real_wd, allow_outside=allow_outside, log_fn=log_fn
+                )
+                if wd_self and os.path.basename(wd_self).lower() == repo_name.lower():
+                    return wd_self
+            cand_abs = os.path.abspath(
+                repo_name if os.path.isabs(repo_name) else os.path.join(real_wd, repo_name)
+            )
+            real_cand = os.path.realpath(cand_abs)
+            if not _within_boundary(real_cand):
+                if log_fn:
+                    log_fn(
+                        f"[agenct-node] [repo-resolve] {label} '{repo_name}' resolved to '{real_cand}' "
+                        f"outside workdir boundary '{real_wd}'; falling back to workdir"
+                    )
+                return None
+            child_repos = _discover_child_git_repos(
+                real_wd, allow_outside=allow_outside, log_fn=log_fn
+            )
+            matched = _match_unique_child_repo(
+                repo_name, child_repos, real_wd, label=label, log_fn=log_fn
+            )
+            if matched:
+                return matched
+            if os.path.isdir(real_cand):
+                top_root = _resolve_bounded_git_root(
+                    real_cand, real_wd, allow_outside=allow_outside, log_fn=log_fn
+                )
+                if top_root and top_root == real_cand:
+                    return top_root
+            return None
         return None
+
+    clean_explicit = (explicit_repo or "").strip()
+    if clean_explicit:
+        return _resolve_explicit_spec(
+            clean_explicit if (os.path.isabs(clean_explicit) or "/" in clean_explicit.replace("\\", "/")) else "",
+            "" if os.path.isabs(clean_explicit) else clean_explicit,
+            "explicit repo",
+        )
 
     if isinstance(project, dict):
         raw_rp = str(project.get("repo_path") or "").strip()
         proj_name = str(project.get("name") or "").strip()
-        if raw_rp:
-            cand = raw_rp if os.path.isabs(raw_rp) else os.path.join(real_wd, raw_rp)
-            if not os.path.isdir(cand):
-                if log_fn:
-                    log_fn(
-                        f"[agenct-node] [repo-resolve] project repo_path '{raw_rp}' does not exist under '{real_wd}'"
-                    )
-                return None
-            real_cand = os.path.realpath(cand)
-            if not _within_boundary(real_cand):
-                if log_fn:
-                    log_fn(
-                        f"[agenct-node] [repo-resolve] project repo_path '{raw_rp}' is outside workdir boundary '{real_wd}'"
-                    )
-                return None
-            top_root = _git_toplevel(real_cand)
-            if top_root:
-                if top_root != real_wd and log_fn:
-                    log_fn(
-                        f"[agenct-node] [repo-resolve] resolved project git root '{top_root}' from '{real_wd}'"
-                    )
-                return top_root
-            if proj_name:
-                named_root = _git_toplevel(os.path.join(real_cand, proj_name))
-                if named_root:
-                    if log_fn:
-                        log_fn(
-                            f"[agenct-node] [repo-resolve] project repo_path '{raw_rp}' is not a git repo; "
-                            f"resolved child git repo '{named_root}'"
-                        )
-                    return named_root
-            if real_cand != real_wd:
-                if log_fn:
-                    log_fn(
-                        f"[agenct-node] [repo-resolve] project repo_path '{raw_rp}' is not a git repository"
-                    )
-                return None
-        elif proj_name:
-            named_root = _git_toplevel(os.path.join(real_wd, proj_name))
-            if named_root:
-                if named_root != real_wd and log_fn:
-                    log_fn(
-                        f"[agenct-node] [repo-resolve] resolved project '{proj_name}' to child git repo '{named_root}'"
-                    )
-                return named_root
+        if raw_rp or proj_name:
+            return _resolve_explicit_spec(raw_rp, proj_name, "project")
 
-    if os.path.exists(os.path.join(real_wd, ".git")):
-        wd_root = _git_toplevel(real_wd)
-        if wd_root:
-            return wd_root
+    wd_dot_git = os.path.join(real_wd, ".git")
+    if os.path.exists(wd_dot_git) or os.path.islink(wd_dot_git):
+        return _resolve_bounded_git_root(
+            real_wd, real_wd, allow_outside=allow_outside, log_fn=log_fn
+        )
 
-    sub_repos = _discover_child_git_repos(real_wd)
+    sub_repos = _discover_child_git_repos(real_wd, allow_outside=allow_outside, log_fn=log_fn)
     if not sub_repos:
-        wd_root = _git_toplevel(real_wd)
-        if wd_root:
-            return wd_root
+        if allow_outside:
+            wd_root = _resolve_bounded_git_root(
+                real_wd, real_wd, allow_outside=True, log_fn=log_fn
+            )
+            if wd_root:
+                return wd_root
         if log_fn:
             log_fn(
-                f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repository and contains no child git repos; "
-                "falling back to workdir"
+                f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repository and contains "
+                "no bounded child git repos; falling back to workdir"
             )
         return None
 
-    # 3a. Explicit path parameters in hint_text pointing at or inside a child git repo.
-    if hint_text.strip():
-        path_matched: list[str] = []
-        for token in re.findall(r"(?:/[A-Za-z0-9._-]+){2,}|(?:(?:\./)?[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+", hint_text):
-            cand_p = token if os.path.isabs(token) else os.path.join(real_wd, token)
-            norm_p = os.path.realpath(cand_p) if os.path.exists(cand_p) else os.path.abspath(cand_p)
-            for _name, repo_path in sub_repos:
-                if _is_same_or_parent_dir(repo_path, norm_p) and os.path.exists(cand_p):
-                    if repo_path not in path_matched:
-                        path_matched.append(repo_path)
-        if len(path_matched) == 1:
-            if log_fn:
-                log_fn(
-                    f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo; "
-                    f"resolved child git repo '{path_matched[0]}' from path reference"
-                )
-            return path_matched[0]
+    if not hint_text.strip():
+        if log_fn:
+            rels = ", ".join(rel for _n, rel, _rp in sub_repos)
+            log_fn(
+                f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo and no explicit "
+                f"project/subrepo was specified among ({rels}); falling back to workdir"
+            )
+        return None
 
-    # 3b. Target branch disambiguation (existing branch ref or `<repo>/<branch>` prefix).
+    # Strip branch ref tokens (such as `agenct/<goal_id>`) so branch namespaces never masquerade as child repo names.
+    scan_text = hint_text
     clean_tb = (target_branch or "").strip()
-    if clean_tb:
-        ref_matched = [
-            repo_path
-            for _name, repo_path in sub_repos
-            if _run_git(repo_path, "rev-parse", "--verify", "--quiet", f"refs/heads/{clean_tb}").returncode == 0
-        ]
-        if len(ref_matched) == 1:
-            if log_fn:
-                log_fn(
-                    f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo; "
-                    f"resolved child git repo '{ref_matched[0]}' owning branch '{clean_tb}'"
-                )
-            return ref_matched[0]
-        if "/" in clean_tb:
-            tb_prefix = clean_tb.split("/", 1)[0].lower()
-            prefix_matched = [rp for name, rp in sub_repos if name.lower() == tb_prefix]
-            if len(prefix_matched) == 1:
-                if log_fn:
-                    log_fn(
-                        f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo; "
-                        f"resolved child git repo '{prefix_matched[0]}' from target_branch '{clean_tb}'"
-                    )
-                return prefix_matched[0]
+    if clean_tb and "/" in clean_tb:
+        scan_text = re.sub(
+            rf"(?<![A-Za-z0-9_./-]){re.escape(clean_tb)}(?![A-Za-z0-9_./-])",
+            " ",
+            scan_text,
+            flags=re.IGNORECASE,
+        )
+    scan_text = re.sub(r"\brefs/(?:heads|tags|remotes)/[A-Za-z0-9._/-]+", " ", scan_text)
 
-    # 3c. Unambiguous child repo name mention in hint_text.
-    if hint_text.strip():
-        matched: list[str] = []
-        for name, repo_path in sub_repos:
-            pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])", re.IGNORECASE)
-            if pat.search(hint_text):
-                matched.append(repo_path)
-        if len(matched) == 1:
-            if log_fn:
-                log_fn(
-                    f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo; "
-                    f"resolved child git repo '{matched[0]}'"
-                )
-            return matched[0]
-        if len(matched) > 1:
-            if log_fn:
-                names = ", ".join(os.path.basename(p) for p in matched)
-                log_fn(
-                    f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo and hint matched multiple "
-                    f"child repos ({names}); falling back to workdir"
-                )
-            return None
+    referenced: dict[str, str] = {}
+    path_token_re = re.compile(
+        r"(?:/[A-Za-z0-9._-]+){2,}|(?:\./[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)|(?:[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)"
+    )
+    for token in path_token_re.findall(scan_text):
+        clean_tok = token.rstrip(".,;:)")
+        if not clean_tok:
+            continue
+        is_abs = os.path.isabs(clean_tok)
+        rel_norm = clean_tok[2:] if clean_tok.startswith("./") else clean_tok
+        rel_norm = rel_norm.strip("/")
+        cand_abs = os.path.abspath(clean_tok if is_abs else os.path.join(real_wd, rel_norm))
+        cand_real = os.path.realpath(cand_abs)
+        if not _within_boundary(cand_real):
+            continue
+        for _name, rel, repo_path in sub_repos:
+            if not _is_same_or_parent_dir(repo_path, cand_real):
+                continue
+            if is_abs or rel_norm == rel or os.path.exists(cand_abs):
+                referenced.setdefault(repo_path, rel)
+            elif rel_norm.startswith(rel + "/") and rel.split("/", 1)[0].lower() != "agenct" and "." in os.path.basename(rel_norm):
+                referenced.setdefault(repo_path, rel)
 
-    # 3d. Single child git repository under non-git parent directory.
-    if len(sub_repos) == 1:
-        only_repo = sub_repos[0][1]
+    unique_names = sorted({name for name, _rel, _rp in sub_repos}, key=len, reverse=True)
+    for name in unique_names:
+        pat = re.compile(
+            rf"(?<![A-Za-z0-9_./-]){re.escape(name)}(?![A-Za-z0-9_/-])(?!(?:\.[A-Za-z0-9_-]))",
+            re.IGNORECASE,
+        )
+        if pat.search(scan_text):
+            for cand_name, rel, repo_path in sub_repos:
+                if cand_name.lower() == name.lower():
+                    referenced.setdefault(repo_path, rel)
+
+    if len(referenced) == 1:
+        chosen = next(iter(referenced))
         if log_fn:
             log_fn(
                 f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo; "
-                f"using single child git repo '{only_repo}'"
+                f"resolved explicit child git repo '{chosen}'"
             )
-        return only_repo
+        return chosen
 
     if log_fn:
-        names = ", ".join(n for n, _ in sub_repos)
-        log_fn(
-            f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo and has multiple child git repos "
-            f"({names}) without an unambiguous target; falling back to workdir"
-        )
+        if len(referenced) > 1:
+            rels = ", ".join(sorted(referenced.values()))
+            log_fn(
+                f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo and hint matched "
+                f"multiple child repos ({rels}); falling back to workdir"
+            )
+        else:
+            rels = ", ".join(rel for _n, rel, _rp in sub_repos)
+            log_fn(
+                f"[agenct-node] [repo-resolve] workdir '{real_wd}' is not a git repo and no unique "
+                f"child git repo matched among ({rels}); falling back to workdir"
+            )
     return None
 
 
@@ -4610,6 +4851,7 @@ class WorktreeSession:
         *,
         hint_text: str = "",
         project: dict | None = None,
+        explicit_repo: str = "",
         target_branch: str = "",
         allow_outside: bool = False,
     ) -> "WorktreeSession | None":
@@ -4626,6 +4868,7 @@ class WorktreeSession:
             workdir,
             hint_text=hint_text,
             project=project,
+            explicit_repo=explicit_repo,
             target_branch=explicit_branch,
             allow_outside=allow_outside,
             log_fn=_log_repo_notice,
@@ -4694,6 +4937,7 @@ class WorktreeSession:
         hint_text: str = "",
         *,
         project: dict | None = None,
+        explicit_repo: str = "",
         target_branch: str = "",
         allow_outside: bool = False,
     ) -> "WorktreeSession | None":
@@ -4701,6 +4945,7 @@ class WorktreeSession:
             workdir,
             hint_text=hint_text,
             project=project,
+            explicit_repo=explicit_repo,
             target_branch=target_branch,
             allow_outside=allow_outside,
             log_fn=_log_repo_notice,
@@ -4890,6 +5135,7 @@ def execute_job(
 ) -> tuple[str, str, list[dict]]:
     eff_sandbox = resolve_job_sandbox(sandbox, job, allow_elevated=allow_elevated)
     project_cfg = job.get("project") if isinstance(job.get("project"), dict) else None
+    explicit_repo = str(job.get("repo") or job.get("subrepo") or job.get("repo_path") or "").strip()
     target_branch = str(job.get("target_branch") or "").strip()
     wt: WorktreeSession | None = None
     resolved_direct_repo: str | None = None
@@ -4897,6 +5143,8 @@ def execute_job(
     direct_base_commit = ""
     exec_workdir = workdir
     extra_env: dict[str, str] = {}
+    allow_outside_wd = eff_sandbox == "unsafe-full"
+    real_wd = os.path.realpath(os.path.abspath(workdir)) if (workdir and os.path.isdir(workdir)) else ""
 
     def _record_receipt(
         *,
@@ -4958,13 +5206,23 @@ def execute_job(
                 state_dir=state_dir,
                 hint_text=hint_text,
                 project=project_cfg,
+                explicit_repo=explicit_repo,
                 target_branch=target_branch,
-                allow_outside=(eff_sandbox == "unsafe-full"),
+                allow_outside=allow_outside_wd,
             )
         except WorktreeSetupError as exc:
             err_text = str(exc)
             _record_receipt(outcome="failed", failure_kind="env", summary=err_text)
             return "failed", err_text, []
+        if wt is not None and not allow_outside_wd and (
+            not real_wd or not _is_same_or_parent_dir(real_wd, os.path.realpath(wt.main_repo))
+        ):
+            _log_repo_notice(
+                f"[agenct-node] [repo-resolve] rejected out-of-bounds worktree main_repo "
+                f"'{wt.main_repo}' outside '{real_wd}'; falling back to workdir"
+            )
+            wt.cleanup(delete_branch=True)
+            wt = None
         if wt is not None:
             exec_workdir = wt.path
             if meta_out is not None:
@@ -4981,6 +5239,7 @@ def execute_job(
                 str(job.get("task_id") or ""),
                 hint_text=hint_text,
                 project=project_cfg,
+                explicit_repo=explicit_repo,
                 target_branch=target_branch,
                 allow_outside=False,
             )
@@ -4988,38 +5247,75 @@ def execute_job(
             err_text = str(exc)
             _record_receipt(outcome="failed", failure_kind="env", summary=err_text)
             return "failed", err_text, []
+        if wt is not None and (
+            not real_wd or not _is_same_or_parent_dir(real_wd, os.path.realpath(wt.main_repo))
+        ):
+            _log_repo_notice(
+                f"[agenct-node] [repo-resolve] rejected out-of-bounds readonly main_repo "
+                f"'{wt.main_repo}' outside '{real_wd}'; falling back to workdir"
+            )
+            wt.cleanup(delete_branch=False)
+            wt = None
         if wt is not None:
             exec_workdir = wt.path
             if meta_out is not None:
                 meta_out["worktree_branch"] = wt.work_branch or wt.base_branch
                 meta_out["worktree_repo"] = os.path.basename(wt.main_repo)
 
-    # When starting in a non-git parent directory without an active worktree (e.g. readonly
-    # inspection without target_branch, or worktree_isolate=False), still locate the true
-    # child/project git root so git HEAD/branch inspection runs inside the repository.
-    if wt is None and workdir and os.path.isdir(workdir) and shutil.which("git"):
-        if not os.path.exists(os.path.join(os.path.realpath(workdir), ".git")):
+    # Non-isolated fallback (`wt is None`): NEVER shrink workspace scope on heuristic text hints.
+    # Only narrow `exec_workdir` when an explicit `project` or `explicit_repo` is specified AND
+    # its `os.path.realpath` stays strictly inside `real_wd` (unless `unsafe-full`).
+    has_explicit_repo_target = bool(explicit_repo) or (
+        isinstance(project_cfg, dict)
+        and bool(
+            str(project_cfg.get("repo_path") or "").strip()
+            or str(project_cfg.get("name") or "").strip()
+        )
+    )
+    if wt is None and real_wd and shutil.which("git"):
+        if has_explicit_repo_target:
             cand_repo = _resolve_target_git_repo(
                 workdir,
-                hint_text=hint_text,
+                hint_text="",
                 project=project_cfg,
+                explicit_repo=explicit_repo,
                 target_branch=target_branch,
-                allow_outside=(eff_sandbox == "unsafe-full"),
-                log_fn=_log_repo_notice if (worktree_isolate or project_cfg or target_branch) else None,
+                allow_outside=allow_outside_wd,
+                log_fn=_log_repo_notice,
             )
             if cand_repo:
-                resolved_direct_repo = cand_repo
-                exec_workdir = cand_repo
-                br_p = _run_git(cand_repo, "symbolic-ref", "--quiet", "--short", "HEAD")
+                cand_real = os.path.realpath(os.path.abspath(cand_repo))
+                if allow_outside_wd or _is_same_or_parent_dir(real_wd, cand_real):
+                    resolved_direct_repo = cand_real
+                    if cand_real != real_wd:
+                        exec_workdir = cand_real
+                    br_p = _run_git(cand_real, "symbolic-ref", "--quiet", "--short", "HEAD")
+                    if br_p.returncode == 0:
+                        direct_base_branch = br_p.stdout.strip()
+                    hd_p = _run_git(cand_real, "rev-parse", "HEAD")
+                    if hd_p.returncode == 0:
+                        direct_base_commit = hd_p.stdout.strip()
+                    if meta_out is not None:
+                        meta_out["worktree_repo"] = os.path.basename(cand_real)
+                        if direct_base_branch:
+                            meta_out["worktree_branch"] = direct_base_branch
+                else:
+                    _log_repo_notice(
+                        f"[agenct-node] [repo-resolve] rejected out-of-bounds fallback repo "
+                        f"'{cand_real}' outside '{real_wd}'; keeping workdir"
+                    )
+        elif os.path.exists(os.path.join(real_wd, ".git")) or os.path.islink(os.path.join(real_wd, ".git")):
+            wd_git_root = _resolve_bounded_git_root(
+                real_wd, real_wd, allow_outside=allow_outside_wd, log_fn=_log_repo_notice
+            )
+            if wd_git_root:
+                resolved_direct_repo = wd_git_root
+                br_p = _run_git(wd_git_root, "symbolic-ref", "--quiet", "--short", "HEAD")
                 if br_p.returncode == 0:
                     direct_base_branch = br_p.stdout.strip()
-                hd_p = _run_git(cand_repo, "rev-parse", "HEAD")
+                hd_p = _run_git(wd_git_root, "rev-parse", "HEAD")
                 if hd_p.returncode == 0:
                     direct_base_commit = hd_p.stdout.strip()
-                if meta_out is not None:
-                    meta_out["worktree_repo"] = os.path.basename(cand_repo)
-                    if direct_base_branch:
-                        meta_out["worktree_branch"] = direct_base_branch
 
     eff_verify_cmd = _resolve_verify_cmd(
         verify_cmd, wt.path if wt is not None else exec_workdir, project=project_cfg

@@ -3241,37 +3241,40 @@ time.sleep(10)
                 subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
             logs: list[str] = []
-            # 1. Multi-repo non-git parent resolves `agenct` from `target_branch="agenct/self-evolve"`
-            #    even when hint_text has no repo name, and logs explicit notice.
+            # 1. Multi-repo non-git parent MUST NOT guess `agenct` from `target_branch="agenct/self-evolve"`
+            #    when neither `project` nor explicit repo name is provided; explicit `project` resolves it.
+            self.assertIsNone(
+                node._resolve_target_git_repo(
+                    parent_dir,
+                    "首轮只读扫描",
+                    target_branch="agenct/self-evolve",
+                    log_fn=logs.append,
+                )
+            )
+            self.assertTrue(any("not a git repo" in line for line in logs), logs)
+
+            proj_cfg = {"name": "agenct", "repo_path": "."}
             resolved = node._resolve_target_git_repo(
                 parent_dir,
                 "首轮只读扫描",
+                project=proj_cfg,
                 target_branch="agenct/self-evolve",
                 log_fn=logs.append,
             )
             self.assertEqual(resolved, os.path.realpath(agenct_repo))
-            self.assertTrue(any("not a git repo" in line for line in logs), logs)
 
-            # Project with repo_path="." (pointing at non-git parent) + name="agenct" also resolves child repo.
-            self.assertEqual(
-                node._resolve_target_git_repo(
-                    parent_dir,
-                    "",
-                    project={"name": "agenct", "repo_path": "."},
-                ),
-                os.path.realpath(agenct_repo),
-            )
-            # Single-child non-git parent resolves automatically even without repo name in hint.
+            # Single-child non-git parent also refuses to shrink without an explicit project/repo match.
             single_parent = os.path.join(base, "single-ws")
             single_child = os.path.join(single_parent, "only-repo")
             os.makedirs(single_child, exist_ok=True)
             subprocess.run(["git", "init", "-b", "master"], cwd=single_child, check=True, capture_output=True)
+            self.assertIsNone(node._resolve_target_git_repo(single_parent, "check status"))
             self.assertEqual(
-                node._resolve_target_git_repo(single_parent, "check status"),
+                node._resolve_target_git_repo(single_parent, "check status in only-repo"),
                 os.path.realpath(single_child),
             )
 
-            # 2. Round 1 readonly planner with `target_branch="agenct/self-evolve"` (not yet created!)
+            # 2. Round 1 readonly planner with explicit `project` + `target_branch="agenct/self-evolve"` (not yet created!)
             #    mounts a detached baseline snapshot of `agenct` instead of falling back to `parent_dir`.
             ro_inspect = shlex.join(
                 [
@@ -3287,6 +3290,7 @@ time.sleep(10)
                     "task_id": "t_sub_r1",
                     "title": "首轮规划扫描",
                     "instruction": "只读扫描仓库结构",
+                    "project": proj_cfg,
                     "target_branch": "agenct/self-evolve",
                     "sandbox": "readonly",
                 },
@@ -3326,6 +3330,7 @@ time.sleep(10)
                     "task_id": "t_sub_r2",
                     "title": "落地自演进改动",
                     "instruction": "更新 README",
+                    "project": proj_cfg,
                     "target_branch": "agenct/self-evolve",
                 },
                 parent_dir,
@@ -3355,6 +3360,7 @@ time.sleep(10)
                     "task_id": "t_sub_r3",
                     "title": "复核自演进分支",
                     "instruction": "检查提交内容",
+                    "project": proj_cfg,
                     "target_branch": "agenct/self-evolve",
                     "sandbox": "readonly",
                 },
@@ -3373,6 +3379,247 @@ time.sleep(10)
             rec_r3 = meta_r3.get("receipt") or {}
             self.assertEqual(rec_r3.get("branch"), "agenct/self-evolve")
             self.assertTrue(rec_r3.get("branch_kept"))
+
+    def test_subrepo_discovery_and_fallback_reject_symlink_escape(self) -> None:
+        if not node.shutil.which("git"):
+            self.skipTest("git unavailable in this environment")
+        with tempfile.TemporaryDirectory() as base:
+            parent_dir = os.path.join(base, "qivators")
+            outside_repo = os.path.join(base, "outside-secret")
+            safe_repo = os.path.join(parent_dir, "SecretGardenGame")
+            for repo, marker in ((outside_repo, "OUTSIDE_SECRET\n"), (safe_repo, "SAFE_GARDEN\n")):
+                os.makedirs(repo, exist_ok=True)
+                subprocess.run(["git", "init", "-b", "master"], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+                with open(os.path.join(repo, "README.md"), "w", encoding="utf-8") as fh:
+                    fh.write(marker)
+                subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            # Vector 1: child directory symlink escaping parent_dir.
+            escaped_dir_link = os.path.join(parent_dir, "agenct")
+            os.symlink(outside_repo, escaped_dir_link)
+            # Vector 2: real child directory whose `.git` symlink escapes parent_dir.
+            dotgit_escape_dir = os.path.join(parent_dir, "dotgit-escape")
+            os.makedirs(dotgit_escape_dir, exist_ok=True)
+            os.symlink(os.path.join(outside_repo, ".git"), os.path.join(dotgit_escape_dir, ".git"))
+
+            logs: list[str] = []
+            discovered = node._discover_child_git_repos(parent_dir, log_fn=logs.append)
+            self.assertEqual(
+                discovered,
+                [("SecretGardenGame", "SecretGardenGame", os.path.realpath(safe_repo))],
+            )
+            self.assertTrue(any("outside" in line for line in logs), logs)
+
+            # Capabilities advertisement also ignores escaped symlinks.
+            env_hdr = node.build_env_header("pc", "codex", parent_dir, ["codex"], sandbox="workspace-write")
+            self.assertIn("repos:SecretGardenGame", env_hdr)
+            self.assertNotIn("agenct", env_hdr)
+            self.assertNotIn("dotgit-escape", env_hdr)
+
+            # Explicit project / explicit_repo / hint targeting escaped symlinks MUST return None (never outside_repo, never safe_repo).
+            for kwargs in (
+                {"project": {"name": "agenct", "repo_path": "agenct"}},
+                {"project": {"name": "agenct", "repo_path": "."}},
+                {"explicit_repo": "agenct"},
+                {"project": {"name": "dotgit-escape", "repo_path": "dotgit-escape"}},
+            ):
+                res_logs: list[str] = []
+                self.assertIsNone(
+                    node._resolve_target_git_repo(parent_dir, "修复 agenct", log_fn=res_logs.append, **kwargs)
+                )
+                self.assertTrue(res_logs)
+
+            # Both worktree_isolate=True and non-isolated fallback (`worktree_isolate=False`) must stay at parent_dir
+            # instead of escaping to `outside_repo` or shrinking into `SecretGardenGame`.
+            cwd_probe = shlex.join([sys.executable, "-c", "import os; print(os.path.realpath(os.getcwd()))"])
+            for iso_flag, tid in ((True, "t_sym_iso"), (False, "t_sym_direct")):
+                meta_sym: dict = {}
+                st_sym, out_sym, _ = node.execute_job(
+                    f"custom:{cwd_probe}",
+                    {
+                        "task_id": tid,
+                        "title": "Inspect agenct",
+                        "instruction": "Check agenct status",
+                        "project": {"name": "agenct", "repo_path": "agenct"},
+                    },
+                    parent_dir,
+                    "workspace-write",
+                    30,
+                    threading.Event(),
+                    lambda _s, _t: None,
+                    meta_out=meta_sym,
+                    exec_backend="pipe",
+                    sandbox_backend="cli-native",
+                    worktree_isolate=iso_flag,
+                )
+                self.assertEqual(st_sym, "completed", msg=out_sym)
+                self.assertEqual(out_sym.strip().splitlines()[-1], os.path.realpath(parent_dir))
+                self.assertNotEqual(
+                    (meta_sym.get("receipt") or {}).get("repo_path"),
+                    os.path.realpath(outside_repo),
+                )
+
+    def test_multi_repo_parent_prevents_misrouting_and_sandbox_shrinking_on_same_name_or_unmatched(self) -> None:
+        if not node.shutil.which("git"):
+            self.skipTest("git unavailable in this environment")
+        with tempfile.TemporaryDirectory() as base:
+            parent_dir = os.path.join(base, "qivators")
+            agenct_repo = os.path.join(parent_dir, "agenct")
+            garden_repo = os.path.join(parent_dir, "SecretGardenGame")
+            dup_a = os.path.join(parent_dir, "org-a", "shared-svc")
+            dup_b = os.path.join(parent_dir, "org-b", "shared-svc")
+            for repo, marker in (
+                (agenct_repo, "AGENCT_ROOT\n"),
+                (garden_repo, "GARDEN_ROOT\n"),
+                (dup_a, "DUP_A\n"),
+                (dup_b, "DUP_B\n"),
+            ):
+                os.makedirs(repo, exist_ok=True)
+                subprocess.run(["git", "init", "-b", "master"], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+                with open(os.path.join(repo, "MARKER.txt"), "w", encoding="utf-8") as fh:
+                    fh.write(marker)
+                subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            # 1. Same-name child repos (`org-a/shared-svc` & `org-b/shared-svc`) refuse ambiguous bare-name match,
+            #    while explicit `repo_path` or relative path resolves deterministically.
+            amb_logs: list[str] = []
+            self.assertIsNone(
+                node._resolve_target_git_repo(
+                    parent_dir,
+                    "修复 shared-svc 的单元测试",
+                    log_fn=amb_logs.append,
+                )
+            )
+            self.assertTrue(any("multiple" in ln for ln in amb_logs), amb_logs)
+            self.assertIsNone(
+                node._resolve_target_git_repo(
+                    parent_dir,
+                    "",
+                    project={"name": "shared-svc", "repo_path": "."},
+                    log_fn=amb_logs.append,
+                )
+            )
+            self.assertEqual(
+                node._resolve_target_git_repo(
+                    parent_dir,
+                    "",
+                    project={"name": "shared-svc", "repo_path": "org-b/shared-svc"},
+                ),
+                os.path.realpath(dup_b),
+            )
+            self.assertEqual(
+                node._resolve_target_git_repo(parent_dir, "修复 org-a/shared-svc 的单元测试"),
+                os.path.realpath(dup_a),
+            )
+
+            # 2. Non-matching explicit project or generic `target_branch="agenct/..."` MUST NOT shrink into `agenct`.
+            self.assertIsNone(
+                node._resolve_target_git_repo(
+                    parent_dir,
+                    "参考 agenct 修复未知项目",
+                    project={"name": "nonexistent-game", "repo_path": "."},
+                    target_branch="agenct/goal-404",
+                )
+            )
+            # `target_branch="agenct/goal-garden"` paired with SecretGardenGame instruction routes to SecretGardenGame (never hijacked by `agenct/` prefix).
+            self.assertEqual(
+                node._resolve_target_git_repo(
+                    parent_dir,
+                    "在分支 agenct/goal-garden 上修复 SecretGardenGame 关卡加载",
+                    target_branch="agenct/goal-garden",
+                ),
+                os.path.realpath(garden_repo),
+            )
+
+            # 3. Non-isolated execution (`worktree_isolate=False`) without explicit `project` keeps parent workspace intact
+            #    even when `instruction` mentions `agenct`, preventing sandbox / CARGO_TARGET_DIR shrinking.
+            probe_parent = shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import json, os; print(json.dumps({"
+                    "'cwd': os.path.realpath(os.getcwd()),"
+                    "'has_both': os.path.isdir('agenct') and os.path.isdir('SecretGardenGame')}))",
+                ]
+            )
+            st_p, out_p, _ = node.execute_job(
+                f"custom:{probe_parent}",
+                {
+                    "task_id": "t_no_shrink",
+                    "title": "巡检工作区",
+                    "instruction": "参考 agenct 规范检查所有子目录状态",
+                },
+                parent_dir,
+                "workspace-write",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=False,
+            )
+            self.assertEqual(st_p, "completed", msg=out_p)
+            p_info = json.loads(out_p.strip().splitlines()[-1])
+            self.assertEqual(p_info["cwd"], os.path.realpath(parent_dir))
+            self.assertTrue(p_info["has_both"])
+
+            # 4. Concurrent isolated tasks on `agenct` and `SecretGardenGame` get distinct worktrees & isolated CARGO_TARGET_DIRs.
+            iso_probe = shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import json, os; print(json.dumps({"
+                    "'marker': open('MARKER.txt').read().strip(),"
+                    "'cargo_target': os.path.realpath(os.environ['CARGO_TARGET_DIR']),"
+                    "'cwd': os.path.realpath(os.getcwd())}))",
+                ]
+            )
+            results: dict[str, dict] = {}
+            errors: list[str] = []
+
+            def _run_for(key: str, proj_name: str, branch_name: str) -> None:
+                st_c, out_c, _ = node.execute_job(
+                    f"custom:{iso_probe}",
+                    {
+                        "task_id": f"t_par_{key}",
+                        "title": f"Build {key}",
+                        "instruction": "Inspect isolated cache",
+                        "project": {"name": proj_name, "repo_path": "."},
+                        "target_branch": branch_name,
+                    },
+                    parent_dir,
+                    "workspace-write",
+                    30,
+                    threading.Event(),
+                    lambda _s, _t: None,
+                    exec_backend="pipe",
+                    sandbox_backend="cli-native",
+                    worktree_isolate=True,
+                )
+                if st_c != "completed":
+                    errors.append(f"{key}: {out_c}")
+                    return
+                results[key] = json.loads(out_c.strip().splitlines()[-1])
+
+            t1 = threading.Thread(target=_run_for, args=("agenct", "agenct", "agenct/goal-a"))
+            t2 = threading.Thread(target=_run_for, args=("garden", "SecretGardenGame", "agenct/goal-b"))
+            t1.start()
+            t2.start()
+            t1.join(timeout=30)
+            t2.join(timeout=30)
+            self.assertEqual(errors, [])
+            self.assertEqual(results["agenct"]["marker"], "AGENCT_ROOT")
+            self.assertEqual(results["garden"]["marker"], "GARDEN_ROOT")
+            self.assertNotEqual(results["agenct"]["cwd"], results["garden"]["cwd"])
+            self.assertNotEqual(results["agenct"]["cargo_target"], results["garden"]["cargo_target"])
+            self.assertTrue(results["agenct"]["cargo_target"].startswith(results["agenct"]["cwd"] + os.sep))
+            self.assertTrue(results["garden"]["cargo_target"].startswith(results["garden"]["cwd"] + os.sep))
 
 
 if __name__ == "__main__":

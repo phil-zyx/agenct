@@ -62,10 +62,10 @@ def _node_major(node_bin: str) -> int:
     return ver[0] if ver else 0
 
 
-def _is_path_within(cand: Path, root: Path) -> bool:
-    cand_res = cand.resolve()
-    root_res = root.resolve()
-    return cand_res == root_res or str(cand_res).startswith(str(root_res) + os.sep)
+def _is_path_within(cand: Path | str, root: Path | str) -> bool:
+    cand_real = os.path.realpath(os.path.abspath(os.fspath(cand)))
+    root_real = os.path.realpath(os.path.abspath(os.fspath(root)))
+    return cand_real == root_real or cand_real.startswith(root_real + os.sep)
 
 
 def _can_write_dir(cand: Path) -> bool:
@@ -78,7 +78,7 @@ def _can_write_dir(cand: Path) -> bool:
 
 
 def _ensure_local_cache_root(workdir: Path) -> Path:
-    cache_root = workdir.resolve() / ".cache"
+    cache_root = Path(os.path.realpath(os.path.abspath(os.fspath(workdir)))) / ".cache"
     cache_root.mkdir(parents=True, exist_ok=True)
     gi = cache_root / ".gitignore"
     if not gi.exists():
@@ -87,8 +87,19 @@ def _ensure_local_cache_root(workdir: Path) -> Path:
 
 
 def resolve_main_repo(workdir: Path) -> Path:
-    """Return the main repository root (resolves linked worktrees and single-child non-git parents)."""
-    wd_resolved = workdir.resolve()
+    """Return the main repository root (resolves linked git worktrees back to their main repo).
+
+    Never guesses or shrinks into child repositories under a non-git parent directory.
+    """
+    wd_resolved = Path(os.path.realpath(os.path.abspath(os.fspath(workdir))))
+    dot_git = wd_resolved / ".git"
+    if dot_git.is_symlink() and not _is_path_within(dot_git, wd_resolved):
+        print(
+            f"[verify] rejected out-of-bounds .git symlink in '{wd_resolved}'; keeping workdir",
+            file=sys.stderr,
+            flush=True,
+        )
+        return wd_resolved
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--git-common-dir"],
@@ -101,9 +112,11 @@ def resolve_main_repo(workdir: Path) -> Path:
         if proc.returncode == 0 and proc.stdout.strip():
             common = Path(proc.stdout.strip())
             if not common.is_absolute():
-                common = (wd_resolved / common).resolve()
+                common = Path(os.path.realpath(os.path.abspath(os.fspath(wd_resolved / common))))
+            else:
+                common = Path(os.path.realpath(os.fspath(common)))
             if common.name == ".git":
-                return common.parent.resolve()
+                return Path(os.path.realpath(os.fspath(common.parent)))
             top = subprocess.run(
                 ["git", "rev-parse", "--show-toplevel"],
                 cwd=str(wd_resolved),
@@ -113,27 +126,189 @@ def resolve_main_repo(workdir: Path) -> Path:
                 check=False,
             )
             if top.returncode == 0 and top.stdout.strip():
-                return Path(top.stdout.strip()).resolve()
+                return Path(os.path.realpath(top.stdout.strip()))
     except (OSError, subprocess.TimeoutExpired):
         pass
+    return wd_resolved
 
-    if wd_resolved.is_dir():
-        try:
-            sub_repos = [
-                entry.resolve()
-                for entry in sorted(wd_resolved.iterdir())
-                if not entry.name.startswith(".") and entry.is_dir() and (entry / ".git").exists()
-            ]
-        except OSError:
-            sub_repos = []
-        if len(sub_repos) == 1:
+
+def _discover_bounded_child_repos(parent_dir: Path) -> list[tuple[str, str, Path]]:
+    """Discover bounded child git repos `(name, rel_path, real_path)` strictly inside `parent_dir`."""
+    root_real = Path(os.path.realpath(os.path.abspath(os.fspath(parent_dir))))
+    found: list[tuple[str, str, Path]] = []
+    if not root_real.is_dir():
+        return found
+    skip_dirs = {"node_modules", "target", "dist", "build", "vendor", "venv", ".venv", "__pycache__"}
+
+    def _check_repo_dir(cand: Path) -> Path | None:
+        cand_real = Path(os.path.realpath(os.path.abspath(os.fspath(cand))))
+        if not _is_path_within(cand_real, root_real) or not cand_real.is_dir():
+            return None
+        dg = cand_real / ".git"
+        if not dg.exists() and not dg.is_symlink():
+            return None
+        if not _is_path_within(dg, root_real):
             print(
-                f"[verify] workdir '{wd_resolved}' is not a git repository; using child git repo '{sub_repos[0]}'",
+                f"[verify] rejected out-of-bounds child .git '{dg}' outside '{root_real}'",
                 file=sys.stderr,
                 flush=True,
             )
-            return sub_repos[0]
-    return wd_resolved
+            return None
+        try:
+            cp = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel", "--git-common-dir"],
+                cwd=str(cand_real),
+                text=True,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        lines = [ln.strip() for ln in cp.stdout.splitlines() if ln.strip()]
+        if cp.returncode != 0 or len(lines) < 2:
+            return None
+        top_real = Path(os.path.realpath(lines[0]))
+        common_raw = Path(lines[1])
+        common_real = Path(
+            os.path.realpath(
+                os.fspath(common_raw if common_raw.is_absolute() else (top_real / common_raw))
+            )
+        )
+        if top_real != cand_real or not _is_path_within(top_real, root_real) or not _is_path_within(common_real, root_real):
+            print(
+                f"[verify] rejected out-of-bounds child git repo '{cand}' outside '{root_real}'",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+        return top_real
+
+    try:
+        entries = sorted(root_real.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        if entry.name.startswith("."):
+            continue
+        if not _is_path_within(entry, root_real):
+            if entry.is_symlink() or (entry / ".git").exists():
+                print(
+                    f"[verify] rejected out-of-bounds child symlink '{entry}' outside '{root_real}'",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            continue
+        if not entry.is_dir():
+            continue
+        repo_p = _check_repo_dir(entry)
+        if repo_p is not None:
+            found.append((entry.name, entry.name, repo_p))
+            continue
+        if entry.is_symlink() or entry.name.lower() in skip_dirs:
+            continue
+        try:
+            sub_entries = sorted(entry.iterdir())
+        except OSError:
+            continue
+        for sub in sub_entries:
+            if sub.name.startswith("."):
+                continue
+            if not _is_path_within(sub, root_real):
+                if sub.is_symlink() or (sub / ".git").exists():
+                    print(
+                        f"[verify] rejected out-of-bounds nested symlink '{sub}' outside '{root_real}'",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                continue
+            if sub.is_dir():
+                sub_repo = _check_repo_dir(sub)
+                if sub_repo is not None:
+                    found.append((sub.name, f"{entry.name}/{sub.name}", sub_repo))
+    return found
+
+
+def resolve_target_workdir(workdir: Path, repo_name: str = "") -> Path:
+    """Resolve explicit `repo_name` under a non-git parent workdir with `os.path.realpath` containment.
+
+    Without an explicit `repo_name`, or on zero/ambiguous/out-of-bounds matches, never shrinks
+    scope and falls back to the canonical parent `workdir`.
+    """
+    wd_real = Path(os.path.realpath(os.path.abspath(os.fspath(workdir))))
+    clean_repo = (repo_name or "").strip().replace("\\", "/").strip("/")
+    if clean_repo.startswith("./"):
+        clean_repo = clean_repo[2:].strip("/")
+
+    if not clean_repo:
+        if not (wd_real / ".git").exists() and not (wd_real / "hub" / "Cargo.toml").is_file():
+            children = _discover_bounded_child_repos(wd_real)
+            if children:
+                rels = ", ".join(rel for _n, rel, _p in children)
+                print(
+                    f"[verify] workdir '{wd_real}' is not a git repository (children: {rels}) and no "
+                    "explicit --repo was specified; keeping parent workdir",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        return wd_real
+
+    if (
+        "/" not in clean_repo
+        and wd_real.name.lower() == clean_repo.lower()
+        and (wd_real / ".git").exists()
+        and _is_path_within(wd_real / ".git", wd_real)
+    ):
+        return wd_real
+
+    cand_direct = wd_real / clean_repo
+    if not _is_path_within(cand_direct, wd_real):
+        print(
+            f"[verify] rejected --repo '{repo_name}' outside workdir '{wd_real}'; keeping parent workdir",
+            file=sys.stderr,
+            flush=True,
+        )
+        return wd_real
+
+    children = _discover_bounded_child_repos(wd_real)
+    rel_hits = {p: rel for _n, rel, p in children if rel == clean_repo}
+    if len(rel_hits) == 1:
+        chosen = next(iter(rel_hits))
+        print(
+            f"[verify] workdir '{wd_real}' is not a git repository; resolved explicit child repo '{chosen}'",
+            file=sys.stderr,
+            flush=True,
+        )
+        return chosen
+
+    name_hits: dict[Path, str] = {}
+    for name, rel, p in children:
+        if name.lower() == clean_repo.lower():
+            name_hits.setdefault(p, rel)
+    if len(name_hits) == 1:
+        chosen = next(iter(name_hits))
+        print(
+            f"[verify] workdir '{wd_real}' is not a git repository; resolved explicit child repo '{chosen}'",
+            file=sys.stderr,
+            flush=True,
+        )
+        return chosen
+    if len(name_hits) > 1:
+        rels = ", ".join(sorted(name_hits.values()))
+        print(
+            f"[verify] --repo '{repo_name}' matched multiple same-name child repos ({rels}) under "
+            f"'{wd_real}'; keeping parent workdir",
+            file=sys.stderr,
+            flush=True,
+        )
+        return wd_real
+    print(
+        f"[verify] --repo '{repo_name}' did not match any bounded child git repo under '{wd_real}'; "
+        "keeping parent workdir",
+        file=sys.stderr,
+        flush=True,
+    )
+    return wd_real
 
 
 def build_gate_env(workdir: Path, base_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -385,6 +560,7 @@ def run_verify(
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Run deterministic Agenct verification gates")
     p.add_argument("--workdir", default=".", help="Repository or worktree directory")
+    p.add_argument("--repo", default="", help="Explicit child repository name/path when workdir is a parent dir")
     p.add_argument("--e2e", action="store_true", help="Include Playwright E2E suite")
     p.add_argument("--auto-e2e-on-ui", action="store_true", help="Auto-include E2E when UI files changed")
     p.add_argument("--skip", default="", help="Comma-separated gate names to skip")
@@ -392,11 +568,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true", dest="as_json")
     args = p.parse_args(argv)
 
-    workdir = Path(args.workdir).resolve()
-    if not (workdir / "hub" / "Cargo.toml").is_file() and not (workdir / ".git").exists():
-        resolved_wd = resolve_main_repo(workdir)
-        if resolved_wd != workdir and (resolved_wd / "hub" / "Cargo.toml").is_file():
-            workdir = resolved_wd
+    workdir = Path(os.path.realpath(os.path.abspath(args.workdir)))
+    if args.repo or (not (workdir / "hub" / "Cargo.toml").is_file() and not (workdir / ".git").exists()):
+        workdir = resolve_target_workdir(workdir, repo_name=args.repo)
     skip = {s.strip() for s in args.skip.split(",") if s.strip()}
     only = {s.strip() for s in args.only.split(",") if s.strip()}
     skipped: list[dict[str, Any]] = []

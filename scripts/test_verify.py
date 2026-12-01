@@ -97,19 +97,58 @@ class VerifyGateTests(unittest.TestCase):
             self.assertEqual(env_rw["NPM_CONFIG_CACHE"], str((wt / ".cache" / "npm").resolve()))
             self.assertEqual((wt / ".cache" / ".gitignore").read_text(encoding="utf-8"), "*\n")
 
-    def test_resolve_main_repo_finds_single_child_git_repo_under_non_git_parent(self) -> None:
+    def test_resolve_target_workdir_rejects_symlink_escape_and_avoids_multi_repo_misrouting(self) -> None:
         if not verify.shutil.which("git"):
             self.skipTest("git unavailable")
         with tempfile.TemporaryDirectory() as td:
-            parent = Path(td) / "parent"
-            child = parent / "agenct"
-            child.mkdir(parents=True)
-            subprocess.run(["git", "init", "-b", "master"], cwd=str(child), check=True, capture_output=True)
-            stderr_buf = io.StringIO()
-            with mock.patch("sys.stderr", stderr_buf):
-                resolved = verify.resolve_main_repo(parent)
-            self.assertEqual(resolved, child.resolve())
-            self.assertIn("not a git repository", stderr_buf.getvalue())
+            base = Path(td)
+            parent = base / "qivators"
+            agenct_repo = parent / "agenct"
+            garden_repo = parent / "SecretGardenGame"
+            dup_a = parent / "g1" / "shared"
+            dup_b = parent / "g2" / "shared"
+            outside_repo = base / "outside-secret"
+            for repo in (agenct_repo, garden_repo, dup_a, dup_b, outside_repo):
+                repo.mkdir(parents=True)
+                subprocess.run(["git", "init", "-b", "master"], cwd=str(repo), check=True, capture_output=True)
+
+            # Symlink escape candidates under parent.
+            (parent / "escaped-link").symlink_to(outside_repo)
+            dotgit_escape = parent / "dotgit-escape"
+            dotgit_escape.mkdir(parents=True)
+            (dotgit_escape / ".git").symlink_to(outside_repo / ".git")
+
+            # 1. `resolve_main_repo` and `build_gate_env` on non-git parent NEVER shrink CARGO_TARGET_DIR into a child repo.
+            self.assertEqual(verify.resolve_main_repo(parent), parent.resolve())
+            env_parent = verify.build_gate_env(parent, {"HOME": td, "PATH": "/usr/bin:/bin"})
+            self.assertEqual(env_parent["CARGO_TARGET_DIR"], str((parent / "hub" / "target").resolve()))
+
+            # 2. Without explicit `repo_name`, or on unmatched / same-name child repos, falls back to parent with notice.
+            buf_no_repo = io.StringIO()
+            with mock.patch("sys.stderr", buf_no_repo):
+                self.assertEqual(verify.resolve_target_workdir(parent), parent.resolve())
+            self.assertIn("not a git repository", buf_no_repo.getvalue())
+
+            buf_unmatched = io.StringIO()
+            with mock.patch("sys.stderr", buf_unmatched):
+                self.assertEqual(verify.resolve_target_workdir(parent, "unknown-repo"), parent.resolve())
+            self.assertIn("did not match", buf_unmatched.getvalue())
+
+            buf_dup = io.StringIO()
+            with mock.patch("sys.stderr", buf_dup):
+                self.assertEqual(verify.resolve_target_workdir(parent, "shared"), parent.resolve())
+            self.assertIn("multiple same-name", buf_dup.getvalue())
+
+            # 3. Symlink escape candidates are rejected via os.path.realpath boundary check and fall back to parent.
+            for bad_name in ("escaped-link", "dotgit-escape", "../outside-secret"):
+                buf_esc = io.StringIO()
+                with mock.patch("sys.stderr", buf_esc):
+                    self.assertEqual(verify.resolve_target_workdir(parent, bad_name), parent.resolve())
+                self.assertTrue(buf_esc.getvalue())
+
+            # 4. Explicit unique bounded repo name or relative path resolves deterministically.
+            self.assertEqual(verify.resolve_target_workdir(parent, "agenct"), agenct_repo.resolve())
+            self.assertEqual(verify.resolve_target_workdir(parent, "g2/shared"), dup_b.resolve())
 
 
 if __name__ == "__main__":
