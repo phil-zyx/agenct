@@ -3,11 +3,11 @@ pub mod attachments;
 pub mod auth;
 pub mod automation;
 pub mod brain;
-pub mod chains;
 pub mod collab;
 pub mod config;
 pub mod db;
 pub mod events;
+pub mod goals;
 pub mod integrations;
 pub mod llm;
 pub mod models;
@@ -192,9 +192,10 @@ pub fn app(hub: Hub) -> Router {
             "/api/threads/{id}",
             put(brain::update_thread).delete(brain::delete_thread),
         )
-        // Tasks & Lightweight Collaboration
+        // Tasks, Goals & Lightweight Collaboration
         .route("/api/tasks/{id}/action", post(collab::task_action))
-        .route("/api/chains/{id}/action", post(chains::chain_action))
+        .route("/api/goals", get(goals::list))
+        .route("/api/goals/{id}/action", post(goals::goal_action))
         .route("/api/members", get(auth::list_members))
         .route("/api/members/{id}/status", put(auth::set_member_status))
         // Attachments

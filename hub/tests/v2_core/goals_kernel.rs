@@ -1,0 +1,712 @@
+use crate::common::*;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+fn extract_goal_id(text: &str) -> Option<String> {
+    let idx = text.find("gol_")?;
+    let rest = &text[idx..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    Some(rest[..end].to_owned())
+}
+
+async fn wait_for_goal_status(
+    router: &Router,
+    cookie: &str,
+    goal_id: &str,
+    want_status: &str,
+) -> Value {
+    for _ in 0..120 {
+        let (st, goals) = req_json(router, "GET", "/api/goals", Some(cookie), None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        if let Some(g) = goals
+            .as_array()
+            .and_then(|arr| arr.iter().find(|item| item["id"].as_str() == Some(goal_id)))
+        {
+            if g["status"].as_str() == Some(want_status) {
+                return g.clone();
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let (_, goals) = req_json(router, "GET", "/api/goals", Some(cookie), None, None).await;
+    panic!("goal {goal_id} did not reach status '{want_status}'; current goals={goals}");
+}
+
+#[tokio::test]
+async fn goal_kernel_wakeup_loop_and_done_contract_enforcement() {
+    let call_num = Arc::new(AtomicUsize::new(0));
+    let seen_tool_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let call_num_srv = call_num.clone();
+    let seen_err_srv = seen_tool_errors.clone();
+
+    let mock_llm = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let counter = call_num_srv.clone();
+            let err_log = seen_err_srv.clone();
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                let all_text = msgs
+                    .iter()
+                    .filter_map(|m| m["content"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let last_role = msgs
+                    .last()
+                    .and_then(|m| m["role"].as_str())
+                    .unwrap_or("");
+                let last_content = msgs
+                    .last()
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+
+                if last_role == "tool" && last_content.contains("失败") {
+                    err_log.lock().await.push(last_content.to_owned());
+                }
+
+                // 1) Initial chat turn -> create Goal bound to project `agenct`.
+                if n == 1 {
+                    return axum::Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "好的，已启动自主推进目标。",
+                                "tool_calls": [{
+                                    "id": "call_create_goal",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "manage_goal",
+                                        "arguments": json!({
+                                            "action": "create",
+                                            "title": "重构认证模块",
+                                            "objective": "重构认证模块并确保门禁全绿",
+                                            "done_criteria": "verify_cmd 全部通过",
+                                            "project": "agenct",
+                                            "risk_tier": 1
+                                        }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+
+                let gid = extract_goal_id(&all_text).expect("goal_id present in orchestration prompt");
+
+                // 2) Wakeup #1 -> dispatch initial implementation work order.
+                if n == 2 {
+                    return axum::Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_dispatch_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "dispatch_node",
+                                        "arguments": json!({
+                                            "goal_id": gid,
+                                            "title": "实施认证模块重构",
+                                            "instruction": "Refactor auth module and run verify"
+                                        }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+
+                // 3) Wakeup #2 (after code_verify failure): first attempt premature complete -> must be rejected!
+                if n == 3 {
+                    assert!(
+                        all_text.contains("rust_test"),
+                        "wakeup prompt must carry structured failing gate receipt: {all_text}"
+                    );
+                    return axum::Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_premature_done",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "manage_goal",
+                                        "arguments": json!({
+                                            "action": "complete",
+                                            "goal_id": gid,
+                                            "summary": "试图在门禁失败时宣告完成"
+                                        }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+
+                // 4) Follow-up inside Wakeup #2 after Control Plane rejected premature complete -> dispatch fix!
+                if n == 4 {
+                    assert_eq!(last_role, "tool");
+                    assert!(
+                        last_content.contains("最近一次代码门禁未通过"),
+                        "control plane must reject premature complete: {last_content}"
+                    );
+                    return axum::Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_dispatch_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "dispatch_node",
+                                        "arguments": json!({
+                                            "goal_id": gid,
+                                            "title": "修复认证单测",
+                                            "instruction": "Fix failing rust_test assertion"
+                                        }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+
+                // 5) Wakeup #3 (after passing receipt) -> complete succeeds!
+                if n == 5 {
+                    return axum::Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_complete_ok",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "manage_goal",
+                                        "arguments": json!({
+                                            "action": "complete",
+                                            "goal_id": gid,
+                                            "summary": "认证模块重构完成，rust_test 门禁已通过并合入主分支。"
+                                        }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+
+                axum::Json(json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "已完成。" }
+                    }]
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_llm).await;
+    });
+
+    let mut cfg = test_config("https://git.example.com");
+    cfg.allow_private_outbound = true;
+    let hub = Hub::open(cfg).unwrap();
+    let (cookie, csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let router = app(hub.clone());
+
+    let (st_m, _) = req_json(
+        &router,
+        "PUT",
+        "/api/settings/models",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "brain": {
+                "url": format!("http://{addr}/v1/chat/completions"),
+                "model": "mock-brain",
+                "api_key": "sk-mock"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_m, StatusCode::OK);
+
+    let (_, node_body) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"id": "homelab", "name": "HomeLab", "kind": "pc"})),
+    )
+    .await;
+    let node_token = node_body["token"].as_str().unwrap().to_owned();
+    let _ = node_poll_work(&router, &node_token, Some("kind:pc | agent:codex")).await;
+
+    let (st_p, _) = req_json(
+        &router,
+        "POST",
+        "/api/projects",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "name": "agenct",
+            "scope": "group",
+            "node_id": "homelab",
+            "repo_path": "agenct",
+            "base_branch": "master",
+            "verify_cmd": "python3 scripts/verify.py --json"
+        })),
+    )
+    .await;
+    assert_eq!(st_p, StatusCode::OK);
+
+    // Trigger chat turn -> creates Goal and automatically drives Wakeup #1 -> queues work order #1.
+    let (st_chat, _) = req_json(
+        &router,
+        "POST",
+        "/api/chat",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"message": "帮我重构 agenct 的认证模块并确保门禁全绿"})),
+    )
+    .await;
+    assert_eq!(st_chat, StatusCode::OK);
+
+    // Wait for Goal to park in `waiting` after Wakeup #1 dispatched work order #1.
+    let mut goal_id = String::new();
+    for _ in 0..120 {
+        let (_, goals) = req_json(&router, "GET", "/api/goals", Some(&cookie), None, None).await;
+        if let Some(g) = goals.as_array().and_then(|a| a.first()) {
+            if g["status"].as_str() == Some("waiting") && g["work_orders_used"].as_i64() == Some(1)
+            {
+                goal_id = g["id"].as_str().unwrap().to_owned();
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        !goal_id.is_empty(),
+        "Goal should have dispatched work order #1"
+    );
+    let expected_branch = format!("agenct/{goal_id}");
+
+    // Node polls work order #1 -> verify Goal's project & persistent branch are auto-injected!
+    let (_, w1) = node_poll_work(&router, &node_token, None).await;
+    let task1 = w1["job"]["task_id"].as_str().unwrap().to_owned();
+    let lease1 = w1["job"]["lease_token"].as_str().unwrap().to_owned();
+    assert_eq!(w1["job"]["target_branch"], expected_branch);
+    assert_eq!(w1["job"]["project"]["name"], "agenct");
+
+    // Submit code_verify failure -> Goal auto-wakes (#2), rejects premature complete, dispatches fix #2!
+    let (st_sub1, _) = node_submit_result(
+        &router,
+        &node_token,
+        &task1,
+        json!({
+            "lease_token": lease1,
+            "request_id": "goal-sub-1",
+            "expected_revision": 1,
+            "status": "failed",
+            "content": "rust_test assertion failed",
+            "receipt": {
+                "outcome": "failed",
+                "failure_kind": "code_verify",
+                "repo": "agenct",
+                "base_branch": "master",
+                "branch": expected_branch,
+                "branch_kept": true,
+                "merged": false,
+                "head_commit": "111aaaa",
+                "files_changed": ["hub/src/auth.rs"],
+                "gates": [{"name": "rust_test", "status": "fail", "secs": 2.1, "error": "assertion failed"}],
+                "summary": "rust_test 失败"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_sub1, StatusCode::OK);
+
+    // Wait for work order #2 to be dispatched on the SAME persistent branch.
+    let mut w2 = Value::Null;
+    for _ in 0..120 {
+        let (_, pol) = node_poll_work(&router, &node_token, None).await;
+        if !pol["job"].is_null() {
+            w2 = pol;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        !w2["job"].is_null(),
+        "Goal wakeup #2 should dispatch fix work order #2"
+    );
+    assert_eq!(w2["job"]["target_branch"], expected_branch);
+    let task2 = w2["job"]["task_id"].as_str().unwrap().to_owned();
+    let lease2 = w2["job"]["lease_token"].as_str().unwrap().to_owned();
+
+    // Verify premature complete was indeed rejected by the Control Plane.
+    {
+        let errs = seen_tool_errors.lock().await;
+        assert!(
+            errs.iter().any(|e| e.contains("最近一次代码门禁未通过")),
+            "expected Done Contract rejection in tool errors: {errs:?}"
+        );
+    }
+
+    // Submit green receipt for work order #2 -> Goal wakes (#3) and transitions cleanly to `done`!
+    let (st_sub2, _) = node_submit_result(
+        &router,
+        &node_token,
+        &task2,
+        json!({
+            "lease_token": lease2,
+            "request_id": "goal-sub-2",
+            "expected_revision": 1,
+            "status": "completed",
+            "content": "All tests pass and merged.",
+            "receipt": {
+                "outcome": "ok",
+                "failure_kind": "none",
+                "repo": "agenct",
+                "base_branch": "master",
+                "branch": expected_branch,
+                "branch_kept": false,
+                "merged": true,
+                "head_commit": "222bbbb",
+                "files_changed": ["hub/src/auth.rs"],
+                "gates": [{"name": "rust_test", "status": "pass", "secs": 1.8, "error": ""}],
+                "summary": "全部门禁通过"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_sub2, StatusCode::OK);
+
+    let done_goal = wait_for_goal_status(&router, &cookie, &goal_id, "done").await;
+    assert_eq!(done_goal["work_orders_used"], 2);
+    assert!(done_goal["facts"].as_array().unwrap().len() >= 4);
+
+    let (_, boot) = req_json(&router, "GET", "/api/bootstrap", Some(&cookie), None, None).await;
+    let msgs = boot["messages"].as_array().unwrap();
+    assert!(
+        msgs.iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("[目标已完成 · 重构认证模块]"))
+        }),
+        "final delivery message should appear in chat"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn goal_kernel_blocks_on_env_failure_without_wakeup_and_enforces_tier2_budget_cancel() {
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_calls_srv = llm_calls.clone();
+    let mock_llm = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let counter = llm_calls_srv.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                let last_role = msgs.last().and_then(|m| m["role"].as_str()).unwrap_or("");
+                if last_role == "tool" {
+                    return axum::Json(json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "已收到工具反馈。" }
+                        }]
+                    }));
+                }
+                let all_text = msgs
+                    .iter()
+                    .filter_map(|m| m["content"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let gid = extract_goal_id(&all_text).unwrap_or_default();
+                axum::Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_dispatch_over_budget",
+                                "type": "function",
+                                "function": {
+                                    "name": "dispatch_node",
+                                    "arguments": json!({
+                                        "goal_id": gid,
+                                        "title": "尝试派发工单",
+                                        "instruction": "Run check"
+                                    }).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_llm).await;
+    });
+
+    let mut cfg = test_config("https://git.example.com");
+    cfg.allow_private_outbound = true;
+    let hub = Hub::open(cfg).unwrap();
+    let (cookie, csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let router = app(hub.clone());
+
+    let (st_m, _) = req_json(
+        &router,
+        "PUT",
+        "/api/settings/models",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "brain": {
+                "url": format!("http://{addr}/v1/chat/completions"),
+                "model": "mock-brain",
+                "api_key": "sk-mock"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_m, StatusCode::OK);
+
+    let (_, node_body) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"id": "homelab", "name": "HomeLab", "kind": "pc"})),
+    )
+    .await;
+    let node_token = node_body["token"].as_str().unwrap().to_owned();
+    let _ = node_poll_work(&router, &node_token, Some("kind:pc | agent:codex")).await;
+
+    // --- Part A: env failure immediately trips `blocked` with ZERO LLM wakeups, and budget=1 blocks 2nd dispatch ---
+    let goal_a = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "环境熔断与预算验证".into(),
+            objective: "验证 env 熔断与工单上限".into(),
+            max_work_orders: Some(1),
+            auto_start: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(goal_a.status, "waiting");
+
+    // Approve Goal A -> triggers 1 LLM wakeup which dispatches work order #1 (reaches budget 1/1).
+    let (st_app, _) = req_json(
+        &router,
+        "POST",
+        &format!("/api/goals/{}/action", goal_a.id),
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"action": "approve"})),
+    )
+    .await;
+    assert_eq!(st_app, StatusCode::OK);
+
+    let mut w1 = Value::Null;
+    for _ in 0..120 {
+        let (_, pol) = node_poll_work(&router, &node_token, None).await;
+        if !pol["job"].is_null() {
+            w1 = pol;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(!w1["job"].is_null());
+    let calls_before_env_fail = llm_calls.load(Ordering::SeqCst);
+    assert_eq!(calls_before_env_fail, 1);
+
+    let task1 = w1["job"]["task_id"].as_str().unwrap().to_owned();
+    let lease1 = w1["job"]["lease_token"].as_str().unwrap().to_owned();
+    let (st_sub, _) = node_submit_result(
+        &router,
+        &node_token,
+        &task1,
+        json!({
+            "lease_token": lease1,
+            "request_id": "env-fail-1",
+            "expected_revision": 1,
+            "status": "failed",
+            "content": "Playwright Chromium missing",
+            "receipt": {
+                "outcome": "failed",
+                "failure_kind": "env",
+                "branch": "agenct/env-test",
+                "branch_kept": true,
+                "summary": "缺少 Playwright 浏览器"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_sub, StatusCode::OK);
+
+    // Give background tasks a moment; LLM call count MUST remain 1 (zero autonomous retries on env failure!).
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(
+        llm_calls.load(Ordering::SeqCst),
+        calls_before_env_fail,
+        "env failure must NOT trigger autonomous LLM wakeup"
+    );
+    let blocked_a = wait_for_goal_status(&router, &cookie, &goal_a.id, "blocked").await;
+    assert!(
+        blocked_a["block_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("环境/依赖故障"),
+        "block_reason should mention env failure: {blocked_a}"
+    );
+
+    // User manually resumes Goal A -> LLM tries to dispatch work order #2 -> hits max_work_orders=1 and blocks!
+    let (st_res, _) = req_json(
+        &router,
+        "POST",
+        &format!("/api/goals/{}/action", goal_a.id),
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"action": "resume", "note": "已修复环境"})),
+    )
+    .await;
+    assert_eq!(st_res, StatusCode::OK);
+    let budget_blocked = wait_for_goal_status(&router, &cookie, &goal_a.id, "blocked").await;
+    assert!(
+        budget_blocked["block_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("工单预算上限"),
+        "budget exhaustion should persist blocked state: {budget_blocked}"
+    );
+
+    // --- Part B: Tier 2 requires explicit human sign-off before transitioning to `done` ---
+    let goal_b = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "高风险发布验证".into(),
+            objective: "发布生产变更".into(),
+            risk_tier: Some(2),
+            auto_start: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    agenct_hub::goals::record_goal_fact_service(
+        &hub,
+        "u-alice",
+        &goal_b.id,
+        "evidence",
+        "灰度巡检绿灯",
+        json!({"ok": true}),
+    )
+    .await
+    .unwrap();
+    let (waiting_b, marked_done) = agenct_hub::goals::complete_goal_service(
+        &hub,
+        "u-alice",
+        &goal_b.id,
+        "所有指标正常，请人工最终确认",
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!marked_done, "Tier 2 must not silently transition to done");
+    assert_eq!(waiting_b.status, "waiting");
+
+    let (st_done, done_b) = req_json(
+        &router,
+        "POST",
+        &format!("/api/goals/{}/action", goal_b.id),
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"action": "complete", "note": "确认交付"})),
+    )
+    .await;
+    assert_eq!(st_done, StatusCode::OK);
+    assert_eq!(done_b["status"], "done");
+
+    // --- Part C: Cancel cascades to active child tasks ---
+    let goal_c = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "可取消目标".into(),
+            objective: "测试取消级联".into(),
+            auto_start: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let gc_id = goal_c.id.clone();
+    let (child_tid, _) = hub
+        .db
+        .write(move |conn| {
+            agenct_hub::nodes::create_task_and_enqueue_with_options_sync(
+                conn,
+                "u-alice",
+                "u-alice",
+                "homelab",
+                "子工单",
+                "Run something",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&gc_id),
+                    ..Default::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+
+    let (st_can, canceled_c) = req_json(
+        &router,
+        "POST",
+        &format!("/api/goals/{}/action", goal_c.id),
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"action": "cancel"})),
+    )
+    .await;
+    assert_eq!(st_can, StatusCode::OK);
+    assert_eq!(canceled_c["status"], "canceled");
+
+    let child_status: String = hub
+        .db
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT status FROM tasks WHERE id = ?1",
+                [&child_tid],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(child_status, "canceled");
+
+    server.abort();
+}

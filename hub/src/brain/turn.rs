@@ -74,7 +74,7 @@ pub(super) struct TurnSnapshot {
     pub(super) threads: Vec<ThreadView>,
     pub(super) nodes: Vec<nodes::NodeView>,
     pub(super) projects: Vec<crate::projects::ProjectView>,
-    pub(super) chains: Vec<crate::chains::ChainView>,
+    pub(super) goals: Vec<crate::goals::GoalView>,
     pub(super) crons: Vec<automation::CronJob>,
     pub(super) rules: Vec<automation::DispatchRule>,
     pub(super) matched_rule: Option<automation::DispatchRule>,
@@ -368,7 +368,7 @@ pub(super) fn build_snapshot_sync(
     let threads = list_active_threads_sync(conn, uid)?;
     let nodes = nodes::list_nodes_sync(conn, uid)?;
     let projects = crate::projects::list_projects_sync(conn, uid)?;
-    let chains = crate::chains::list_chains_sync(conn, uid, 10)?;
+    let goals = crate::goals::list_goals_sync(conn, uid, 10)?;
     let crons = automation::list_crons_sync(conn, uid)?;
     let rules = automation::list_rules_sync(conn, uid)?;
     let matched_rule = automation::match_rule_sync(conn, uid, message)?;
@@ -484,7 +484,7 @@ pub(super) fn build_snapshot_sync(
         threads,
         nodes,
         projects,
-        chains,
+        goals,
         crons,
         rules,
         matched_rule,
@@ -708,19 +708,50 @@ pub async fn run_headless(
     prompt_suffix: &str,
     allowed_tools: &[&str],
 ) -> Result<AgentOutput> {
+    run_headless_with_thread(
+        hub,
+        user_id,
+        instruction,
+        prompt_suffix,
+        allowed_tools,
+        None,
+    )
+    .await
+}
+
+/// Runs a headless brain turn optionally bound to an existing `initial_thread_id`
+/// (used by the event-driven Goal orchestration loop).
+pub async fn run_headless_with_thread(
+    hub: &Hub,
+    user_id: &str,
+    instruction: &str,
+    prompt_suffix: &str,
+    allowed_tools: &[&str],
+    initial_thread_id: Option<String>,
+) -> Result<AgentOutput> {
     let uid = user_id.to_owned();
     let instr = instruction.to_owned();
     let secrets = hub.secrets.clone();
+    let pinned_for_snap = initial_thread_id.clone();
     let snap = hub
         .db
-        .read(move |conn| build_snapshot_sync(conn, &secrets, &uid, &instr, false, None))
+        .read(move |conn| {
+            build_snapshot_sync(
+                conn,
+                &secrets,
+                &uid,
+                &instr,
+                false,
+                pinned_for_snap.as_deref(),
+            )
+        })
         .await?;
     let mode = AgentMode {
         prompt_suffix,
         interactive: false,
         allowed_tools: Some(allowed_tools),
         callback_depth: 0,
-        initial_thread_id: None,
+        initial_thread_id,
         from_im: false,
     };
     agent_loop(hub, user_id, instruction, &snap, &mode).await

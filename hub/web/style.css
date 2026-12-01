@@ -1479,58 +1479,60 @@ label.toggle input[type="checkbox"]:focus-visible { outline: 2px solid var(--bra
 /* Hold-to-confirm destructive action button */
 .hold-btn { position: relative; overflow: hidden; user-select: none; -webkit-user-select: none; touch-action: none; }
 
-/* Native multi-step task chain progress inside Thread Cards */
-.chain-box {
+/* Minimal 4-state autonomous Goal cards inside Thread Cards & Action Deck */
+.goal-box {
   margin-top: 8px; padding: 8px 10px; border-radius: 10px;
   background: var(--soft); border: 1px solid var(--line);
 }
-.chain-head {
+.goal-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   font-size: var(--fs-meta); font-weight: 600; color: var(--text);
 }
-.chain-bar {
-  height: 4px; margin: 6px 0 8px; border-radius: 99px;
-  background: color-mix(in srgb, var(--line) 80%, transparent); overflow: hidden;
+.goal-meta-row { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
+.goal-chip {
+  font-size: 11px; line-height: 1.25; padding: 1px 7px; border-radius: 99px;
+  background: var(--surface); border: 1px solid var(--line); color: var(--muted);
 }
-.chain-bar > span {
-  display: block; height: 100%; border-radius: inherit;
-  background: var(--brand); transition: width .24s ease;
+.goal-chip.is-branch {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--brand); border-color: color-mix(in srgb, var(--brand) 35%, var(--line));
 }
-.chain-steps { display: flex; flex-direction: column; gap: 4px; }
-.chain-step {
+.goal-facts { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.goal-fact {
   display: flex; align-items: center; gap: 6px; font-size: var(--fs-meta);
   color: var(--muted); line-height: 1.35;
 }
-.chain-step.is-running { color: var(--text); font-weight: 600; }
-.chain-step.is-done { color: var(--muted); }
-.chain-step.is-failed { color: var(--danger); font-weight: 600; }
-.chain-step-ic { width: 14px; text-align: center; flex: none; }
-.chain-step.is-done .chain-step-ic { color: var(--ok, #16a34a); }
-.chain-step.is-running .chain-step-ic { color: var(--brand); }
-.chain-step-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chain-step-meta {
+.goal-fact.is-receipt { color: var(--text); }
+.goal-fact-ic { width: 14px; text-align: center; flex: none; }
+.goal-fact.is-receipt .goal-fact-ic { color: var(--ok, #16a34a); }
+.goal-fact.is-work_order .goal-fact-ic { color: var(--brand); }
+.goal-fact-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.goal-fact-meta {
   flex: none; padding: 1px 6px; border-radius: 99px; font-size: 11px;
   background: var(--surface); border: 1px solid var(--line); color: var(--muted);
 }
-.chain-step-meta.warn { color: var(--warn, #d97706); border-color: color-mix(in srgb, var(--warn, #d97706) 45%, var(--line)); }
-.deck-chain-live {
+.goal-fact-meta.ok { color: var(--ok, #16a34a); border-color: color-mix(in srgb, var(--ok, #16a34a) 38%, var(--line)); }
+.goal-fact-meta.fail { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); font-weight: 600; }
+.deck-goal-live {
   font-size: var(--fs-meta); color: var(--text); opacity: .88;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   margin-bottom: 6px;
 }
-.deck-chain-pills { display: flex; flex-wrap: wrap; gap: 5px; }
-.deck-chain-pill {
+.deck-goal-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+.deck-goal-pill {
   font-size: 11px; line-height: 1.3; padding: 2px 7px; border-radius: 99px;
   background: var(--soft); border: 1px solid var(--line); color: var(--muted);
   max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.deck-chain-pill.is-running {
-  background: var(--brand-soft); color: var(--brand);
-  border-color: color-mix(in srgb, var(--brand) 38%, var(--line)); font-weight: 600;
+.deck-goal-pill.is-branch {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--brand); border-color: color-mix(in srgb, var(--brand) 38%, var(--line));
 }
-.deck-chain-pill.is-done { color: var(--ok, #16a34a); }
-.deck-chain-pill.is-failed {
-  color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); font-weight: 600;
+.deck-goal-pill.is-receipt { color: var(--ok, #16a34a); }
+.deck-goal-pill.is-work_order { color: var(--brand); }
+.badge.danger {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
 }
 .receipt-strip { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
 .receipt-chip {

@@ -138,6 +138,7 @@ pub(super) fn tool_definitions(allowed_tools: Option<&[&str]>) -> Vec<Value> {
                     "node_id": {"type": "string", "description": "指定节点 ID 或名称，留空自动匹配"},
                     "project": {"type": "string", "description": "可选：已注册项目名称或 ID（绑定仓库路径、基线分支与客观门禁命令，无需猜测目录）"},
                     "branch": {"type": "string", "description": "可选：指定持久化隔离分支名（如 agenct/feat-x，在已有分支上继续迭代）"},
+                    "goal_id": {"type": "string", "description": "可选：关联的自主推进目标 gol_xxx（自动继承项目、持久分支、预算护栏并在节点回执后自动唤醒下一轮决策）"},
                     "agent": {"type": "string", "enum": ["claude", "codex", "agy", "opencode"], "description": "可选：指定或覆盖执行引擎"},
                     "model": {"type": "string", "description": "可选：临时指定或覆盖模型名"},
                     "effort": {"type": "string", "enum": ["", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "可选：临时指定或覆盖推理强度"},
@@ -170,36 +171,26 @@ pub(super) fn tool_definitions(allowed_tools: Option<&[&str]>) -> Vec<Value> {
             ),
         ),
         (
-            "manage_plan",
+            "manage_goal",
             fn_schema(
-                "manage_plan",
-                "创建或控制 Hub 原生多步自动推进任务链（2..8 步串行执行；默认创建即自动启动第 1 步，前序结果自动传递给下一步，仅在 gate=\"human\" 确认点或失败处暂停）",
+                "manage_goal",
+                "创建或推进 4 状态极简自主目标（active/waiting/blocked/done）：不固化线性流程，只定义目标、风险分级、完成判据与预算护栏，由系统事件驱动按结构化事实动态决策",
                 json!({
-                    "action": {"type": "string", "enum": ["create", "approve", "resume", "pause", "retry_step", "skip_step", "cancel"]},
-                    "chain_id": {"type": "string", "description": "approve/resume/pause/retry_step/skip_step/cancel 时指定目标计划 chn_xxx（省略时若仅有 1 个活跃计划则自动匹配）"},
-                    "title": {"type": "string", "description": "create 时必填：该多步计划的简短总目标标题"},
-                    "thread_id": {"type": "string", "description": "可选：绑定的 thr_xxx；省略或传 new 时自动新建专属话题"},
-                    "node_id": {"type": "string", "description": "可选：默认首选执行节点 ID 或名称"},
-                    "auto_start": {"type": "boolean", "description": "create 时可选，默认 true（立即启动第 1 步）；仅在希望整份计划先待审再启动时传 false"},
-                    "steps": {
-                        "type": "array",
-                        "description": "create 时必填（2..8 步，按执行顺序排列）",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "title": {"type": "string", "description": "本步简短标题"},
-                                "instruction": {"type": "string", "description": "本步清晰可执行的指令（系统会自动注入上一步结果）"},
-                                "role": {"type": "string", "description": "可选军团角色名（如 planner / executor / reviewer）"},
-                                "agent": {"type": "string", "enum": ["", "claude", "codex", "agy", "opencode"]},
-                                "model": {"type": "string"},
-                                "effort": {"type": "string", "enum": ["", "minimal", "low", "medium", "high", "xhigh", "max"]},
-                                "sandbox": {"type": "string", "enum": ["", "readonly", "workspace-write"]},
-                                "node_id": {"type": "string"},
-                                "gate": {"type": "string", "enum": ["auto", "human"], "description": "默认 auto（上一步完成后自动推进）；设为 human 时在执行本步前暂停等用户确认"}
-                            },
-                            "required": ["title", "instruction"]
-                        }
-                    }
+                    "action": {"type": "string", "enum": ["create", "add_fact", "wait_human", "block", "complete", "approve", "resume", "pause", "cancel"]},
+                    "goal_id": {"type": "string", "description": "操作已有目标时的 gol_xxx（省略时自动匹配当前线程或唯一活跃目标）"},
+                    "title": {"type": "string", "description": "create 时的简短目标标题，或 add_fact 时的事实标题"},
+                    "objective": {"type": "string", "description": "create 时必填：目标描述与期望交付结果"},
+                    "done_criteria": {"type": "string", "description": "create 时可选：客观完成判据（如门禁通过、独立 review 无阻断项）"},
+                    "risk_tier": {"type": "integer", "enum": [0, 1, 2], "description": "风险分级：0=低风险全自动，1=标准（默认，持久分支隔离），2=高风险（最终交付前需人工确认）"},
+                    "project": {"type": "string", "description": "create 时可选：绑定已注册项目名称或 ID（自动分配持久分支 agenct/<goal_id>）"},
+                    "thread_id": {"type": "string", "description": "create 时可选：绑定已有 thr_xxx；省略自动新建专属话题"},
+                    "max_iterations": {"type": "integer", "description": "create 时可选：最大自主唤醒轮数（默认 6，上限 12）"},
+                    "max_work_orders": {"type": "integer", "description": "create 时可选：最大节点工单数（默认 8，上限 20）"},
+                    "auto_start": {"type": "boolean", "description": "create 时可选，默认 true（立即启动首轮自主推进）；设 false 则先停在 waiting 等确认"},
+                    "fact_kind": {"type": "string", "enum": ["evidence", "review", "note"], "description": "add_fact 时的事实类型"},
+                    "summary": {"type": "string", "description": "add_fact 时的结构化结论，或 complete 时的最终交付摘要"},
+                    "reason": {"type": "string", "description": "wait_human 或 block 时说明等待/受阻原因"},
+                    "note": {"type": "string", "description": "approve / resume / pause 时附加的人工指示或备注"}
                 }),
                 &["action"],
             ),
@@ -245,7 +236,7 @@ pub(super) fn build_system_prompt(
     threads: &[ThreadView],
     node_list: &[nodes::NodeView],
     projects: &[crate::projects::ProjectView],
-    chains: &[crate::chains::ChainView],
+    goals: &[crate::goals::GoalView],
     crons: &[automation::CronJob],
     rules: &[automation::DispatchRule],
     contacts: &[String],
@@ -392,43 +383,39 @@ pub(super) fn build_system_prompt(
         )
     };
 
-    let chains_str = if chains.is_empty() {
-        "（无多步推进计划）".into()
+    let goals_str = if goals.is_empty() {
+        "（无自主推进目标）".into()
     } else {
         truncate_bytes(
-            &chains
+            &goals
                 .iter()
                 .take(8)
-                .map(|c| {
-                    let pause = if c.pause_reason.is_empty() {
+                .map(|g| {
+                    let branch_seg = if g.artifact_branch.is_empty() {
                         String::new()
                     } else {
-                        format!(" | 暂停原因={}", truncate_bytes(&c.pause_reason, 90))
+                        format!(" | 分支={}", g.artifact_branch)
                     };
-                    let step_summary = c
-                        .steps
-                        .iter()
-                        .map(|s| {
-                            let gate_tag = if s.gate == "human" { "[确认]" } else { "" };
-                            format!(
-                                "{}.{}({}){}",
-                                s.step_order,
-                                truncate_bytes(&s.title, 28),
-                                s.status,
-                                gate_tag
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" -> ");
+                    let reason_seg = if !g.block_reason.is_empty() {
+                        format!(" | 受阻={}", truncate_bytes(&g.block_reason, 90))
+                    } else if !g.waiting_reason.is_empty() {
+                        format!(" | 等待={}", truncate_bytes(&g.waiting_reason, 90))
+                    } else {
+                        String::new()
+                    };
                     format!(
-                        "- id=`{}` | 「{}」 | 状态={} ({}/{}) {} | {}",
-                        c.id,
-                        c.title,
-                        c.status,
-                        c.completed_steps,
-                        c.total_steps,
-                        pause,
-                        step_summary
+                        "- id=`{}` | 「{}」 | 状态={} | Tier {} | 轮次={}/{} 工单={}/{} | 事实={}条{}{}",
+                        g.id,
+                        g.title,
+                        g.status,
+                        g.risk_tier,
+                        g.iterations_used,
+                        g.max_iterations,
+                        g.work_orders_used,
+                        g.max_work_orders,
+                        g.facts.len(),
+                        branch_seg,
+                        reason_seg,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -539,8 +526,8 @@ pub(super) fn build_system_prompt(
 - 军团角色通过对话直接配置：当用户配置角色、切换某角色的引擎/模型/推理强度（`effort`）/沙箱或删除角色时，当轮调用 `manage_role` 落盘，并用一句简短中文确认最终生效的配置。
 - 节点默认引擎或启用白名单通过对话直接修改：当用户要求把某个节点的默认引擎切成指定引擎（如「把 homelab 默认切成 agy / opencode」）或调整启用引擎时，当轮必须调用 `manage_node` 落库生效，不要只写进 `MEMORY.md`。
 - 派发任务时优先用 `dispatch_node(role=...)`；如果用户临时说「这次换某个模型/只读看看」，通过 `model`/`effort`/`sandbox` 单次覆盖即可，不必改动原角色。
-- **多步大目标用 `manage_plan` 原生任务链推进**：当用户给出需要多阶段串行推进的目标（例如「先只读调研规划 → 等我确认后分步实现 → 最后只读 review」或「把 A、B、C 三件事按顺序自动做完」），调用 `manage_plan(action="create", steps=[...])`；默认创建后立即启动第 1 步，在需要人工确认的节点（如规划完成准备动代码前）把该步标为 `gate="human"`。当用户回复「继续 / 批准执行 / 暂停计划 / 重试这步 / 跳过这步 / 取消计划」时，直接调用 `manage_plan` 对应动作操作活跃计划。
-- **Plan → Execute 默认先审再做**：用户让 `planner` 做规划/排查时，先让其只读出方案并回传给用户；**不要未经用户确认就自动触发 `executor` 改代码**。仅当用户明确要求「规划完直接自动执行 / 一条龙」时，才在 `dispatch_node` 中挂载 `on_complete` 或在 `manage_plan` 中把后续步设为 `gate="auto"`。
+- **开放大目标用 `manage_goal` 自主推进（固化底线与真相，放开路径与方法）**：当用户给出开放式交付目标（例如「把模块 X 重构并跑通门禁」「调研 Y 并落地改动后自审」），调用 `manage_goal(action="create", title=..., objective=..., project=..., risk_tier=..., done_criteria=...)`。系统不预置僵化步骤表，而是在节点回执到达后事件驱动唤醒你，根据不可篡改的【结构化事实】自由决定下一步（只读取证 / 持久分支改动 / 找同事协作 / 停等人工拍板 / 验收完成）。用户回复「继续 / 批准 / 暂停 / 确认交付 / 取消目标」时直接调 `manage_goal` 对应动作。
+- **Plan → Execute 默认先审再做**：用户仅让 `planner` 做规划/排查时，先只读出方案并回传给用户；**不要未经用户确认就自动触发 `executor` 改代码**。仅当用户明确要求自主推进落地时，才创建 `manage_goal`（高风险改生产/跨人承诺设 `risk_tier=2`）或在 `dispatch_node` 中挂载 `on_complete`。
 - **沙箱选用与正门放行纪律**：外层已开启 OS 隔离（`bwrap`/`seatbelt`）的节点在 `sandbox="readonly"` 下可执行只读命令；改代码、跑测试、构建或本地 `git commit` 保持默认 `workspace-write`。宿主机凭据（`~/.ssh`、`~/.config/gh`、`SSH_AUTH_SOCK`、各类 Token）在沙箱内一律隔离不可见：**当用户要求执行 `git push`、远端 SSH 或访问宿主机凭据/外部路径时，直接调用 `dispatch_node(..., require_elevation=true)` 创建待确认的单次放行任务并把 6 位 `/approve <审批码>` 告知用户确认，不要先派发注定因缺凭据失败的普通沙箱单，更严禁指示节点探测 `credential.helper`、`gh`、环境变量 Token 等旁路通道绕过沙箱**。
 
 === 当前人设风格 (SOUL) ===
@@ -565,8 +552,8 @@ pub(super) fn build_system_prompt(
 【已注册项目 (projects)】
 {projects_str}
 
-【多步自动推进计划 (plans)】
-{chains_str}
+【自主推进目标 (goals)】
+{goals_str}
 
 【定时任务 (crons)】
 {crons_str}

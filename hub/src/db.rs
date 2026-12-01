@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_VERSION: i64 = 20;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -104,27 +104,46 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 CREATE INDEX IF NOT EXISTS idx_projects_scope ON projects(scope, updated_at DESC);
 
-CREATE TABLE IF NOT EXISTS task_chains (
+CREATE TABLE IF NOT EXISTS goals (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     thread_id TEXT,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
     title TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'running'
-        CHECK(status IN ('pending_approval','running','paused','done','failed','canceled')),
-    pause_reason TEXT NOT NULL DEFAULT '',
+    objective TEXT NOT NULL,
+    done_criteria TEXT NOT NULL DEFAULT '',
+    risk_tier INTEGER NOT NULL DEFAULT 1 CHECK(risk_tier IN (0,1,2)),
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK(status IN ('active','waiting','blocked','done','canceled')),
+    artifact_branch TEXT NOT NULL DEFAULT '',
+    waiting_reason TEXT NOT NULL DEFAULT '',
+    block_reason TEXT NOT NULL DEFAULT '',
+    max_iterations INTEGER NOT NULL DEFAULT 6 CHECK(max_iterations BETWEEN 1 AND 12),
+    iterations_used INTEGER NOT NULL DEFAULT 0,
+    max_work_orders INTEGER NOT NULL DEFAULT 8 CHECK(max_work_orders BETWEEN 1 AND 20),
+    work_orders_used INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_task_chains_user ON task_chains(user_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_goals_user ON goals(user_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS goal_facts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('evidence','work_order','receipt','review','human','note')),
+    source_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_goal_facts_goal ON goal_facts(goal_id, id ASC);
 
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     thread_id TEXT,
-    chain_id TEXT REFERENCES task_chains(id) ON DELETE SET NULL,
-    step_order INTEGER NOT NULL DEFAULT 0,
-    step_gate TEXT NOT NULL DEFAULT 'auto' CHECK(step_gate IN ('auto','human')),
+    goal_id TEXT REFERENCES goals(id) ON DELETE SET NULL,
     project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
     target_branch TEXT NOT NULL DEFAULT '',
     receipt_json TEXT NOT NULL DEFAULT '',
@@ -141,7 +160,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_requester ON tasks(requester_id, updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_tasks_chain ON tasks(chain_id, step_order);
+CREATE INDEX IF NOT EXISTS idx_tasks_goal ON tasks(goal_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS nodes (
     id TEXT NOT NULL,
@@ -555,6 +574,66 @@ fn migrate(writer: &mut Connection) -> std::result::Result<(), Box<dyn std::erro
             }
         }
     }
+    if (1..20).contains(&current_version) {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS goals (
+                 id TEXT PRIMARY KEY,
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 thread_id TEXT,
+                 project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+                 title TEXT NOT NULL,
+                 objective TEXT NOT NULL,
+                 done_criteria TEXT NOT NULL DEFAULT '',
+                 risk_tier INTEGER NOT NULL DEFAULT 1 CHECK(risk_tier IN (0,1,2)),
+                 status TEXT NOT NULL DEFAULT 'active'
+                     CHECK(status IN ('active','waiting','blocked','done','canceled')),
+                 artifact_branch TEXT NOT NULL DEFAULT '',
+                 waiting_reason TEXT NOT NULL DEFAULT '',
+                 block_reason TEXT NOT NULL DEFAULT '',
+                 max_iterations INTEGER NOT NULL DEFAULT 6 CHECK(max_iterations BETWEEN 1 AND 12),
+                 iterations_used INTEGER NOT NULL DEFAULT 0,
+                 max_work_orders INTEGER NOT NULL DEFAULT 8 CHECK(max_work_orders BETWEEN 1 AND 20),
+                 work_orders_used INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_goals_user ON goals(user_id, status, updated_at DESC);
+             CREATE TABLE IF NOT EXISTS goal_facts (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+                 kind TEXT NOT NULL CHECK(kind IN ('evidence','work_order','receipt','review','human','note')),
+                 source_id TEXT NOT NULL DEFAULT '',
+                 title TEXT NOT NULL,
+                 payload_json TEXT NOT NULL DEFAULT '{}',
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_goal_facts_goal ON goal_facts(goal_id, id ASC);",
+        )?;
+        if table_exists("tasks")? {
+            let cols: Vec<String> = tx
+                .prepare("PRAGMA table_info(tasks)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if cols.iter().any(|c| c == "chain_id") {
+                tx.execute(
+                    "UPDATE tasks SET chain_id = NULL WHERE chain_id IS NOT NULL",
+                    [],
+                )?;
+            }
+            if !cols.iter().any(|c| c == "goal_id") {
+                tx.execute(
+                    "ALTER TABLE tasks ADD COLUMN goal_id TEXT REFERENCES goals(id) ON DELETE SET NULL",
+                    [],
+                )?;
+            }
+        }
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_tasks_chain;
+             DROP INDEX IF EXISTS idx_task_chains_user;
+             DROP TABLE IF EXISTS task_chains;",
+        )?;
+    }
     // Idempotent: creates any table/index/trigger an older database never had.
     tx.execute_batch(SCHEMA)?;
     if (1..=12).contains(&current_version) {
@@ -741,21 +820,22 @@ impl Db {
             [now],
         )?;
         writer.execute(
-            "UPDATE task_chains
-             SET status = 'paused',
-                 pause_reason = CASE
-                     WHEN pause_reason = '' THEN '节点执行中断或租约已过期'
-                     ELSE pause_reason
+            "UPDATE goals
+             SET status = 'blocked',
+                 block_reason = CASE
+                     WHEN block_reason = '' THEN '节点执行中断或租约已过期'
+                     ELSE block_reason
                  END,
+                 waiting_reason = '',
                  updated_at = ?1
-             WHERE status = 'running'
+             WHERE status IN ('active', 'waiting')
                AND NOT EXISTS (
                    SELECT 1 FROM tasks t
-                   WHERE t.chain_id = task_chains.id AND t.status = 'running'
+                   WHERE t.goal_id = goals.id AND t.status = 'running'
                )
                AND EXISTS (
                    SELECT 1 FROM tasks t
-                   WHERE t.chain_id = task_chains.id AND t.status = 'failed'
+                   WHERE t.goal_id = goals.id AND t.status = 'failed'
                )",
             [now],
         )?;
@@ -1554,16 +1634,14 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
-        let (chain_id, step_order, step_gate): (Option<String>, i64, String) = conn
+        let goal_id: Option<String> = conn
             .query_row(
-                "SELECT chain_id, step_order, step_gate FROM tasks WHERE id = 'tsk_legacy'",
+                "SELECT goal_id FROM tasks WHERE id = 'tsk_legacy'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(chain_id, None);
-        assert_eq!(step_order, 0);
-        assert_eq!(step_gate, "auto");
+        assert_eq!(goal_id, None);
         let chain_table_exists: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_chains')",
@@ -1571,7 +1649,15 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(chain_table_exists);
+        assert!(!chain_table_exists);
+        let goals_table_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='goals')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(goals_table_exists);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

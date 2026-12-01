@@ -68,11 +68,27 @@ pub(super) struct ToolCall {
     #[serde(default)]
     pub(super) peer: Option<String>,
     #[serde(default)]
-    pub(super) chain_id: Option<String>,
+    pub(super) goal_id: Option<String>,
+    #[serde(default)]
+    pub(super) objective: Option<String>,
+    #[serde(default)]
+    pub(super) done_criteria: Option<String>,
+    #[serde(default)]
+    pub(super) risk_tier: Option<i64>,
+    #[serde(default)]
+    pub(super) max_iterations: Option<i64>,
+    #[serde(default)]
+    pub(super) max_work_orders: Option<i64>,
     #[serde(default)]
     pub(super) auto_start: Option<bool>,
     #[serde(default)]
-    pub(super) steps: Option<Vec<crate::chains::CreateChainStepInput>>,
+    pub(super) fact_kind: Option<String>,
+    #[serde(default)]
+    pub(super) summary: Option<String>,
+    #[serde(default)]
+    pub(super) reason: Option<String>,
+    #[serde(default)]
+    pub(super) note: Option<String>,
     #[serde(default)]
     pub(super) project: Option<String>,
     #[serde(default)]
@@ -142,8 +158,8 @@ pub(super) fn default_reply_for_tools(tools: &[ToolCall]) -> String {
     if tools.iter().any(|t| t.tool == "manage_project") {
         return "已更新项目配置。".into();
     }
-    if tools.iter().any(|t| t.tool == "manage_plan") {
-        return "已更新多步推进计划。".into();
+    if tools.iter().any(|t| t.tool == "manage_goal") {
+        return "已更新自主推进目标。".into();
     }
     if tools.iter().any(|t| t.tool == "dispatch_node") {
         return "已派发给执行节点处理，完成后我会把结果发回来。".into();

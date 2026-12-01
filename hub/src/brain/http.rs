@@ -34,7 +34,7 @@ pub async fn bootstrap(State(hub): State<Hub>, AuthUser(user): AuthUser) -> Resu
             let threads = list_threads_sync(conn, &uid)?;
             let node_list = nodes::list_nodes_sync(conn, &uid)?;
             let projects = crate::projects::list_projects_sync(conn, &uid)?;
-            let chains = crate::chains::list_chains_sync(conn, &uid, 20)?;
+            let goals = crate::goals::list_goals_sync(conn, &uid, 20)?;
             let permissions = automation::read_permissions_sync(conn, &uid)?;
             let rules = automation::list_rules_sync(conn, &uid)?;
             let crons = automation::list_crons_sync(conn, &uid)?;
@@ -70,7 +70,7 @@ pub async fn bootstrap(State(hub): State<Hub>, AuthUser(user): AuthUser) -> Resu
                 "SELECT t.id, t.requester_id, t.owner_id, t.thread_id, t.title, t.instruction, t.status,
                         t.result, t.blocked_reason, t.revision, t.updated_at,
                         j.node_id, j.status, j.stage, j.log_tail, j.role, j.agent, j.model, j.sandbox,
-                        ou.display_name, t.chain_id, t.step_order, t.step_gate,
+                        ou.display_name, t.goal_id,
                         t.project_id, t.target_branch, t.receipt_json
                  FROM tasks t
                  LEFT JOIN node_jobs j ON j.task_id = t.id
@@ -80,7 +80,7 @@ pub async fn bootstrap(State(hub): State<Hub>, AuthUser(user): AuthUser) -> Resu
             )?;
             let tasks: Vec<Value> = task_stmt
                 .query_map([&uid], |r| {
-                    let raw_receipt: String = r.get(25)?;
+                    let raw_receipt: String = r.get(23)?;
                     let receipt_val = crate::receipt::parse_receipt_json(&raw_receipt)
                         .and_then(|rec| serde_json::to_value(rec).ok())
                         .unwrap_or(Value::Null);
@@ -105,11 +105,9 @@ pub async fn bootstrap(State(hub): State<Hub>, AuthUser(user): AuthUser) -> Resu
                         "model": r.get::<_, Option<String>>(17)?,
                         "sandbox": r.get::<_, Option<String>>(18)?,
                         "owner_name": r.get::<_, Option<String>>(19)?,
-                        "chain_id": r.get::<_, Option<String>>(20)?,
-                        "step_order": r.get::<_, i64>(21)?,
-                        "step_gate": r.get::<_, String>(22)?,
-                        "project_id": r.get::<_, Option<String>>(23)?,
-                        "target_branch": r.get::<_, String>(24)?,
+                        "goal_id": r.get::<_, Option<String>>(20)?,
+                        "project_id": r.get::<_, Option<String>>(21)?,
+                        "target_branch": r.get::<_, String>(22)?,
                         "receipt": receipt_val,
                     }))
                 })?
@@ -273,7 +271,7 @@ pub async fn bootstrap(State(hub): State<Hub>, AuthUser(user): AuthUser) -> Resu
                 "has_more_messages": has_more_messages,
                 "tasks": tasks,
                 "projects": projects,
-                "chains": chains,
+                "goals": goals,
                 "nodes": node_list,
                 "permissions": permissions,
                 "rules": rules,

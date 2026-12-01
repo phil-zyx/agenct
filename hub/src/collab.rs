@@ -395,7 +395,7 @@ fn elevate_task_in_tx(
         "UPDATE elevate_approvals SET used_at = ?2 WHERE task_id = ?1 AND used_at IS NULL",
         params![tid, now],
     )?;
-    let _ = crate::chains::resume_chain_if_paused_for_task_in_tx(tx, uid, tid, now)?;
+    let _ = crate::goals::mark_goal_waiting_for_task_in_tx(tx, uid, tid, now)?;
     record_audit(
         tx,
         uid,
@@ -604,7 +604,7 @@ pub async fn task_action(
         "cancel" => nodes::cancel_task(&hub, &user, &task_id).await,
         "assign_node" => {
             let wanted_node = input.node_id.clone();
-            let (node_id, resumed_chain) = hub
+            let (node_id, resumed_goal) = hub
                 .db
                 .write(move |conn| {
                     let tx = conn.transaction()?;
@@ -701,18 +701,18 @@ pub async fn task_action(
                             now
                         ],
                     )?;
-                    let resumed_chain =
-                        crate::chains::resume_chain_if_paused_for_task_in_tx(&tx, &uid, &tid, now)?;
+                    let resumed_goal =
+                        crate::goals::mark_goal_waiting_for_task_in_tx(&tx, &uid, &tid, now)?;
                     tx.commit()?;
-                    Ok((resolved.node.id, resumed_chain))
+                    Ok((resolved.node.id, resumed_goal))
                 })
                 .await?;
             hub.node_waiters.notify(&user.id, &node_id);
-            if let Some(ref cid) = resumed_chain {
+            if let Some(ref gid) = resumed_goal {
                 hub.events.emit(
                     user.id.clone(),
-                    "chain",
-                    json!({"chain_id": cid, "status": "running", "action": "resumed_by_task"}),
+                    "goal",
+                    json!({"goal_id": gid, "status": "waiting", "action": "resumed_by_task"}),
                 );
             }
             hub.events.emit(

@@ -109,7 +109,7 @@ pub(super) async fn agent_loop(
         &snap.threads,
         &snap.nodes,
         &snap.projects,
-        &snap.chains,
+        &snap.goals,
         &snap.crons,
         &snap.rules,
         &snap.contacts,
@@ -203,7 +203,7 @@ pub(super) async fn agent_loop(
         let empty_reply = final_reply.trim().is_empty();
         last_tools = parsed_calls;
 
-        if !needs_followup && !empty_reply {
+        if !needs_followup && (!empty_reply || !mode.interactive) {
             unresolved.clear();
             break;
         }

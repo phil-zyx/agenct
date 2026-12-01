@@ -106,16 +106,22 @@ export function createActionDeckController({
     const tasks = (state.tasks || []).filter(
       (t) => t.owner_id === uid && (!getActiveThread() || t.thread_id === getActiveThread().id),
     );
-    const taskById = new Map((state.tasks || []).map((t) => [t.id, t]));
+    const tasksByGoal = new Map();
+    for (const t of state.tasks || []) {
+      if (t.goal_id) {
+        if (!tasksByGoal.has(t.goal_id)) tasksByGoal.set(t.goal_id, []);
+        tasksByGoal.get(t.goal_id).push(t);
+      }
+    }
     const activeThreadId = getActiveThread()?.id || null;
-    const activeChains = (state.chains || []).filter(
-      (c) => (c.status === 'running' || c.status === 'paused' || c.status === 'pending_approval')
-        && (!activeThreadId || c.thread_id === activeThreadId),
+    const activeGoals = (state.goals || []).filter(
+      (g) => (g.status === 'active' || g.status === 'waiting' || g.status === 'blocked')
+        && (!activeThreadId || g.thread_id === activeThreadId),
     );
 
     const actionable = [];
-    for (const ch of activeChains.slice(0, 2)) {
-      actionable.push({ kind: 'chain', chain: ch });
+    for (const g of activeGoals.slice(0, 2)) {
+      actionable.push({ kind: 'goal', goal: g });
     }
     for (const t of tasks) {
       const isElevPending = t.requester_id === uid && t.status === 'pending' && t.sandbox === 'elevated';
@@ -135,40 +141,38 @@ export function createActionDeckController({
       return;
     }
 
-    const CHAIN_STEP_ICON = { done: '✓', running: '●', failed: '✕', canceled: '⏭', pending: '○' };
+    const FACT_ICON = { receipt: '✓', evidence: '◈', work_order: '▶', review: '◎', human: '★', note: '·' };
+    const FK_MAP = {
+      env: '环境故障',
+      auth: '认证失效',
+      sandbox: '沙箱受阻',
+      code_verify: '代码门禁失败',
+      merge_conflict: '基线冲突',
+      timeout: '执行超时',
+      stuck: '死循环',
+    };
 
     actionDeckEl.innerHTML = actionable
-      .map(({ kind, task: t, chain: ch }) => {
-        if (kind === 'chain') {
-          const steps = ch.steps || [];
-          const hasFailed = steps.some((s) => s.status === 'failed');
-          const curStep = steps.find((s) => s.status === 'running')
-            || steps.find((s) => s.status === 'failed')
-            || steps.find((s) => s.status === 'pending')
-            || steps[steps.length - 1];
-          const liveTask = curStep ? taskById.get(curStep.task_id) : null;
-          const liveReceipt = liveTask?.receipt && typeof liveTask.receipt === 'object' ? liveTask.receipt : null;
+      .map(({ kind, task: t, goal: g }) => {
+        if (kind === 'goal') {
+          const gTasks = tasksByGoal.get(g.id) || [];
+          const liveTask = gTasks.find((x) => x.status === 'running') || gTasks[0] || null;
+          const latestReceiptFact = [...(g.facts || [])].reverse().find((f) => f.kind === 'receipt');
+          const liveReceipt = (latestReceiptFact?.payload && typeof latestReceiptFact.payload === 'object')
+            ? latestReceiptFact.payload
+            : (liveTask?.receipt && typeof liveTask.receipt === 'object' ? liveTask.receipt : null);
           const receiptBits = [];
           if (liveReceipt) {
             if (liveReceipt.outcome !== 'ok' && liveReceipt.failure_kind && liveReceipt.failure_kind !== 'none') {
-              const fkMap = {
-                env: '环境故障',
-                auth: '认证失效',
-                sandbox: '沙箱受阻',
-                code_verify: '代码门禁失败',
-                merge_conflict: '基线冲突',
-                timeout: '执行超时',
-                stuck: '死循环',
-              };
-              receiptBits.push(`<span class="receipt-chip is-fail">${esc(fkMap[liveReceipt.failure_kind] || liveReceipt.failure_kind)}</span>`);
+              receiptBits.push(`<span class="receipt-chip is-fail">${esc(FK_MAP[liveReceipt.failure_kind] || liveReceipt.failure_kind)}</span>`);
             }
             if (liveReceipt.branch_kept && liveReceipt.branch) {
               receiptBits.push(`<span class="receipt-chip is-warn">已保留分支 ${esc(liveReceipt.branch)}</span>`);
             }
-            for (const g of (liveReceipt.gates || []).slice(0, 6)) {
-              const cls = g.status === 'pass' ? 'is-ok' : g.status === 'skip' ? 'is-skip' : 'is-fail';
-              const ic = g.status === 'pass' ? '✓' : g.status === 'skip' ? '⏭' : '✕';
-              receiptBits.push(`<span class="receipt-chip ${cls}"${g.error ? ` title="${esc(g.error)}"` : ''}>${ic} ${esc(g.name)}</span>`);
+            for (const gate of (liveReceipt.gates || []).slice(0, 6)) {
+              const cls = gate.status === 'pass' ? 'is-ok' : gate.status === 'skip' ? 'is-skip' : 'is-fail';
+              const ic = gate.status === 'pass' ? '✓' : gate.status === 'skip' ? '⏭' : '✕';
+              receiptBits.push(`<span class="receipt-chip ${cls}"${gate.error ? ` title="${esc(gate.error)}"` : ''}>${ic} ${esc(gate.name)}</span>`);
             }
           }
           const receiptRowHtml = receiptBits.length ? `<div class="receipt-strip">${receiptBits.join('')}</div>` : '';
@@ -179,56 +183,67 @@ export function createActionDeckController({
           const lastTail = tailLines.length ? tailLines[tailLines.length - 1] : '';
           const liveStage = String(liveTask?.stage || '').trim();
           const liveBits = [];
-          if (curStep?.role) liveBits.push(curStep.role);
-          if (liveStage && liveStage !== '等待前序步骤') liveBits.push(liveStage);
+          if (liveTask?.role) liveBits.push(liveTask.role);
+          if (liveStage) liveBits.push(liveStage);
           if (lastTail) liveBits.push(lastTail);
-          const liveLine = ch.status === 'running'
-            ? (liveBits.join(' · ') || `正在执行第 ${ch.current_step}/${ch.total_steps} 步…`)
-            : '';
-          const pct = ch.total_steps > 0 ? Math.round((ch.completed_steps / ch.total_steps) * 100) : 0;
-          let badgeText = `推进中 ${ch.current_step}/${ch.total_steps}`;
+          const liveLine = liveTask?.status === 'running'
+            ? (liveBits.join(' · ') || `正在执行：${liveTask.title}`)
+            : (g.status === 'active' ? '大脑正在基于结构化事实决策下一步…' : '');
+
+          let badgeText = `推进中 ${g.iterations_used}/${g.max_iterations}`;
+          let badgeCls = '';
           let cardCls = 'is-info';
-          if (ch.status === 'pending_approval') {
-            badgeText = '待确认启动';
+          if (g.status === 'blocked') {
+            badgeText = '受阻熔断';
+            badgeCls = 'danger';
             cardCls = 'is-warn';
-          } else if (ch.status === 'paused') {
-            badgeText = hasFailed ? `第 ${ch.current_step} 步失败` : `等待确认 · ${ch.completed_steps}/${ch.total_steps}`;
-            cardCls = 'is-warn';
+          } else if (g.status === 'waiting') {
+            badgeText = liveTask?.status === 'running' ? `节点执行中 · 工单 ${g.work_orders_used}/${g.max_work_orders}` : '等待确认';
+            badgeCls = 'warn';
+            cardCls = liveTask?.status === 'running' ? 'is-info' : 'is-warn';
           }
-          const pillsHtml = steps
-            .map((s) => {
-              const ic = CHAIN_STEP_ICON[s.status] || '○';
-              const gateTag = s.gate === 'human' && s.status === 'pending' ? '·确认' : '';
-              return `<span class="deck-chain-pill is-${esc(s.status)}" title="${esc(s.title)}">${ic} ${esc(s.step_order)}.${esc(s.title.slice(0, 14))}${gateTag}</span>`;
-            })
-            .join('');
+          const reasonText = g.status === 'blocked' ? g.block_reason : (g.status === 'waiting' && liveTask?.status !== 'running' ? g.waiting_reason : '');
+          const pills = [
+            `<span class="deck-goal-pill">Tier ${esc(String(g.risk_tier ?? 1))}</span>`,
+            `<span class="deck-goal-pill">轮次 ${esc(String(g.iterations_used || 0))}/${esc(String(g.max_iterations || 0))}</span>`,
+            `<span class="deck-goal-pill">工单 ${esc(String(g.work_orders_used || 0))}/${esc(String(g.max_work_orders || 0))}</span>`,
+          ];
+          if (g.artifact_branch) {
+            pills.push(`<span class="deck-goal-pill is-branch">${esc(g.artifact_branch)}</span>`);
+          }
+          for (const f of (g.facts || []).slice(-3)) {
+            const ic = FACT_ICON[f.kind] || '·';
+            pills.push(`<span class="deck-goal-pill is-${esc(f.kind)}" title="${esc(f.title)}">${ic} ${esc(f.title.slice(0, 16))}</span>`);
+          }
+          const needsHumanInput = (g.status === 'blocked') || (g.status === 'waiting' && liveTask?.status !== 'running');
+          const noteRowHtml = needsHumanInput
+            ? `<div class="decision-deliver-row"><input type="text" class="decision-deliver-input" data-deck-goal-note="${esc(g.id)}" placeholder="可选：补充指示或验收备注…"></div>`
+            : '';
           const btns = [];
-          if (ch.status === 'pending_approval') {
-            btns.push(`<button type="button" class="sm primary" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="approve">批准并启动</button>`);
-            btns.push(`<button type="button" class="sm danger" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="cancel">取消计划</button>`);
-          } else if (ch.status === 'paused') {
-            if (hasFailed) {
-              btns.push(`<button type="button" class="sm primary" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="retry_step">重试本步</button>`);
-            } else {
-              btns.push(`<button type="button" class="sm primary" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="resume">继续下一步</button>`);
+          if (g.status === 'waiting' && liveTask?.status !== 'running') {
+            btns.push(`<button type="button" class="sm primary" data-deck-goal="${esc(g.id)}" data-deck-goal-act="approve">批准继续</button>`);
+            if ((g.facts || []).length > 0) {
+              btns.push(`<button type="button" class="sm" data-deck-goal="${esc(g.id)}" data-deck-goal-act="complete">确认交付</button>`);
             }
-            btns.push(`<button type="button" class="sm" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="skip_step">跳过本步</button>`);
-            btns.push(`<button type="button" class="sm danger" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="cancel">取消计划</button>`);
-          } else if (ch.status === 'running') {
-            btns.push(`<button type="button" class="sm" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="pause">暂停推进</button>`);
-            btns.push(`<button type="button" class="sm danger" data-deck-chain="${esc(ch.id)}" data-deck-chain-act="cancel">取消计划</button>`);
+            btns.push(`<button type="button" class="sm danger" data-deck-goal="${esc(g.id)}" data-deck-goal-act="cancel">取消目标</button>`);
+          } else if (g.status === 'blocked') {
+            btns.push(`<button type="button" class="sm primary" data-deck-goal="${esc(g.id)}" data-deck-goal-act="resume">恢复推进</button>`);
+            btns.push(`<button type="button" class="sm danger" data-deck-goal="${esc(g.id)}" data-deck-goal-act="cancel">取消目标</button>`);
+          } else {
+            btns.push(`<button type="button" class="sm" data-deck-goal="${esc(g.id)}" data-deck-goal-act="pause">暂停推进</button>`);
+            btns.push(`<button type="button" class="sm danger" data-deck-goal="${esc(g.id)}" data-deck-goal-act="cancel">取消目标</button>`);
           }
           return `
-            <div class="decision-card ${cardCls} deck-chain-card" data-decision-id="${esc(ch.id)}">
+            <div class="decision-card ${cardCls} deck-goal-card" data-decision-id="${esc(g.id)}">
               <div class="decision-head">
-                <span class="decision-title"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-tasks"/></svg><span>${esc(ch.title)}</span></span>
-                <span class="badge ${ch.status === 'running' ? '' : 'warn'}">${esc(badgeText)}</span>
+                <span class="decision-title"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#ic-tasks"/></svg><span>${esc(g.title)}</span></span>
+                <span class="badge ${badgeCls}">${esc(badgeText)}</span>
               </div>
-              <div class="chain-bar" aria-hidden="true"><span style="width:${pct}%"></span></div>
-              ${ch.pause_reason && ch.status !== 'running' ? `<div class="decision-sub">${esc(ch.pause_reason)}</div>` : ''}
+              ${reasonText ? `<div class="decision-sub">${esc(reasonText)}</div>` : ''}
               ${receiptRowHtml}
-              ${liveLine ? `<div class="deck-chain-live">${esc(liveLine.slice(0, 140))}</div>` : ''}
-              <div class="deck-chain-pills">${pillsHtml}</div>
+              ${liveLine ? `<div class="deck-goal-live">${esc(liveLine.slice(0, 140))}</div>` : ''}
+              <div class="deck-goal-pills">${pills.join('')}</div>
+              ${noteRowHtml}
               ${btns.length ? `<div class="row mt-6">${btns.join('')}</div>` : ''}
             </div>`;
         }
@@ -271,27 +286,28 @@ export function createActionDeckController({
       .join('');
     actionDeckEl.classList.remove('hide');
 
-    actionDeckEl.querySelectorAll('[data-deck-chain-act]').forEach((b) => {
+    actionDeckEl.querySelectorAll('[data-deck-goal-act]').forEach((b) => {
       b.onclick = async () => {
-        const cid = b.dataset.deckChain;
-        const action = b.dataset.deckChainAct;
-        if (!cid || !action) return;
+        const gid = b.dataset.deckGoal;
+        const action = b.dataset.deckGoalAct;
+        if (!gid || !action) return;
+        const noteInput = actionDeckEl.querySelector(`[data-deck-goal-note="${CSS.escape(gid)}"]`);
+        const note = noteInput?.value?.trim() || undefined;
         playTap();
         b.disabled = true;
         try {
-          await api(`/api/chains/${encodeURIComponent(cid)}/action`, {
+          await api(`/api/goals/${encodeURIComponent(gid)}/action`, {
             method: 'POST',
-            body: { action },
+            body: note ? { action, note } : { action },
           });
           const labels = {
-            approve: '计划已批准并启动',
-            resume: '已继续推进下一步',
-            pause: '计划已暂停',
-            retry_step: '已重新派发失败步骤',
-            skip_step: '已跳过当前步骤',
-            cancel: '计划已取消',
+            approve: '已批准目标继续推进',
+            resume: '已恢复目标推进',
+            pause: '目标已暂停',
+            complete: '已确认交付完成',
+            cancel: '目标已取消',
           };
-          showToast(labels[action] || '计划已更新');
+          showToast(labels[action] || '目标已更新');
           await onRefresh();
         } catch (err) {
           b.disabled = false;

@@ -17,7 +17,7 @@ const state = {
   has_more_messages: false,
   tasks: [],
   projects: [],
-  chains: [],
+  goals: [],
   nodes: [],
   permissions: {},
   rules: [],
@@ -177,12 +177,13 @@ async function refresh() {
     const myUid = state.user?.id;
     const activeTasks = (state.tasks || []).filter(
       (t) => (!myUid || t.owner_id === myUid)
-        && (t.status === 'running' || (t.status === 'pending' && !t.chain_id)),
+        && !t.goal_id
+        && (t.status === 'running' || t.status === 'pending'),
     ).length;
-    const waitingChains = (state.chains || []).filter(
-      (c) => c.status === 'paused' || c.status === 'pending_approval',
+    const openGoals = (state.goals || []).filter(
+      (g) => g.status === 'active' || g.status === 'waiting' || g.status === 'blocked',
     ).length;
-    const badgeTotal = activeTasks + waitingChains;
+    const badgeTotal = activeTasks + openGoals;
     railBadge.textContent = badgeTotal > 0 ? String(badgeTotal) : '';
     avatarUI.setAvatar(state.profile?.avatar_id);
     chatUI.syncTasks(state.tasks || [], taskVersion);

@@ -25,7 +25,9 @@ pub use roles::{
     normalize_role_name, save_role, AgentRole,
 };
 pub use threads::{archive_stale_threads, list_active_threads_sync, list_threads_sync, ThreadView};
-pub use turn::{run_headless, run_turn, start_turn, AgentOutput, StartTurnResult};
+pub use turn::{
+    run_headless, run_headless_with_thread, run_turn, start_turn, AgentOutput, StartTurnResult,
+};
 
 use profile::{update_profile_service, ProfilePatch};
 use turn::TurnContext;

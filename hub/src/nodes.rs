@@ -558,6 +558,7 @@ pub fn pick_node_sync(
 #[derive(Default)]
 pub struct EnqueueOptions<'a> {
     pub thread_id: Option<&'a str>,
+    pub goal_id: Option<&'a str>,
     pub project_id: Option<&'a str>,
     pub target_branch: &'a str,
     pub on_complete: &'a str,
@@ -591,10 +592,11 @@ pub fn create_task_and_enqueue_sync(
     )
 }
 
-/// Creates a task with explicit thread & callback options and queues a node job atomically.
+/// Inserts a task + queued node_job inside an existing transaction with a caller-chosen `task_id`.
 #[allow(clippy::too_many_arguments)]
-pub fn create_task_and_enqueue_with_options_sync(
-    conn: &mut Connection,
+pub fn create_task_and_enqueue_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: &str,
     requester_id: &str,
     owner_id: &str,
     node_id: &str,
@@ -602,9 +604,8 @@ pub fn create_task_and_enqueue_with_options_sync(
     instruction: &str,
     authorization: &str,
     opts: EnqueueOptions<'_>,
-) -> Result<(String, i64)> {
-    let now = now_unix();
-    let task_id = format!("tsk_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    now: i64,
+) -> Result<i64> {
     let clean_title = truncate_bytes(title.trim(), 160);
     let clean_instr = truncate_bytes(instruction.trim(), 8000);
     let clean_cb = truncate_bytes(opts.on_complete.trim(), 1000);
@@ -614,15 +615,15 @@ pub fn create_task_and_enqueue_with_options_sync(
     let clean_effort = truncate_bytes(opts.effort.trim(), 16);
     let clean_sandbox = truncate_bytes(opts.sandbox.trim(), 24);
     let clean_branch = truncate_bytes(opts.target_branch.trim(), 120);
-    let tx = conn.transaction()?;
     tx.execute(
-        "INSERT INTO tasks(id, requester_id, owner_id, thread_id, project_id, target_branch, title, instruction, status, revision, on_complete, callback_depth, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'running', 1, ?9, ?10, ?11, ?11)",
+        "INSERT INTO tasks(id, requester_id, owner_id, thread_id, goal_id, project_id, target_branch, title, instruction, status, revision, on_complete, callback_depth, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'running', 1, ?10, ?11, ?12, ?12)",
         params![
             task_id,
             requester_id,
             owner_id,
             opts.thread_id,
+            opts.goal_id,
             opts.project_id,
             clean_branch,
             clean_title,
@@ -648,8 +649,38 @@ pub fn create_task_and_enqueue_with_options_sync(
             now
         ],
     )?;
+    Ok(1)
+}
+
+/// Creates a task with explicit thread & callback options and queues a node job atomically.
+#[allow(clippy::too_many_arguments)]
+pub fn create_task_and_enqueue_with_options_sync(
+    conn: &mut Connection,
+    requester_id: &str,
+    owner_id: &str,
+    node_id: &str,
+    title: &str,
+    instruction: &str,
+    authorization: &str,
+    opts: EnqueueOptions<'_>,
+) -> Result<(String, i64)> {
+    let now = now_unix();
+    let task_id = format!("tsk_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let tx = conn.transaction()?;
+    let rev = create_task_and_enqueue_in_tx(
+        &tx,
+        &task_id,
+        requester_id,
+        owner_id,
+        node_id,
+        title,
+        instruction,
+        authorization,
+        opts,
+        now,
+    )?;
     tx.commit()?;
-    Ok((task_id, 1))
+    Ok((task_id, rev))
 }
 
 /// Creates a `pending` (non-executable) task staged for one-shot `elevated` execution and issues
@@ -681,13 +712,14 @@ pub fn create_pending_elevated_task_sync(
 
     let tx = conn.transaction()?;
     tx.execute(
-        "INSERT INTO tasks(id, requester_id, owner_id, thread_id, project_id, target_branch, title, instruction, status, revision, on_complete, callback_depth, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0, ?9, ?10, ?11, ?11)",
+        "INSERT INTO tasks(id, requester_id, owner_id, thread_id, goal_id, project_id, target_branch, title, instruction, status, revision, on_complete, callback_depth, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', 0, ?10, ?11, ?12, ?12)",
         params![
             task_id,
             requester_id,
             owner_id,
             opts.thread_id,
+            opts.goal_id,
             opts.project_id,
             clean_branch,
             clean_title,
@@ -1017,19 +1049,20 @@ pub(crate) fn fail_orphaned_running_tasks_sync(
             params![user_id, reason, now],
         )?;
         conn.execute(
-            "UPDATE task_chains
-             SET status = 'paused',
-                 pause_reason = ?2,
+            "UPDATE goals
+             SET status = 'blocked',
+                 block_reason = ?2,
+                 waiting_reason = '',
                  updated_at = ?3
-             WHERE status = 'running'
+             WHERE status IN ('active', 'waiting')
                AND (?1 IS NULL OR user_id = ?1)
                AND NOT EXISTS (
                    SELECT 1 FROM tasks t
-                   WHERE t.chain_id = task_chains.id AND t.status = 'running'
+                   WHERE t.goal_id = goals.id AND t.status = 'running'
                )
                AND EXISTS (
                    SELECT 1 FROM tasks t
-                   WHERE t.chain_id = task_chains.id AND t.status = 'failed'
+                   WHERE t.goal_id = goals.id AND t.status = 'failed'
                )",
             params![user_id, truncate_bytes(reason, 240), now],
         )?;
@@ -1876,6 +1909,7 @@ pub async fn submit_result(
     let blocked_db = blocked_reason.clone();
     let parsed_receipt =
         crate::receipt::normalize_receipt(input.receipt.as_ref(), final_status, &blocked_reason);
+    let parsed_receipt_db = parsed_receipt.clone();
     let receipt_json_db = parsed_receipt
         .as_ref()
         .map(crate::receipt::serialize_receipt)
@@ -1902,7 +1936,7 @@ pub async fn submit_result(
         cb_depth,
         will_callback,
         approval_footer,
-        chain_transition,
+        goal_transition,
     ) = hub
         .db
         .write(move |conn| {
@@ -2054,17 +2088,19 @@ pub async fn submit_result(
                  WHERE id = ?1",
                 params![tid, final_status, content_db, now, blocked_db, receipt_json_db],
             )?;
-            let chain_transition = crate::chains::on_task_finished_in_tx(
+            let goal_transition = crate::goals::on_task_finished_in_tx(
                 &tx,
                 &uid,
                 &tid,
+                &title,
                 final_status,
+                parsed_receipt_db.as_ref(),
                 &content_db,
                 now,
             )?;
             let suppress_intermediate_chat = matches!(
-                chain_transition,
-                Some(crate::chains::ChainTransition::Advanced { .. })
+                goal_transition,
+                Some(crate::goals::GoalTaskTransition::WakeActive { .. })
             );
             let mut approval_footer = approval_footer;
             if let Some(ref rf) = receipt_footer_opt {
@@ -2073,43 +2109,21 @@ pub async fn submit_result(
                     None => rf.clone(),
                 });
             }
-            match &chain_transition {
-                Some(crate::chains::ChainTransition::PausedAtGate {
-                    chain_title,
-                    finished_step,
-                    next_step,
-                    next_title,
-                    ..
-                }) => {
-                    let note = format!(
-                        "> 计划「{chain_title}」第 {finished_step} 步已完成，已在第 {next_step} 步「{next_title}」前暂停等待确认。回复「继续」或在右侧抽屉点击「继续下一步」。"
-                    );
-                    approval_footer = Some(match approval_footer {
-                        Some(existing) => format!("{existing}\n\n{note}"),
-                        None => note,
-                    });
-                }
-                Some(crate::chains::ChainTransition::FailedPaused {
-                    chain_title,
-                    step_order,
-                    ..
-                }) => {
-                    let note = format!(
-                        "> 计划「{chain_title}」已在第 {step_order} 步暂停，可在右侧抽屉点击「重试本步」「跳过」或「取消计划」。"
-                    );
-                    approval_footer = Some(match approval_footer {
-                        Some(existing) => format!("{existing}\n\n{note}"),
-                        None => note,
-                    });
-                }
-                _ => {}
+            if let Some(crate::goals::GoalTaskTransition::Blocked {
+                ref goal_title,
+                ref block_reason,
+                ..
+            }) = goal_transition
+            {
+                let note = format!(
+                    "> 目标「{goal_title}」已受阻熔断（{block_reason}），可在右侧抽屉查看客观回执并决定恢复或取消。"
+                );
+                approval_footer = Some(match approval_footer {
+                    Some(existing) => format!("{existing}\n\n{note}"),
+                    None => note,
+                });
             }
-            let is_chain_completed = matches!(
-                chain_transition,
-                Some(crate::chains::ChainTransition::Completed { .. })
-            );
             let will_callback = !suppress_intermediate_chat
-                && !is_chain_completed
                 && cb_depth < crate::brain::MAX_CALLBACK_DEPTH
                 && (!on_complete.trim().is_empty() || crate::brain::should_auto_digest(&content_db));
             // Post raw result to chat immediately only when there is no automatic callback;
@@ -2130,19 +2144,7 @@ pub async fn submit_result(
             } else {
                 format!("{node_name_db} ({})", label_parts.join(" / "))
             };
-            if let Some(crate::chains::ChainTransition::Completed {
-                ref chain_title,
-                ref summary,
-                ..
-            }) = chain_transition
-            {
-                let msg_body = format!("**[计划完成 · {chain_title}]**\n\n{summary}");
-                tx.execute(
-                    "INSERT INTO messages(user_id, thread_id, role, content, status, created_at)
-                     VALUES (?1, ?2, 'assistant', ?3, 'complete', ?4)",
-                    params![uid, task_thread_id, truncate_bytes(&msg_body, 16_000), now],
-                )?;
-            } else if !will_callback && !suppress_intermediate_chat {
+            if !will_callback && !suppress_intermediate_chat {
                 let mut msg_body = format!("**[节点 {node_label} · {title}]**\n\n{content_db}");
                 if let Some(ref footer) = approval_footer {
                     msg_body.push_str("\n\n");
@@ -2224,7 +2226,7 @@ pub async fn submit_result(
                 cb_depth,
                 will_callback,
                 approval_footer,
-                chain_transition,
+                goal_transition,
             ))
         })
         .await?;
@@ -2245,75 +2247,32 @@ pub async fn submit_result(
         }
         hub.events.emit(user_id.clone(), "task", task_event);
         let mut suppress_im = false;
-        let mut chain_im_override: Option<(String, String)> = None;
-        if let Some(ref tr) = chain_transition {
+        let mut goal_im_override: Option<(String, String)> = None;
+        if let Some(ref tr) = goal_transition {
             match tr {
-                crate::chains::ChainTransition::Advanced {
-                    chain_id,
-                    next_task_id,
-                    next_node_id,
-                    next_step_order,
-                    total_steps,
-                    ..
-                } => {
+                crate::goals::GoalTaskTransition::WakeActive { goal_id, .. } => {
                     suppress_im = true;
-                    if !next_node_id.is_empty() {
-                        hub.node_waiters.notify(&user_id, next_node_id);
-                    }
                     hub.events.emit(
                         user_id.clone(),
-                        "task",
-                        json!({"task_id": next_task_id, "chain_id": chain_id, "status": "running"}),
+                        "goal",
+                        json!({"goal_id": goal_id, "status": "active", "action": "wakeup"}),
                     );
-                    hub.events.emit(
-                        user_id.clone(),
-                        "chain",
-                        json!({
-                            "chain_id": chain_id,
-                            "status": "running",
-                            "step": next_step_order,
-                            "total_steps": total_steps,
-                        }),
-                    );
+                    crate::goals::spawn_goal_driver(hub.clone(), user_id.clone(), goal_id.clone());
                 }
-                crate::chains::ChainTransition::PausedAtGate {
-                    chain_id,
-                    chain_title,
-                    pause_reason,
-                    ..
+                crate::goals::GoalTaskTransition::Blocked {
+                    goal_id,
+                    goal_title,
+                    block_reason,
                 } => {
                     hub.events.emit(
                         user_id.clone(),
-                        "chain",
-                        json!({"chain_id": chain_id, "status": "paused", "reason": pause_reason}),
+                        "goal",
+                        json!({"goal_id": goal_id, "status": "blocked", "reason": block_reason}),
                     );
-                    chain_im_override =
-                        Some((format!("计划待确认：{chain_title}"), pause_reason.clone()));
-                }
-                crate::chains::ChainTransition::FailedPaused {
-                    chain_id,
-                    pause_reason,
-                    ..
-                } => {
-                    hub.events.emit(
-                        user_id.clone(),
-                        "chain",
-                        json!({"chain_id": chain_id, "status": "paused", "reason": pause_reason}),
-                    );
-                }
-                crate::chains::ChainTransition::Completed {
-                    chain_id,
-                    chain_title,
-                    summary,
-                    ..
-                } => {
-                    hub.events.emit(
-                        user_id.clone(),
-                        "chain",
-                        json!({"chain_id": chain_id, "status": "done"}),
-                    );
-                    chain_im_override =
-                        Some((format!("计划已完成：{chain_title}"), summary.clone()));
+                    goal_im_override = Some((
+                        format!("目标受阻：{goal_title}"),
+                        format!("{block_reason}\n\n{}", truncate_bytes(&content, 800)),
+                    ));
                 }
             }
         }
@@ -2361,7 +2320,7 @@ pub async fn submit_result(
                     parsed_receipt,
                 )
                 .await;
-            } else if let Some((im_title, im_body)) = chain_im_override {
+            } else if let Some((im_title, im_body)) = goal_im_override {
                 crate::integrations::im::maybe_notify(
                     &h_bg, &uid_bg, "delivery", &im_title, &im_body,
                 )
@@ -2396,7 +2355,7 @@ pub async fn submit_result(
 pub async fn cancel_task(hub: &Hub, user: &User, task_id: &str) -> Result<Json<Value>> {
     let uid = user.id.clone();
     let tid = task_id.to_owned();
-    let (owner_id, requester_id, released_node_id, paused_chain_id) = hub
+    let (owner_id, requester_id, released_node_id, blocked_goal_id) = hub
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
@@ -2429,25 +2388,25 @@ pub async fn cancel_task(hub: &Hub, user: &User, task_id: &str) -> Result<Json<V
                  WHERE task_id=?1 AND status IN ('queued','running')",
                 params![tid, now],
             )?;
-            let paused_chain_id = crate::chains::pause_chain_for_task_in_tx(
+            let blocked_goal_id = crate::goals::block_goal_for_task_in_tx(
                 &tx,
                 &owner_id,
                 &tid,
-                "当前步骤已取消",
+                "当前执行工单已手动取消",
                 now,
             )?;
             tx.commit()?;
-            Ok((owner_id, requester_id, released_node_id, paused_chain_id))
+            Ok((owner_id, requester_id, released_node_id, blocked_goal_id))
         })
         .await?;
     if let Some(nid) = released_node_id {
         hub.node_waiters.notify(&owner_id, &nid);
     }
-    if let Some(cid) = paused_chain_id {
+    if let Some(gid) = blocked_goal_id {
         hub.events.emit(
             &owner_id,
-            "chain",
-            json!({"chain_id": cid, "status": "paused", "action": "step_canceled"}),
+            "goal",
+            json!({"goal_id": gid, "status": "blocked", "action": "task_canceled"}),
         );
     }
     hub.events.emit(

@@ -14,8 +14,9 @@ use crate::{
     db::record_audit,
     nodes, Hub, Result,
 };
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 /// Per-tool observation budget fed back into the model.
 pub(super) const TOOL_OBSERVATION_MAX_BYTES: usize = 4000;
@@ -64,13 +65,13 @@ impl ToolOutcome {
 fn side_effect_key(call: &ToolCall) -> Option<String> {
     let non_idempotent = matches!(
         call.tool.as_str(),
-        "dispatch_node" | "delegate_colleague" | "manage_cron" | "manage_rule" | "manage_plan"
+        "dispatch_node" | "delegate_colleague" | "manage_cron" | "manage_rule" | "manage_goal"
     );
     non_idempotent.then(|| {
         [
             call.tool.as_str(),
             call.action.as_deref().unwrap_or(""),
-            call.chain_id.as_deref().unwrap_or(""),
+            call.goal_id.as_deref().unwrap_or(""),
             call.title.as_deref().unwrap_or(""),
             call.role.as_deref().unwrap_or(""),
             call.agent.as_deref().unwrap_or(""),
@@ -136,7 +137,7 @@ async fn run_tool(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result<ToolOutc
         }
         "manage_thread" => apply_manage_thread(ctx, call).await,
         "manage_project" => apply_manage_project(ctx, call).await,
-        "manage_plan" => apply_manage_plan(ctx, call).await,
+        "manage_goal" => apply_manage_goal(ctx, call).await,
         "manage_cron" => {
             ctx.stage("正在更新定时任务…");
             apply_manage_cron(hub, user_id, call).await
@@ -468,6 +469,11 @@ async fn run_tool(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result<ToolOutc
                 ));
             }
             let role_name = role_opt.as_ref().map(|r| r.name.as_str()).unwrap_or("");
+            let goal_id_opt = call
+                .goal_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let on_complete = if ctx.callback_depth < super::MAX_CALLBACK_DEPTH {
                 call.on_complete.as_deref().unwrap_or("").trim()
             } else {
@@ -487,6 +493,7 @@ async fn run_tool(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result<ToolOutc
                 &title,
                 &instr,
                 task_thread_id.as_deref(),
+                goal_id_opt,
                 resolved_project.as_ref().map(|p| p.id.as_str()),
                 &target_branch,
                 on_complete,
@@ -1052,10 +1059,52 @@ async fn apply_manage_node(
     }
 }
 
-async fn apply_manage_plan(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result<ToolOutcome> {
+async fn resolve_target_goal_id(
+    ctx: &TurnContext<'_>,
+    explicit: Option<&str>,
+) -> Result<std::result::Result<String, String>> {
+    if let Some(gid) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Ok(gid.to_owned()));
+    }
+    let uid = ctx.user_id.to_owned();
+    let active_tid = ctx.active_thread_id.clone();
+    let list = ctx
+        .hub
+        .db
+        .read(move |conn| crate::goals::list_goals_sync(conn, &uid, 10))
+        .await?;
+    let open: Vec<_> = list
+        .into_iter()
+        .filter(|g| !matches!(g.status.as_str(), "done" | "canceled"))
+        .collect();
+    if let Some(ref tid) = active_tid {
+        if let Some(g) = open
+            .iter()
+            .find(|g| g.thread_id.as_deref() == Some(tid.as_str()))
+        {
+            return Ok(Ok(g.id.clone()));
+        }
+    }
+    if open.len() == 1 {
+        return Ok(Ok(open[0].id.clone()));
+    }
+    if open.is_empty() {
+        return Ok(Err("当前没有进行中、等待中或受阻的自主推进目标。".into()));
+    }
+    let names = open
+        .iter()
+        .map(|g| format!("`{}`（{}）", g.id, g.title))
+        .collect::<Vec<_>>()
+        .join("、");
+    Ok(Err(format!(
+        "存在多个活跃目标（{names}），请指定 goal_id。"
+    )))
+}
+
+async fn apply_manage_goal(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result<ToolOutcome> {
     let hub = ctx.hub;
     let user_id = ctx.user_id;
-    let tool = "manage_plan";
+    let tool = "manage_goal";
     let action = call
         .action
         .as_deref()
@@ -1064,147 +1113,249 @@ async fn apply_manage_plan(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result
         .to_ascii_lowercase();
     match action.as_str() {
         "create" => {
-            ctx.stage("正在创建多步推进计划…");
+            ctx.stage("正在创建自主推进目标…");
             let title = call
                 .title
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| ctx.message.lines().next().unwrap_or("多步任务计划"))
+                .unwrap_or_else(|| ctx.message.lines().next().unwrap_or("自主推进目标"))
                 .to_owned();
-            let steps = call.steps.clone().unwrap_or_default();
+            let objective = call
+                .objective
+                .as_deref()
+                .or(call.instruction.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(ctx.message)
+                .to_owned();
             let thread_id = call
                 .thread_id
                 .clone()
                 .or_else(|| ctx.active_thread_id.clone());
-            let input = crate::chains::CreateChainInput {
+            let input = crate::goals::CreateGoalInput {
                 title,
+                objective,
+                done_criteria: call.done_criteria.clone(),
+                risk_tier: call.risk_tier,
+                project: call.project.clone().or_else(|| call.project_id.clone()),
                 thread_id,
-                node_id: call.node_id.clone(),
+                max_iterations: call.max_iterations,
+                max_work_orders: call.max_work_orders,
                 auto_start: call.auto_start,
-                steps,
             };
-            match crate::chains::create_chain_service(hub, user_id, input).await {
-                Ok(chain) => {
-                    if chain.thread_id.is_some() {
-                        ctx.active_thread_id = chain.thread_id.clone();
+            match crate::goals::create_goal_service(hub, user_id, input).await {
+                Ok(goal) => {
+                    if goal.thread_id.is_some() {
+                        ctx.active_thread_id = goal.thread_id.clone();
                     }
-                    let step_lines = chain
-                        .steps
-                        .iter()
-                        .map(|s| {
-                            let role_seg = if s.role.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" [{}]", s.role)
-                            };
-                            let gate_seg = if s.gate == "human" { "（需确认）" } else { "" };
-                            format!("{}. {}{}{}", s.step_order, s.title, role_seg, gate_seg)
-                        })
-                        .collect::<Vec<_>>()
-                        .join("；");
-                    let status_note = if chain.status == "running" {
-                        "已自动启动第 1 步"
+                    let start_note = if goal.status == "active" {
+                        crate::goals::spawn_goal_driver(
+                            hub.clone(),
+                            user_id.to_owned(),
+                            goal.id.clone(),
+                        );
+                        "已启动自主推进首轮调度"
                     } else {
-                        "等待用户确认后启动第 1 步"
+                        "等待人工确认后启动"
+                    };
+                    let branch_note = if goal.artifact_branch.is_empty() {
+                        String::new()
+                    } else {
+                        format!("，持久分支 `{}`", goal.artifact_branch)
                     };
                     Ok(ToolOutcome::done(
                         tool,
                         format!(
-                            "已创建多步推进计划「{}」（id=`{}`，共 {} 步，{}）：{}",
-                            chain.title, chain.id, chain.total_steps, status_note, step_lines
+                            "已创建自主目标「{}」（id=`{}`，Tier {}{}，预算 {} 轮 / {} 工单，{}）。",
+                            goal.title,
+                            goal.id,
+                            goal.risk_tier,
+                            branch_note,
+                            goal.max_iterations,
+                            goal.max_work_orders,
+                            start_note
                         ),
                     ))
                 }
                 Err(err) => Ok(ToolOutcome::failed(
                     tool,
-                    format!("创建多步计划失败：{}。", err.1),
-                    format!("（创建多步计划失败：{}。）", err.1),
+                    format!("创建目标失败：{}。", err.1),
+                    format!("（创建目标失败：{}。）", err.1),
                 )),
             }
         }
-        "approve" | "resume" | "pause" | "retry_step" | "skip_step" | "cancel" => {
-            ctx.stage("正在更新多步计划状态…");
-            let chain_id = match call
-                .chain_id
+        "add_fact" => {
+            let goal_id = match resolve_target_goal_id(ctx, call.goal_id.as_deref()).await? {
+                Ok(gid) => gid,
+                Err(msg) => return Ok(ToolOutcome::failed(tool, msg.clone(), format!("（{msg}）"))),
+            };
+            let kind = call
+                .fact_kind
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .unwrap_or("evidence");
+            let title = call
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("结构化事实");
+            let summary = call
+                .summary
+                .as_deref()
+                .or(call.note.as_deref())
+                .or(call.instruction.as_deref())
+                .unwrap_or("")
+                .trim();
+            match crate::goals::record_goal_fact_service(
+                hub,
+                user_id,
+                &goal_id,
+                kind,
+                title,
+                json!({"summary": summary}),
+            )
+            .await
             {
-                Some(cid) => cid.to_owned(),
-                None => {
-                    let uid = user_id.to_owned();
-                    let active_tid = ctx.active_thread_id.clone();
-                    let list = hub
-                        .db
-                        .read(move |conn| crate::chains::list_chains_sync(conn, &uid, 10))
-                        .await?;
-                    let active: Vec<_> = list
-                        .into_iter()
-                        .filter(|c| !matches!(c.status.as_str(), "done" | "canceled"))
-                        .collect();
-                    let matched = if let Some(ref tid) = active_tid {
-                        active
-                            .iter()
-                            .find(|c| c.thread_id.as_deref() == Some(tid.as_str()))
-                            .map(|c| c.id.clone())
-                    } else {
-                        None
-                    };
-                    if let Some(cid) = matched {
-                        cid
-                    } else if active.len() == 1 {
-                        active[0].id.clone()
-                    } else if active.is_empty() {
-                        return Ok(ToolOutcome::failed(
-                            tool,
-                            "当前没有进行中或暂停中的多步计划。",
-                            "（当前没有活跃的多步计划。）",
-                        ));
-                    } else {
-                        let names = active
-                            .iter()
-                            .map(|c| format!("`{}`（{}）", c.id, c.title))
-                            .collect::<Vec<_>>()
-                            .join("、");
-                        return Ok(ToolOutcome::failed(
-                            tool,
-                            format!("存在多个活跃计划（{names}），请指定 chain_id。"),
-                            "（存在多个活跃计划，需要明确指定哪一个。）",
-                        ));
-                    }
-                }
+                Ok(g) => Ok(ToolOutcome::done(
+                    tool,
+                    format!(
+                        "已向目标「{}」（id=`{}`）追加 `{kind}` 事实（现有 {} 条事实）。",
+                        g.title,
+                        g.id,
+                        g.facts.len()
+                    ),
+                )),
+                Err(err) => Ok(ToolOutcome::failed(
+                    tool,
+                    format!("记录目标事实失败：{}。", err.1),
+                    format!("（记录目标事实失败：{}。）", err.1),
+                )),
+            }
+        }
+        "wait_human" | "block" => {
+            let goal_id = match resolve_target_goal_id(ctx, call.goal_id.as_deref()).await? {
+                Ok(gid) => gid,
+                Err(msg) => return Ok(ToolOutcome::failed(tool, msg.clone(), format!("（{msg}）"))),
             };
-            match crate::chains::apply_chain_action_service(hub, user_id, &chain_id, &action).await
+            let target_status = if action == "wait_human" {
+                "waiting"
+            } else {
+                "blocked"
+            };
+            let reason = call
+                .reason
+                .as_deref()
+                .or(call.note.as_deref())
+                .or(call.summary.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if target_status == "waiting" {
+                    "需要人工拍板确认"
+                } else {
+                    "遇到阻断问题，需要人工介入"
+                });
+            match crate::goals::pause_or_block_goal_service(
+                hub,
+                user_id,
+                &goal_id,
+                target_status,
+                reason,
+            )
+            .await
             {
-                Ok(chain) => {
-                    if chain.thread_id.is_some() {
-                        ctx.active_thread_id = chain.thread_id.clone();
+                Ok(g) => Ok(ToolOutcome::done(
+                    tool,
+                    format!(
+                        "目标「{}」（id=`{}`）已进入 `{}` 状态：{}。",
+                        g.title, g.id, g.status, reason
+                    ),
+                )),
+                Err(err) => Ok(ToolOutcome::failed(
+                    tool,
+                    format!("更新目标状态失败：{}。", err.1),
+                    format!("（更新目标状态失败：{}。）", err.1),
+                )),
+            }
+        }
+        "complete" => {
+            ctx.stage("正在校验目标完成判据…");
+            let goal_id = match resolve_target_goal_id(ctx, call.goal_id.as_deref()).await? {
+                Ok(gid) => gid,
+                Err(msg) => return Ok(ToolOutcome::failed(tool, msg.clone(), format!("（{msg}）"))),
+            };
+            let summary = call
+                .summary
+                .as_deref()
+                .or(call.note.as_deref())
+                .unwrap_or("")
+                .trim();
+            match crate::goals::complete_goal_service(hub, user_id, &goal_id, summary, false).await
+            {
+                Ok((g, true)) => Ok(ToolOutcome::done(
+                    tool,
+                    format!("目标「{}」（id=`{}`）已通过控制面完成判据并标记为 done。", g.title, g.id),
+                )),
+                Ok((g, false)) => Ok(ToolOutcome::done(
+                    tool,
+                    format!(
+                        "目标「{}」（id=`{}`）为高风险 Tier 2，已通过客观检查并进入 waiting，等待人工最终确认交付。",
+                        g.title, g.id
+                    ),
+                )),
+                Err(err) => Ok(ToolOutcome::failed(
+                    tool,
+                    format!("完成判据未通过：{}。", err.1),
+                    format!("（{}）", err.1),
+                )),
+            }
+        }
+        "approve" | "resume" | "pause" | "cancel" => {
+            ctx.stage("正在更新目标状态…");
+            let goal_id = match resolve_target_goal_id(ctx, call.goal_id.as_deref()).await? {
+                Ok(gid) => gid,
+                Err(msg) => return Ok(ToolOutcome::failed(tool, msg.clone(), format!("（{msg}）"))),
+            };
+            let note = call
+                .note
+                .as_deref()
+                .or(call.reason.as_deref())
+                .or(call.summary.as_deref());
+            match crate::goals::apply_goal_action_service(hub, user_id, &goal_id, &action, note)
+                .await
+            {
+                Ok(g) => {
+                    if g.thread_id.is_some() {
+                        ctx.active_thread_id = g.thread_id.clone();
                     }
                     Ok(ToolOutcome::done(
                         tool,
                         format!(
-                            "已对计划「{}」（id=`{}`）执行 `{}`，当前状态={}（已完成 {}/{} 步）。",
-                            chain.title,
-                            chain.id,
+                            "已对目标「{}」（id=`{}`）执行 `{}`，当前状态={}（轮次 {}/{} · 工单 {}/{}）。",
+                            g.title,
+                            g.id,
                             action,
-                            chain.status,
-                            chain.completed_steps,
-                            chain.total_steps
+                            g.status,
+                            g.iterations_used,
+                            g.max_iterations,
+                            g.work_orders_used,
+                            g.max_work_orders
                         ),
                     ))
                 }
                 Err(err) => Ok(ToolOutcome::failed(
                     tool,
-                    format!("更新多步计划失败：{}。", err.1),
-                    format!("（更新多步计划失败：{}。）", err.1),
+                    format!("更新目标失败：{}。", err.1),
+                    format!("（更新目标失败：{}。）", err.1),
                 )),
             }
         }
         _ => Ok(ToolOutcome::failed(
             tool,
-            "manage_plan.action 仅支持 create / approve / resume / pause / retry_step / skip_step / cancel。",
-            "（无效的计划操作。）",
+            "manage_goal.action 仅支持 create / add_fact / wait_human / block / complete / approve / resume / pause / cancel。",
+            "（无效的目标操作。）",
         )),
     }
 }
@@ -1289,6 +1440,7 @@ async fn dispatch_to_node(
     title: &str,
     instruction: &str,
     thread_id: Option<&str>,
+    goal_id: Option<&str>,
     project_id: Option<&str>,
     target_branch: &str,
     on_complete: &str,
@@ -1304,17 +1456,39 @@ async fn dispatch_to_node(
     let t = title.to_owned();
     let instr = instruction.to_owned();
     let thr = thread_id.map(str::to_owned);
+    let gid_db = goal_id.map(str::to_owned);
     let proj_db = project_id.map(str::to_owned);
     let branch_db = target_branch.to_owned();
     let cb = on_complete.to_owned();
     let route_hint = format!("{t} {instr}");
-    let res = hub
+    let (res, goal_sse) = hub
         .db
         .write(move |conn| {
+            // If dispatching for a Goal without explicit node/project, use Goal's bound project node as hint.
+            let goal_pref_node: Option<String> = if pref.is_none() {
+                if let Some(ref gid) = gid_db {
+                    conn.query_row(
+                        "SELECT COALESCE(p.node_id, '')
+                         FROM goals g
+                         LEFT JOIN projects p ON p.id = g.project_id
+                         WHERE g.id = ?1 AND g.user_id = ?2",
+                        params![gid, uid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let effective_pref = pref.as_deref().or(goal_pref_node.as_deref());
             let Some(node) = nodes::pick_node_for_task_with_agent_sync(
                 conn,
                 &uid,
-                pref.as_deref(),
+                effective_pref,
                 prefer_cloud,
                 Some(&route_hint),
                 req_ag.as_deref(),
@@ -1324,7 +1498,7 @@ async fn dispatch_to_node(
                     Some(ag) => format!("当前没有启用 `{ag}` 引擎的执行节点"),
                     None => "当前没有已注册的 PC 或云端执行节点".to_owned(),
                 };
-                return Ok(Err(reason));
+                return Ok((Err(reason), None));
             };
             if let Some(ag) = req_ag.as_deref() {
                 if !nodes::node_supports_agent(&node, ag) {
@@ -1333,10 +1507,13 @@ async fn dispatch_to_node(
                     } else {
                         node.effective_agents.join(", ")
                     };
-                    return Ok(Err(format!(
-                        "节点 {} 当前启用引擎为 [{}]，不支持 `{ag}`",
-                        node.name, enabled
-                    )));
+                    return Ok((
+                        Err(format!(
+                            "节点 {} 当前启用引擎为 [{}]，不支持 `{ag}`",
+                            node.name, enabled
+                        )),
+                        None,
+                    ));
                 }
             }
             if require_elevation {
@@ -1345,10 +1522,13 @@ async fn dispatch_to_node(
                     .split('|')
                     .any(|seg| seg.trim().eq_ignore_ascii_case("elevated:1"));
                 if !supports_elevated {
-                    return Ok(Err(format!(
-                        "节点 {} 未开启单次放行支持（请在节点启动参数中加入 --allow-elevated）",
-                        node.name
-                    )));
+                    return Ok((
+                        Err(format!(
+                            "节点 {} 未开启单次放行支持（请在节点启动参数中加入 --allow-elevated）",
+                            node.name
+                        )),
+                        None,
+                    ));
                 }
             }
             let job_agent = req_ag
@@ -1370,6 +1550,7 @@ async fn dispatch_to_node(
                     &instr,
                     nodes::EnqueueOptions {
                         thread_id: thr.as_deref(),
+                        goal_id: gid_db.as_deref(),
                         project_id: proj_db.as_deref(),
                         target_branch: &branch_db,
                         on_complete: &cb,
@@ -1396,25 +1577,62 @@ async fn dispatch_to_node(
                     &format!("{} -> {}", node.name, t),
                     &truncate_bytes(&instr, 200),
                 )?;
-                return Ok(Ok(json!({
-                    "task_id": task_id,
-                    "thread_id": thr,
-                    "node_id": node.id,
-                    "node_name": node.name,
-                    "node_kind": node.kind,
-                    "agent": effective_agent,
-                    "role": role_db,
-                    "model": model_db,
-                    "effort": effort_db,
-                    "sandbox": "elevated",
-                    "status": "pending",
-                    "mode": "pending_approval",
-                    "approval_code": code,
-                    "online": node.online,
-                })));
+                return Ok((
+                    Ok(json!({
+                        "task_id": task_id,
+                        "thread_id": thr,
+                        "goal_id": gid_db,
+                        "node_id": node.id,
+                        "node_name": node.name,
+                        "node_kind": node.kind,
+                        "agent": effective_agent,
+                        "role": role_db,
+                        "model": model_db,
+                        "effort": effort_db,
+                        "sandbox": "elevated",
+                        "status": "pending",
+                        "mode": "pending_approval",
+                        "approval_code": code,
+                        "online": node.online,
+                    })),
+                    None,
+                ));
             }
-            let (task_id, _) = nodes::create_task_and_enqueue_with_options_sync(
-                conn,
+
+            let now = now_unix();
+            let task_id = format!("tsk_{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let tx = conn.transaction()?;
+            let mut eff_project = proj_db.clone();
+            let mut eff_branch = branch_db.clone();
+            let mut eff_thread = thr.clone();
+            let mut goal_ev: Option<(String, &'static str)> = None;
+            if let Some(ref gid) = gid_db {
+                match crate::goals::bind_work_order_in_tx(&tx, &uid, gid, &task_id, &t, now)? {
+                    crate::goals::GoalBindOutcome::BudgetExhausted { reason } => {
+                        tx.commit()?;
+                        return Ok((Err(reason), Some((gid.clone(), "blocked"))));
+                    }
+                    crate::goals::GoalBindOutcome::Bound {
+                        project_id: gp,
+                        artifact_branch: gb,
+                        thread_id: gt,
+                    } => {
+                        if eff_project.is_none() {
+                            eff_project = gp;
+                        }
+                        if eff_branch.is_empty() {
+                            eff_branch = gb;
+                        }
+                        if eff_thread.is_none() {
+                            eff_thread = gt;
+                        }
+                        goal_ev = Some((gid.clone(), "waiting"));
+                    }
+                }
+            }
+            nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                &task_id,
                 &uid,
                 &uid,
                 &node.id,
@@ -1422,9 +1640,10 @@ async fn dispatch_to_node(
                 &instr,
                 "manual",
                 nodes::EnqueueOptions {
-                    thread_id: thr.as_deref(),
-                    project_id: proj_db.as_deref(),
-                    target_branch: &branch_db,
+                    thread_id: eff_thread.as_deref(),
+                    goal_id: gid_db.as_deref(),
+                    project_id: eff_project.as_deref(),
+                    target_branch: &eff_branch,
                     on_complete: &cb,
                     callback_depth,
                     agent: &job_agent,
@@ -1433,37 +1652,52 @@ async fn dispatch_to_node(
                     effort: &effort_db,
                     sandbox: &sandbox_db,
                 },
+                now,
             )?;
-            if let Some(ref tid) = thr {
-                conn.execute(
+            if let Some(ref tid) = eff_thread {
+                tx.execute(
                     "UPDATE threads SET node_id = COALESCE(node_id, ?3), updated_at = ?4
                      WHERE id = ?1 AND user_id = ?2",
-                    params![tid, uid, node.id, now_unix()],
+                    params![tid, uid, node.id, now],
                 )?;
             }
             record_audit(
-                conn,
+                &tx,
                 &uid,
                 "dispatch_node",
                 "queued",
                 &format!("{} -> {}", node.name, t),
                 &truncate_bytes(&instr, 200),
             )?;
-            Ok(Ok(json!({
-                "task_id": task_id,
-                "thread_id": thr,
-                "node_id": node.id,
-                "node_name": node.name,
-                "node_kind": node.kind,
-                "agent": effective_agent,
-                "role": role_db,
-                "model": model_db,
-                "effort": effort_db,
-                "sandbox": sandbox_db,
-                "online": node.online,
-            })))
+            tx.commit()?;
+            Ok((
+                Ok(json!({
+                    "task_id": task_id,
+                    "thread_id": eff_thread,
+                    "goal_id": gid_db,
+                    "project_id": eff_project,
+                    "target_branch": eff_branch,
+                    "node_id": node.id,
+                    "node_name": node.name,
+                    "node_kind": node.kind,
+                    "agent": effective_agent,
+                    "role": role_db,
+                    "model": model_db,
+                    "effort": effort_db,
+                    "sandbox": sandbox_db,
+                    "online": node.online,
+                })),
+                goal_ev,
+            ))
         })
         .await?;
+    if let Some((gid, st)) = goal_sse {
+        hub.events.emit(
+            user_id.to_owned(),
+            "goal",
+            json!({"goal_id": gid, "status": st}),
+        );
+    }
     if let Ok(ref info) = res {
         if info["mode"].as_str() != Some("pending_approval") {
             if let Some(nid) = info["node_id"].as_str() {

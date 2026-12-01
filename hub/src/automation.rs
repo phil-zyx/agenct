@@ -857,6 +857,7 @@ async fn execute_cron_job(
                     "cron",
                     nodes::EnqueueOptions {
                         thread_id: None,
+                        goal_id: None,
                         project_id: None,
                         target_branch: "",
                         on_complete: &cron_on_complete,
