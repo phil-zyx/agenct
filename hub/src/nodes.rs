@@ -698,6 +698,34 @@ pub fn create_pending_elevated_task_sync(
 ) -> Result<(String, String)> {
     let now = now_unix();
     let task_id = format!("tsk_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let code = create_pending_elevated_task_in_tx(
+        &tx,
+        &task_id,
+        requester_id,
+        owner_id,
+        node_id,
+        title,
+        instruction,
+        opts,
+        now,
+    )?;
+    tx.commit()?;
+    Ok((task_id, code))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_pending_elevated_task_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: &str,
+    requester_id: &str,
+    owner_id: &str,
+    node_id: &str,
+    title: &str,
+    instruction: &str,
+    opts: EnqueueOptions<'_>,
+    now: i64,
+) -> Result<String> {
     let clean_title = truncate_bytes(title.trim(), 160);
     let clean_instr = truncate_bytes(instruction.trim(), 8000);
     let clean_cb = truncate_bytes(opts.on_complete.trim(), 1000);
@@ -708,9 +736,8 @@ pub fn create_pending_elevated_task_sync(
     let clean_branch = truncate_bytes(opts.target_branch.trim(), 120);
     let code = crate::auth::random_token()[..6].to_ascii_uppercase();
     let code_hash = crate::collab::approval_code_hash(owner_id, &code);
-    let expires_at = now + crate::collab::ELEVATE_APPROVAL_TTL_SECS;
+    let expires_at = now.saturating_add(crate::collab::ELEVATE_APPROVAL_TTL_SECS);
 
-    let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO tasks(id, requester_id, owner_id, thread_id, goal_id, project_id, target_branch, title, instruction, status, revision, on_complete, callback_depth, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', 0, ?10, ?11, ?12, ?12)",
@@ -748,8 +775,7 @@ pub fn create_pending_elevated_task_sync(
          VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
         params![task_id, owner_id, code_hash, expires_at, now],
     )?;
-    tx.commit()?;
-    Ok((task_id, code))
+    Ok(code)
 }
 
 pub async fn list(State(hub): State<Hub>, AuthUser(user): AuthUser) -> Result<Json<Vec<NodeView>>> {
@@ -1034,38 +1060,51 @@ pub(crate) fn fail_orphaned_running_tasks_sync(
         .query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !rows.is_empty() {
-        conn.execute(
-            "UPDATE tasks
-             SET status = 'failed',
-                 result = COALESCE(NULLIF(result, ''), ?2),
-                 revision = revision + 1,
-                 updated_at = ?3
-             WHERE status = 'running'
-               AND (?1 IS NULL OR owner_id = ?1)
-               AND NOT EXISTS (
-                   SELECT 1 FROM node_jobs j
-                   WHERE j.task_id = tasks.id AND j.status IN ('queued', 'running')
-               )",
-            params![user_id, reason, now],
-        )?;
-        conn.execute(
-            "UPDATE goals
-             SET status = 'blocked',
-                 block_reason = ?2,
-                 waiting_reason = '',
-                 updated_at = ?3
-             WHERE status IN ('active', 'waiting')
-               AND (?1 IS NULL OR user_id = ?1)
-               AND NOT EXISTS (
-                   SELECT 1 FROM tasks t
-                   WHERE t.goal_id = goals.id AND t.status = 'running'
-               )
-               AND EXISTS (
-                   SELECT 1 FROM tasks t
-                   WHERE t.goal_id = goals.id AND t.status = 'failed'
-               )",
-            params![user_id, truncate_bytes(reason, 240), now],
-        )?;
+        conn.execute_batch("SAVEPOINT fail_orphaned_tasks;")?;
+        let step = (|| -> Result<()> {
+            conn.execute(
+                "UPDATE tasks
+                 SET status = 'failed',
+                     result = COALESCE(NULLIF(result, ''), ?2),
+                     revision = MIN(MAX(revision, 0), 9223372036854775806) + 1,
+                     updated_at = ?3
+                 WHERE status = 'running'
+                   AND (?1 IS NULL OR owner_id = ?1)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM node_jobs j
+                       WHERE j.task_id = tasks.id AND j.status IN ('queued', 'running')
+                   )",
+                params![user_id, reason, now],
+            )?;
+            conn.execute(
+                "UPDATE goals
+                 SET status = 'blocked',
+                     block_reason = ?2,
+                     waiting_reason = '',
+                     updated_at = ?3
+                 WHERE status IN ('active', 'waiting')
+                   AND (?1 IS NULL OR user_id = ?1)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM tasks t
+                       WHERE t.goal_id = goals.id AND t.status IN ('pending', 'running')
+                   )
+                   AND EXISTS (
+                       SELECT 1 FROM tasks t
+                       WHERE t.goal_id = goals.id AND t.status = 'failed'
+                   )",
+                params![user_id, truncate_bytes(reason, 240), now],
+            )?;
+            Ok(())
+        })();
+        match step {
+            Ok(()) => conn.execute_batch("RELEASE SAVEPOINT fail_orphaned_tasks;")?,
+            Err(err) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT fail_orphaned_tasks; RELEASE SAVEPOINT fail_orphaned_tasks;",
+                );
+                return Err(err);
+            }
+        }
     }
     Ok(rows)
 }
@@ -2257,7 +2296,11 @@ pub async fn submit_result(
                         "goal",
                         json!({"goal_id": goal_id, "status": "active", "action": "wakeup"}),
                     );
-                    crate::goals::spawn_goal_driver(hub.clone(), user_id.clone(), goal_id.clone());
+                    crate::goals::spawn_goal_driver_from_task(
+                        hub.clone(),
+                        user_id.clone(),
+                        goal_id.clone(),
+                    );
                 }
                 crate::goals::GoalTaskTransition::Blocked {
                     goal_id,

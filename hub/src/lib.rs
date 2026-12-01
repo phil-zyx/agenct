@@ -75,6 +75,7 @@ pub struct Hub {
     pub im_runtime: integrations::im::ImRuntime,
     gates: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     compacting: Arc<Mutex<HashSet<String>>>,
+    pub(crate) goal_drivers: Arc<Mutex<HashMap<String, goals::GoalDriverSlot>>>,
 }
 
 impl Hub {
@@ -134,6 +135,7 @@ impl Hub {
             im_runtime: integrations::im::ImRuntime::default(),
             gates: Arc::new(Mutex::new(HashMap::new())),
             compacting: Arc::new(Mutex::new(HashSet::new())),
+            goal_drivers: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 

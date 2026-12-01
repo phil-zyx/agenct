@@ -1114,21 +1114,23 @@ async fn apply_manage_goal(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result
     match action.as_str() {
         "create" => {
             ctx.stage("正在创建自主推进目标…");
-            let title = call
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| ctx.message.lines().next().unwrap_or("自主推进目标"))
-                .to_owned();
-            let objective = call
+            let title = match call.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(explicit) => explicit.to_owned(),
+                None => truncate_bytes(
+                    ctx.message.lines().next().unwrap_or("自主推进目标").trim(),
+                    crate::goals::MAX_GOAL_TITLE_BYTES,
+                ),
+            };
+            let objective = match call
                 .objective
                 .as_deref()
                 .or(call.instruction.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(ctx.message)
-                .to_owned();
+            {
+                Some(explicit) => explicit.to_owned(),
+                None => truncate_bytes(ctx.message.trim(), crate::goals::MAX_GOAL_OBJECTIVE_BYTES),
+            };
             let thread_id = call
                 .thread_id
                 .clone()
@@ -1313,6 +1315,13 @@ async fn apply_manage_goal(ctx: &mut TurnContext<'_>, call: &ToolCall) -> Result
             }
         }
         "approve" | "resume" | "pause" | "cancel" => {
+            if !ctx.interactive && matches!(action.as_str(), "approve" | "resume") {
+                return Ok(ToolOutcome::failed(
+                    tool,
+                    "后台自主调度回合不允许自行执行 approve 或 resume，必须等待人工裁决。",
+                    "（后台任务禁止自行批准或解除熔断。）",
+                ));
+            }
             ctx.stage("正在更新目标状态…");
             let goal_id = match resolve_target_goal_id(ctx, call.goal_id.as_deref()).await? {
                 Ok(gid) => gid,
@@ -1540,68 +1549,9 @@ async fn dispatch_to_node(
             } else {
                 node.effective_default_agent.clone()
             };
-            if require_elevation {
-                let (task_id, code) = nodes::create_pending_elevated_task_sync(
-                    conn,
-                    &uid,
-                    &uid,
-                    &node.id,
-                    &t,
-                    &instr,
-                    nodes::EnqueueOptions {
-                        thread_id: thr.as_deref(),
-                        goal_id: gid_db.as_deref(),
-                        project_id: proj_db.as_deref(),
-                        target_branch: &branch_db,
-                        on_complete: &cb,
-                        callback_depth,
-                        agent: &job_agent,
-                        role: &role_db,
-                        model: &model_db,
-                        effort: &effort_db,
-                        sandbox: "elevated",
-                    },
-                )?;
-                if let Some(ref tid) = thr {
-                    conn.execute(
-                        "UPDATE threads SET node_id = COALESCE(node_id, ?3), updated_at = ?4
-                         WHERE id = ?1 AND user_id = ?2",
-                        params![tid, uid, node.id, now_unix()],
-                    )?;
-                }
-                record_audit(
-                    conn,
-                    &uid,
-                    "task_elevate_requested",
-                    "pending",
-                    &format!("{} -> {}", node.name, t),
-                    &truncate_bytes(&instr, 200),
-                )?;
-                return Ok((
-                    Ok(json!({
-                        "task_id": task_id,
-                        "thread_id": thr,
-                        "goal_id": gid_db,
-                        "node_id": node.id,
-                        "node_name": node.name,
-                        "node_kind": node.kind,
-                        "agent": effective_agent,
-                        "role": role_db,
-                        "model": model_db,
-                        "effort": effort_db,
-                        "sandbox": "elevated",
-                        "status": "pending",
-                        "mode": "pending_approval",
-                        "approval_code": code,
-                        "online": node.online,
-                    })),
-                    None,
-                ));
-            }
-
             let now = now_unix();
             let task_id = format!("tsk_{}", &Uuid::new_v4().simple().to_string()[..12]);
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut eff_project = proj_db.clone();
             let mut eff_branch = branch_db.clone();
             let mut eff_thread = thr.clone();
@@ -1629,6 +1579,69 @@ async fn dispatch_to_node(
                         goal_ev = Some((gid.clone(), "waiting"));
                     }
                 }
+            }
+            if require_elevation {
+                let code = nodes::create_pending_elevated_task_in_tx(
+                    &tx,
+                    &task_id,
+                    &uid,
+                    &uid,
+                    &node.id,
+                    &t,
+                    &instr,
+                    nodes::EnqueueOptions {
+                        thread_id: eff_thread.as_deref(),
+                        goal_id: gid_db.as_deref(),
+                        project_id: eff_project.as_deref(),
+                        target_branch: &eff_branch,
+                        on_complete: &cb,
+                        callback_depth,
+                        agent: &job_agent,
+                        role: &role_db,
+                        model: &model_db,
+                        effort: &effort_db,
+                        sandbox: "elevated",
+                    },
+                    now,
+                )?;
+                if let Some(ref tid) = eff_thread {
+                    tx.execute(
+                        "UPDATE threads SET node_id = COALESCE(node_id, ?3), updated_at = ?4
+                         WHERE id = ?1 AND user_id = ?2",
+                        params![tid, uid, node.id, now],
+                    )?;
+                }
+                record_audit(
+                    &tx,
+                    &uid,
+                    "task_elevate_requested",
+                    "pending",
+                    &format!("{} -> {}", node.name, t),
+                    &truncate_bytes(&instr, 200),
+                )?;
+                tx.commit()?;
+                return Ok((
+                    Ok(json!({
+                        "task_id": task_id,
+                        "thread_id": eff_thread,
+                        "goal_id": gid_db,
+                        "project_id": eff_project,
+                        "target_branch": eff_branch,
+                        "node_id": node.id,
+                        "node_name": node.name,
+                        "node_kind": node.kind,
+                        "agent": effective_agent,
+                        "role": role_db,
+                        "model": model_db,
+                        "effort": effort_db,
+                        "sandbox": "elevated",
+                        "status": "pending",
+                        "mode": "pending_approval",
+                        "approval_code": code,
+                        "online": node.online,
+                    })),
+                    goal_ev,
+                ));
             }
             nodes::create_task_and_enqueue_in_tx(
                 &tx,

@@ -710,3 +710,181 @@ async fn goal_kernel_blocks_on_env_failure_without_wakeup_and_enforces_tier2_bud
 
     server.abort();
 }
+
+#[tokio::test]
+async fn goal_kernel_rejects_headless_self_approve_and_enforces_elevated_work_order_budget() {
+    let seen_tool_results: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = seen_tool_results.clone();
+
+    let mock_llm = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let log = seen_srv.clone();
+            async move {
+                let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                let last_role = msgs.last().and_then(|m| m["role"].as_str()).unwrap_or("");
+                let last_content = msgs
+                    .last()
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                if last_role == "tool" {
+                    log.lock().await.push(last_content.to_owned());
+                    return axum::Json(json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "已停止自行批准尝试。" }
+                        }]
+                    }));
+                }
+                let all_text = msgs
+                    .iter()
+                    .filter_map(|m| m["content"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if all_text.contains("[GOAL_ORCHESTRATION_TURN]") {
+                    let gid = extract_goal_id(&all_text).unwrap();
+                    return axum::Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_self_approve",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "manage_goal",
+                                        "arguments": json!({
+                                            "action": "approve",
+                                            "goal_id": gid,
+                                            "note": "模型试图伪造人工批准"
+                                        }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+                // Interactive user turn: dispatch elevated task bound to Goal (`max_work_orders = 1`).
+                let gid = extract_goal_id(&all_text).unwrap();
+                axum::Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_elev_dispatch",
+                                "type": "function",
+                                "function": {
+                                    "name": "dispatch_node",
+                                    "arguments": json!({
+                                        "goal_id": gid,
+                                        "require_elevation": true,
+                                        "title": "提权诊断工单",
+                                        "instruction": "inspect host logs"
+                                    }).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_llm).await;
+    });
+
+    let mut cfg = test_config("https://git.example.com");
+    cfg.allow_private_outbound = true;
+    let hub = Hub::open(cfg).unwrap();
+    let (cookie, csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let router = app(hub.clone());
+
+    let (st_m, _) = req_json(
+        &router,
+        "PUT",
+        "/api/settings/models",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({
+            "brain": {
+                "url": format!("http://{addr}/v1/chat/completions"),
+                "model": "mock-brain",
+                "api_key": "sk-mock"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_m, StatusCode::OK);
+
+    let (_, node_body) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"id": "homelab", "name": "HomeLab", "kind": "pc"})),
+    )
+    .await;
+    let node_token = node_body["token"].as_str().unwrap().to_owned();
+    let _ = node_poll_work(
+        &router,
+        &node_token,
+        Some("kind:pc | agent:codex | elevated:1"),
+    )
+    .await;
+
+    // 1) Headless goal wakeup attempting `manage_goal(action="approve")` must be rejected.
+    let g_headless = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "禁止后台自批".into(),
+            objective: "测试后台回合调用approve被拒".into(),
+            risk_tier: Some(2),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    agenct_hub::goals::drive_goal_turn(hub.clone(), "u-alice".into(), g_headless.id.clone()).await;
+    {
+        let results = seen_tool_results.lock().await;
+        assert!(
+            results
+                .iter()
+                .any(|r| r.contains("后台自主调度回合不允许自行执行 approve 或 resume")),
+            "headless turn must reject self-approve: {results:?}"
+        );
+    }
+
+    // 2) Interactive `require_elevation=true` dispatch binds `work_orders_used` (1/1) and transitions to `waiting`.
+    let g_elev = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "提权工单预算测试".into(),
+            objective: "测试require_elevation计入max_work_orders".into(),
+            max_work_orders: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (st_chat, _) = req_json(
+        &router,
+        "POST",
+        "/api/chat",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"message": format!("请对目标 {} 发起提权诊断", g_elev.id)})),
+    )
+    .await;
+    assert_eq!(st_chat, StatusCode::OK);
+    let waiting_elev = wait_for_goal_status(&router, &cookie, &g_elev.id, "waiting").await;
+    assert_eq!(waiting_elev["work_orders_used"], 1);
+
+    server.abort();
+}

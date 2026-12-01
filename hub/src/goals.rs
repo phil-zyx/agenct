@@ -16,7 +16,7 @@ use axum::{
     extract::{Path, State},
     Json,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -25,6 +25,134 @@ pub const DEFAULT_MAX_ITERATIONS: i64 = 6;
 pub const MAX_ALLOWED_ITERATIONS: i64 = 12;
 pub const DEFAULT_MAX_WORK_ORDERS: i64 = 8;
 pub const MAX_ALLOWED_WORK_ORDERS: i64 = 20;
+
+pub const MAX_GOAL_ID_BYTES: usize = 64;
+pub const MAX_GOAL_TITLE_BYTES: usize = 160;
+pub const MAX_FACT_TITLE_BYTES: usize = 180;
+pub const MAX_GOAL_OBJECTIVE_BYTES: usize = 4000;
+pub const MAX_GOAL_CRITERIA_BYTES: usize = 2000;
+pub const MAX_GOAL_SUMMARY_BYTES: usize = 2000;
+pub const MAX_GOAL_REASON_BYTES: usize = 1000;
+pub const MAX_GOAL_NOTE_BYTES: usize = 1000;
+const MAX_FACT_PAYLOAD_INPUT_BYTES: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GoalDriverSlot {
+    pub claimed_work_orders: Option<i64>,
+    pub rerun_after_finish: bool,
+}
+
+struct GoalDriveGuard<'a> {
+    hub: &'a Hub,
+    goal_id: String,
+    active: bool,
+}
+
+impl<'a> GoalDriveGuard<'a> {
+    fn try_acquire(hub: &'a Hub, goal_id: &str, from_task_wakeup: bool) -> Option<Self> {
+        let mut map = hub.goal_drivers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = map.get_mut(goal_id) {
+            if from_task_wakeup && slot.claimed_work_orders.is_some() {
+                slot.rerun_after_finish = true;
+            }
+            return None;
+        }
+        map.insert(goal_id.to_owned(), GoalDriverSlot::default());
+        Some(Self {
+            hub,
+            goal_id: goal_id.to_owned(),
+            active: true,
+        })
+    }
+
+    fn set_claimed_work_orders(&self, count: i64) {
+        let mut map = self
+            .hub
+            .goal_drivers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = map.get_mut(&self.goal_id) {
+            slot.claimed_work_orders = Some(count);
+        }
+    }
+
+    fn continue_for_pending_wakeup(&mut self) -> bool {
+        let mut map = self
+            .hub
+            .goal_drivers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = map.get_mut(&self.goal_id) {
+            if slot.rerun_after_finish {
+                slot.claimed_work_orders = None;
+                slot.rerun_after_finish = false;
+                return true;
+            }
+        }
+        map.remove(&self.goal_id);
+        self.active = false;
+        false
+    }
+}
+
+impl Drop for GoalDriveGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut map = self
+                .hub
+                .goal_drivers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&self.goal_id);
+        }
+    }
+}
+
+pub fn validate_goal_id(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 4
+        || trimmed.len() > MAX_GOAL_ID_BYTES
+        || !trimmed.starts_with("gol_")
+        || !trimmed[4..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(invalid("invalid goal_id"));
+    }
+    Ok(trimmed)
+}
+
+fn validate_safe_id<'a>(raw: &'a str, err_msg: &'static str) -> Result<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(invalid(err_msg));
+    }
+    Ok(trimmed)
+}
+
+fn validate_text_bounds(
+    raw: &str,
+    min_bytes: usize,
+    max_bytes: usize,
+    err_msg: &'static str,
+) -> Result<String> {
+    if raw
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(invalid(err_msg));
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() < min_bytes || trimmed.len() > max_bytes {
+        return Err(invalid(err_msg));
+    }
+    Ok(trimmed.to_owned())
+}
 
 const GOAL_ORCHESTRATOR_TOOLS: &[&str] = &[
     "dispatch_node",
@@ -35,6 +163,7 @@ const GOAL_ORCHESTRATOR_TOOLS: &[&str] = &[
 ];
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateGoalInput {
     #[serde(default)]
     pub title: String,
@@ -128,10 +257,14 @@ struct GoalHeaderRow {
 fn load_goal_facts_sync(conn: &Connection, goal_id: &str) -> Result<Vec<GoalFactView>> {
     let mut stmt = conn.prepare(
         "SELECT id, kind, source_id, title, payload_json, created_at
-         FROM goal_facts
-         WHERE goal_id = ?1
-         ORDER BY id ASC
-         LIMIT 40",
+         FROM (
+             SELECT id, kind, source_id, title, payload_json, created_at
+             FROM goal_facts
+             WHERE goal_id = ?1
+             ORDER BY id DESC
+             LIMIT 40
+         )
+         ORDER BY id ASC",
     )?;
     let rows = stmt
         .query_map([goal_id], |r| {
@@ -148,6 +281,32 @@ fn load_goal_facts_sync(conn: &Connection, goal_id: &str) -> Result<Vec<GoalFact
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+fn has_in_flight_tasks_sync(
+    conn: &Connection,
+    goal_id: &str,
+    exclude_task_id: Option<&str>,
+) -> Result<bool> {
+    let exists: bool = match exclude_task_id {
+        Some(tid) => conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM tasks
+                 WHERE goal_id = ?1 AND id != ?2 AND status IN ('pending', 'running')
+             )",
+            params![goal_id, tid],
+            |r| r.get(0),
+        )?,
+        None => conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM tasks
+                 WHERE goal_id = ?1 AND status IN ('pending', 'running')
+             )",
+            params![goal_id],
+            |r| r.get(0),
+        )?,
+    };
+    Ok(exists)
 }
 
 fn build_goal_view(hdr: GoalHeaderRow, facts: Vec<GoalFactView>) -> GoalView {
@@ -198,6 +357,9 @@ fn header_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GoalHeaderRow> {
 }
 
 pub fn get_goal_sync(conn: &Connection, user_id: &str, goal_id: &str) -> Result<Option<GoalView>> {
+    let Ok(gid) = validate_goal_id(goal_id) else {
+        return Ok(None);
+    };
     let row: Option<GoalHeaderRow> = conn
         .query_row(
             "SELECT g.id, g.thread_id, g.project_id, COALESCE(p.name, ''),
@@ -208,7 +370,7 @@ pub fn get_goal_sync(conn: &Connection, user_id: &str, goal_id: &str) -> Result<
              FROM goals g
              LEFT JOIN projects p ON p.id = g.project_id
              WHERE g.id = ?1 AND g.user_id = ?2",
-            params![goal_id, user_id],
+            params![gid, user_id],
             header_from_row,
         )
         .optional()?;
@@ -301,27 +463,41 @@ pub fn bind_work_order_in_tx(
     task_title: &str,
     now: i64,
 ) -> Result<GoalBindOutcome> {
+    let uid = validate_safe_id(user_id, "invalid user_id")?;
+    let gid = validate_goal_id(goal_id)?;
+    let tid = validate_safe_id(task_id, "invalid task_id")?;
+    let clean_task_title = validate_text_bounds(
+        task_title,
+        1,
+        MAX_GOAL_TITLE_BYTES,
+        "task title must be 1..160 safe bytes",
+    )?;
     struct GoalBindRow {
         status: String,
         project_id: Option<String>,
         artifact_branch: String,
         thread_id: Option<String>,
+        max_iterations: i64,
+        iterations_used: i64,
         max_work_orders: i64,
         work_orders_used: i64,
     }
     let row: Option<GoalBindRow> = tx
         .query_row(
-            "SELECT status, project_id, artifact_branch, thread_id, max_work_orders, work_orders_used
+            "SELECT status, project_id, artifact_branch, thread_id,
+                    max_iterations, iterations_used, max_work_orders, work_orders_used
              FROM goals WHERE id = ?1 AND user_id = ?2",
-            params![goal_id, user_id],
+            params![gid, uid],
             |r| {
                 Ok(GoalBindRow {
                     status: r.get(0)?,
                     project_id: r.get(1)?,
                     artifact_branch: r.get(2)?,
                     thread_id: r.get(3)?,
-                    max_work_orders: r.get(4)?,
-                    work_orders_used: r.get(5)?,
+                    max_iterations: r.get(4)?,
+                    iterations_used: r.get(5)?,
+                    max_work_orders: r.get(6)?,
+                    work_orders_used: r.get(7)?,
                 })
             },
         )
@@ -334,39 +510,70 @@ pub fn bind_work_order_in_tx(
             "cannot dispatch work on a completed or canceled goal",
         ));
     }
+    if g.status != "active" {
+        return Err(invalid(
+            "goal must be active before dispatching a work order",
+        ));
+    }
+    if has_in_flight_tasks_sync(tx, gid, Some(tid))? {
+        return Err(invalid("goal already has an in-flight work order"));
+    }
+    if g.iterations_used > g.max_iterations {
+        let reason = format!("已超出最大自主迭代预算（{} 轮）", g.max_iterations);
+        tx.execute(
+            "UPDATE goals
+             SET status = 'blocked', block_reason = ?3, waiting_reason = '', updated_at = ?4
+             WHERE id = ?1 AND user_id = ?2 AND status = 'active'",
+            params![gid, uid, reason, now],
+        )?;
+        record_audit(
+            tx,
+            uid,
+            "goal_blocked",
+            "blocked",
+            "迭代预算越界",
+            &format!("goal={gid} max_iterations={}", g.max_iterations),
+        )?;
+        return Ok(GoalBindOutcome::BudgetExhausted { reason });
+    }
     if g.work_orders_used >= g.max_work_orders {
         let reason = format!("已达最大工单预算上限（{} 单）", g.max_work_orders);
         tx.execute(
             "UPDATE goals
-             SET status = 'blocked', block_reason = ?2, waiting_reason = '', updated_at = ?3
-             WHERE id = ?1",
-            params![goal_id, reason, now],
+             SET status = 'blocked', block_reason = ?3, waiting_reason = '', updated_at = ?4
+             WHERE id = ?1 AND user_id = ?2 AND status = 'active'",
+            params![gid, uid, reason, now],
         )?;
         record_audit(
             tx,
-            user_id,
+            uid,
             "goal_blocked",
             "blocked",
             "工单预算耗尽",
-            &format!("goal={goal_id} max_work_orders={}", g.max_work_orders),
+            &format!("goal={gid} max_work_orders={}", g.max_work_orders),
         )?;
         return Ok(GoalBindOutcome::BudgetExhausted { reason });
     }
-    let wait_reason = format!("等待节点执行：{}", truncate_bytes(task_title, 120));
-    tx.execute(
+    let next_work_orders = g.work_orders_used.max(0).saturating_add(1);
+    let wait_reason = format!("等待节点执行：{}", truncate_bytes(&clean_task_title, 120));
+    let changed = tx.execute(
         "UPDATE goals
-         SET status = 'waiting', waiting_reason = ?2, block_reason = '',
-             work_orders_used = work_orders_used + 1, updated_at = ?3
-         WHERE id = ?1",
-        params![goal_id, wait_reason, now],
+         SET status = 'waiting', waiting_reason = ?3, block_reason = '',
+             work_orders_used = ?4, updated_at = ?5
+         WHERE id = ?1 AND user_id = ?2 AND status = 'active'
+           AND work_orders_used < max_work_orders",
+        params![gid, uid, wait_reason, next_work_orders, now],
     )?;
+    if changed != 1 {
+        return Err(invalid("goal state changed concurrently"));
+    }
     append_fact_in_tx(
         tx,
-        goal_id,
+        gid,
         "work_order",
-        task_id,
-        task_title,
-        &json!({"task_id": task_id, "branch": g.artifact_branch}),
+        tid,
+        &clean_task_title,
+        &json!({"task_id": tid, "branch": g.artifact_branch}),
         now,
     )?;
     Ok(GoalBindOutcome::Bound {
@@ -409,45 +616,65 @@ pub async fn create_goal_service(
     user_id: &str,
     input: CreateGoalInput,
 ) -> Result<GoalView> {
-    let title = truncate_bytes(input.title.trim(), 160);
-    let objective = truncate_bytes(input.objective.trim(), 4000);
-    if title.is_empty() || objective.is_empty() {
-        return Err(invalid("goal title and objective are required"));
-    }
-    let done_criteria = truncate_bytes(input.done_criteria.as_deref().unwrap_or("").trim(), 2000);
+    let uid = validate_safe_id(user_id, "invalid user_id")?.to_owned();
+    let title = validate_text_bounds(
+        &input.title,
+        1,
+        MAX_GOAL_TITLE_BYTES,
+        "goal title must be 1..160 safe bytes",
+    )?;
+    let objective = validate_text_bounds(
+        &input.objective,
+        1,
+        MAX_GOAL_OBJECTIVE_BYTES,
+        "goal objective must be 1..4000 safe bytes",
+    )?;
+    let done_criteria = validate_text_bounds(
+        input.done_criteria.as_deref().unwrap_or(""),
+        0,
+        MAX_GOAL_CRITERIA_BYTES,
+        "done_criteria must be <=2000 safe bytes",
+    )?;
     let risk_tier = input.risk_tier.unwrap_or(1);
     if !(0..=2).contains(&risk_tier) {
         return Err(invalid("risk_tier must be 0, 1, or 2"));
     }
-    let max_iterations = input
-        .max_iterations
-        .unwrap_or(DEFAULT_MAX_ITERATIONS)
-        .clamp(1, MAX_ALLOWED_ITERATIONS);
-    let max_work_orders = input
-        .max_work_orders
-        .unwrap_or(DEFAULT_MAX_WORK_ORDERS)
-        .clamp(1, MAX_ALLOWED_WORK_ORDERS);
+    let max_iterations = match input.max_iterations {
+        Some(v) if v < 1 => return Err(invalid("max_iterations must be at least 1")),
+        Some(v) => v.min(MAX_ALLOWED_ITERATIONS),
+        None => DEFAULT_MAX_ITERATIONS,
+    };
+    let max_work_orders = match input.max_work_orders {
+        Some(v) if v < 1 => return Err(invalid("max_work_orders must be at least 1")),
+        Some(v) => v.min(MAX_ALLOWED_WORK_ORDERS),
+        None => DEFAULT_MAX_WORK_ORDERS,
+    };
     let auto_start = input.auto_start.unwrap_or(true);
-    let project_query = input
+    let project_query = match input
         .project
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let requested_thread = input
-        .thread_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| {
-            !s.is_empty() && !s.eq_ignore_ascii_case("new") && !s.eq_ignore_ascii_case("none")
-        })
-        .map(str::to_owned);
-    let uid = user_id.to_owned();
+    {
+        Some(p) => Some(validate_text_bounds(
+            p,
+            1,
+            128,
+            "invalid project reference",
+        )?),
+        None => None,
+    };
+    let requested_thread = match input.thread_id.as_deref().map(str::trim).filter(|s| {
+        !s.is_empty() && !s.eq_ignore_ascii_case("new") && !s.eq_ignore_ascii_case("none")
+    }) {
+        Some(tid) => Some(validate_safe_id(tid, "invalid thread_id")?.to_owned()),
+        None => None,
+    };
 
     let view = hub
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = now_unix();
             let resolved_project = match project_query.as_deref() {
                 Some(q) => {
@@ -597,10 +824,12 @@ pub fn on_task_finished_in_tx(
         status: String,
         max_iterations: i64,
         iterations_used: i64,
+        max_work_orders: i64,
+        work_orders_used: i64,
     }
     let g_row: Option<GoalStateRow> = tx
         .query_row(
-            "SELECT title, status, max_iterations, iterations_used
+            "SELECT title, status, max_iterations, iterations_used, max_work_orders, work_orders_used
              FROM goals WHERE id = ?1 AND user_id = ?2",
             params![goal_id, user_id],
             |r| {
@@ -609,6 +838,8 @@ pub fn on_task_finished_in_tx(
                     status: r.get(1)?,
                     max_iterations: r.get(2)?,
                     iterations_used: r.get(3)?,
+                    max_work_orders: r.get(4)?,
+                    work_orders_used: r.get(5)?,
                 })
             },
         )
@@ -647,7 +878,9 @@ pub fn on_task_finished_in_tx(
             fk,
             "env" | "auth" | "sandbox" | "timeout" | "stuck" | "merge_conflict"
         );
-        if non_recoverable || goal.iterations_used >= goal.max_iterations {
+        let iter_exhausted = goal.iterations_used >= goal.max_iterations;
+        let wo_exhausted = goal.work_orders_used >= goal.max_work_orders;
+        if non_recoverable || iter_exhausted || wo_exhausted {
             let reason = if non_recoverable {
                 let detail = receipt
                     .map(|r| r.summary.as_str())
@@ -659,16 +892,21 @@ pub fn on_task_finished_in_tx(
                     fk,
                     truncate_bytes(detail, 180)
                 )
-            } else {
+            } else if iter_exhausted {
                 format!(
                     "已达最大自主迭代预算（{} 轮），等待人工介入",
                     goal.max_iterations
                 )
+            } else {
+                format!(
+                    "工单失败且已达最大工单预算上限（{} 单），等待人工介入",
+                    goal.max_work_orders
+                )
             };
             tx.execute(
-                "UPDATE goals SET status = 'blocked', block_reason = ?2, waiting_reason = '', updated_at = ?3
-                 WHERE id = ?1",
-                params![goal_id, reason, now],
+                "UPDATE goals SET status = 'blocked', block_reason = ?3, waiting_reason = '', updated_at = ?4
+                 WHERE id = ?1 AND user_id = ?2 AND status NOT IN ('done', 'canceled')",
+                params![goal_id, user_id, reason, now],
             )?;
             record_audit(
                 tx,
@@ -692,9 +930,20 @@ pub fn on_task_finished_in_tx(
             goal.max_iterations
         );
         tx.execute(
-            "UPDATE goals SET status = 'blocked', block_reason = ?2, waiting_reason = '', updated_at = ?3
-             WHERE id = ?1",
-            params![goal_id, reason, now],
+            "UPDATE goals SET status = 'blocked', block_reason = ?3, waiting_reason = '', updated_at = ?4
+             WHERE id = ?1 AND user_id = ?2 AND status NOT IN ('done', 'canceled')",
+            params![goal_id, user_id, reason, now],
+        )?;
+        record_audit(
+            tx,
+            user_id,
+            "goal_blocked",
+            "blocked",
+            &goal.title,
+            &format!(
+                "goal={goal_id} max_iterations={} from_task={task_id}",
+                goal.max_iterations
+            ),
         )?;
         return Ok(Some(GoalTaskTransition::Blocked {
             goal_id,
@@ -703,11 +952,23 @@ pub fn on_task_finished_in_tx(
         }));
     }
 
-    tx.execute(
-        "UPDATE goals SET status = 'active', waiting_reason = '', block_reason = '', updated_at = ?2
-         WHERE id = ?1",
-        params![goal_id, now],
+    if has_in_flight_tasks_sync(tx, &goal_id, Some(task_id))? {
+        tx.execute(
+            "UPDATE goals SET updated_at = ?3
+             WHERE id = ?1 AND user_id = ?2 AND status NOT IN ('done', 'canceled')",
+            params![goal_id, user_id, now],
+        )?;
+        return Ok(None);
+    }
+
+    let changed = tx.execute(
+        "UPDATE goals SET status = 'active', waiting_reason = '', block_reason = '', updated_at = ?3
+         WHERE id = ?1 AND user_id = ?2 AND status NOT IN ('done', 'canceled')",
+        params![goal_id, user_id, now],
     )?;
+    if changed == 0 {
+        return Ok(None);
+    }
     record_audit(
         tx,
         user_id,
@@ -758,13 +1019,18 @@ pub async fn complete_goal_service(
     summary: &str,
     human_override: bool,
 ) -> Result<(GoalView, bool)> {
-    let uid = user_id.to_owned();
-    let gid = goal_id.to_owned();
-    let sum = truncate_bytes(summary.trim(), 2000);
+    let uid = validate_safe_id(user_id, "invalid user_id")?.to_owned();
+    let gid = validate_goal_id(goal_id)?.to_owned();
+    let sum = validate_text_bounds(
+        summary,
+        0,
+        MAX_GOAL_SUMMARY_BYTES,
+        "goal summary must be <=2000 safe bytes",
+    )?;
     let (view, marked_done, notify_msg) = hub
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = now_unix();
             let Some(goal) = get_goal_sync(&tx, &uid, &gid)? else {
                 return Err(denied());
@@ -772,26 +1038,51 @@ pub async fn complete_goal_service(
             if matches!(goal.status.as_str(), "done" | "canceled") {
                 return Err(invalid("goal is already finished"));
             }
+            if has_in_flight_tasks_sync(&tx, &gid, None)? {
+                return Err(invalid(
+                    "cannot complete goal while a work order is still running",
+                ));
+            }
 
             if !human_override {
-                let has_fact = goal
-                    .facts
-                    .iter()
-                    .any(|f| matches!(f.kind.as_str(), "receipt" | "evidence" | "review" | "human"));
+                if goal.status == "blocked" {
+                    return Err(invalid(
+                        "blocked goal cannot be completed without human override",
+                    ));
+                }
+                let has_fact: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM goal_facts
+                         WHERE goal_id = ?1 AND kind IN ('receipt', 'evidence', 'review', 'human')
+                     )",
+                    params![gid],
+                    |r| r.get(0),
+                )?;
                 if !has_fact {
                     return Err(invalid(
                         "完成判据未满足：尚无任何真实执行回执、信源证据或验收记录，禁止空口标记完成",
                     ));
                 }
-                // For code projects, verify latest writable receipt passed all gates.
+                // For code projects, verify true latest writable receipt across ALL goal_facts passed all gates.
                 if goal.project_id.is_some() {
-                    let latest_code_receipt = goal
-                        .facts
-                        .iter()
-                        .rev()
-                        .filter(|f| f.kind == "receipt")
-                        .find_map(|f| serde_json::from_value::<TaskReceipt>(f.payload.clone()).ok())
-                        .filter(|r| !r.files_changed.is_empty() || !r.gates.is_empty());
+                    let mut rec_stmt = tx.prepare(
+                        "SELECT payload_json FROM goal_facts
+                         WHERE goal_id = ?1 AND kind = 'receipt'
+                         ORDER BY id DESC",
+                    )?;
+                    let mut rows = rec_stmt.query(params![gid])?;
+                    let mut latest_code_receipt: Option<TaskReceipt> = None;
+                    while let Some(row) = rows.next()? {
+                        let raw: String = row.get(0)?;
+                        if let Ok(rec) = serde_json::from_str::<TaskReceipt>(&raw) {
+                            if !rec.files_changed.is_empty() || !rec.gates.is_empty() {
+                                latest_code_receipt = Some(rec);
+                                break;
+                            }
+                        }
+                    }
+                    drop(rows);
+                    drop(rec_stmt);
                     if let Some(rec) = latest_code_receipt {
                         let any_gate_failed = rec.gates.iter().any(|g| g.status == "fail");
                         if rec.outcome != "ok" || any_gate_failed {
@@ -801,18 +1092,19 @@ pub async fn complete_goal_service(
                         }
                     }
                 }
-                // High-risk Tier 2 requires explicit human sign-off before transitioning to done.
-                let has_human_approval = goal
-                    .facts
-                    .iter()
-                    .any(|f| f.kind == "human" && f.payload["approved"].as_bool() == Some(true));
-                if goal.risk_tier == 2 && !has_human_approval {
+                // High-risk Tier 2 ALWAYS requires explicit final human sign-off (`human_override = true`
+                // via `complete` action) after objective checks pass; earlier startup/midway `approve`
+                // facts must never allow autonomous `active -> done` bypass.
+                if goal.risk_tier == 2 {
                     let wait_msg = "高风险目标（Tier 2）已通过客观检查，等待人工最终确认交付";
-                    tx.execute(
-                        "UPDATE goals SET status = 'waiting', waiting_reason = ?2, block_reason = '', updated_at = ?3
-                         WHERE id = ?1",
-                        params![gid, wait_msg, now],
+                    let changed = tx.execute(
+                        "UPDATE goals SET status = 'waiting', waiting_reason = ?3, block_reason = '', updated_at = ?4
+                         WHERE id = ?1 AND user_id = ?2 AND status IN ('active', 'waiting')",
+                        params![gid, uid, wait_msg, now],
                     )?;
+                    if changed != 1 {
+                        return Err(invalid("goal state changed concurrently"));
+                    }
                     if !sum.is_empty() {
                         append_fact_in_tx(&tx, &gid, "note", "", "待最终确认摘要", &json!({"summary": sum}), now)?;
                     }
@@ -838,7 +1130,7 @@ pub async fn complete_goal_service(
                     "human",
                     "",
                     "人工确认交付",
-                    &json!({"approved": true, "note": sum}),
+                    &json!({"approved": true, "final_signoff": true, "note": sum}),
                     now,
                 )?;
             }
@@ -846,11 +1138,15 @@ pub async fn complete_goal_service(
             if !sum.is_empty() {
                 append_fact_in_tx(&tx, &gid, "note", "", "最终交付结论", &json!({"summary": sum}), now)?;
             }
-            tx.execute(
-                "UPDATE goals SET status = 'done', waiting_reason = '', block_reason = '', updated_at = ?2
-                 WHERE id = ?1",
-                params![gid, now],
+            let prev_status = goal.status.clone();
+            let changed = tx.execute(
+                "UPDATE goals SET status = 'done', waiting_reason = '', block_reason = '', updated_at = ?3
+                 WHERE id = ?1 AND user_id = ?2 AND status = ?4",
+                params![gid, uid, now, prev_status],
             )?;
+            if changed != 1 {
+                return Err(invalid("goal state changed concurrently"));
+            }
             let delivery_body = format!(
                 "**[目标已完成 · {}]**\n\n{}",
                 goal.title,
@@ -890,36 +1186,51 @@ pub async fn record_goal_fact_service(
     title: &str,
     payload: Value,
 ) -> Result<GoalView> {
-    if !matches!(kind, "evidence" | "review" | "note" | "human") {
-        return Err(invalid(
-            "fact kind must be evidence, review, note, or human",
-        ));
+    let uid = validate_safe_id(user_id, "invalid user_id")?.to_owned();
+    let gid = validate_goal_id(goal_id)?.to_owned();
+    let clean_kind = kind.trim();
+    if !matches!(clean_kind, "evidence" | "review" | "note") {
+        return Err(invalid("fact kind must be evidence, review, or note"));
     }
-    let clean_title = truncate_bytes(title.trim(), 180);
-    if clean_title.is_empty() {
-        return Err(invalid("fact title is required"));
+    let clean_title = validate_text_bounds(
+        title,
+        1,
+        MAX_FACT_TITLE_BYTES,
+        "fact title must be 1..180 safe bytes",
+    )?;
+    let raw_payload =
+        serde_json::to_string(&payload).map_err(|_| invalid("invalid fact payload"))?;
+    if raw_payload.len() > MAX_FACT_PAYLOAD_INPUT_BYTES {
+        return Err(invalid("fact payload exceeds maximum size"));
     }
-    let uid = user_id.to_owned();
-    let gid = goal_id.to_owned();
-    let k = kind.to_owned();
+    let k = clean_kind.to_owned();
     let view = hub
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM goals WHERE id = ?1 AND user_id = ?2)",
-                params![gid, uid],
-                |r| r.get(0),
-            )?;
-            if !exists {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM goals WHERE id = ?1 AND user_id = ?2",
+                    params![gid, uid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(cur_status) = status else {
                 return Err(denied());
+            };
+            if matches!(cur_status.as_str(), "done" | "canceled") {
+                return Err(invalid("goal is already finished"));
             }
             let now = now_unix();
             append_fact_in_tx(&tx, &gid, &k, "", &clean_title, &payload, now)?;
-            tx.execute(
-                "UPDATE goals SET updated_at = ?2 WHERE id = ?1",
-                params![gid, now],
+            let changed = tx.execute(
+                "UPDATE goals SET updated_at = ?3
+                 WHERE id = ?1 AND user_id = ?2 AND status NOT IN ('done', 'canceled')",
+                params![gid, uid, now],
             )?;
+            if changed != 1 {
+                return Err(invalid("goal is already finished"));
+            }
             let v = get_goal_sync(&tx, &uid, &gid)?.ok_or_else(denied)?;
             tx.commit()?;
             Ok(v)
@@ -941,22 +1252,32 @@ pub async fn pause_or_block_goal_service(
     target_status: &str,
     reason: &str,
 ) -> Result<GoalView> {
+    let uid = validate_safe_id(user_id, "invalid user_id")?.to_owned();
+    let gid = validate_goal_id(goal_id)?.to_owned();
     if !matches!(target_status, "waiting" | "blocked") {
         return Err(invalid("target_status must be waiting or blocked"));
     }
-    let clean_reason = truncate_bytes(reason.trim(), 300);
-    let uid = user_id.to_owned();
-    let gid = goal_id.to_owned();
+    let clean_reason = validate_text_bounds(
+        reason,
+        1,
+        MAX_GOAL_REASON_BYTES,
+        "reason must be 1..1000 safe bytes",
+    )?;
     let st = target_status.to_owned();
     let view = hub
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let Some(goal) = get_goal_sync(&tx, &uid, &gid)? else {
                 return Err(denied());
             };
             if matches!(goal.status.as_str(), "done" | "canceled") {
                 return Err(invalid("goal is already finished"));
+            }
+            if st == "waiting" && goal.status == "blocked" {
+                return Err(invalid(
+                    "blocked goal cannot transition to waiting without resume",
+                ));
             }
             let now = now_unix();
             let (wait_r, blk_r) = if st == "waiting" {
@@ -964,11 +1285,15 @@ pub async fn pause_or_block_goal_service(
             } else {
                 ("", clean_reason.as_str())
             };
-            tx.execute(
-                "UPDATE goals SET status = ?2, waiting_reason = ?3, block_reason = ?4, updated_at = ?5
-                 WHERE id = ?1",
-                params![gid, st, wait_r, blk_r, now],
+            let prev_status = goal.status.clone();
+            let changed = tx.execute(
+                "UPDATE goals SET status = ?3, waiting_reason = ?4, block_reason = ?5, updated_at = ?6
+                 WHERE id = ?1 AND user_id = ?2 AND status = ?7",
+                params![gid, uid, st, wait_r, blk_r, now, prev_status],
             )?;
+            if changed != 1 {
+                return Err(invalid("goal state changed concurrently"));
+            }
             let header = if st == "waiting" {
                 format!("**[目标等待确认 · {}]**", goal.title)
             } else {
@@ -1012,62 +1337,93 @@ pub async fn apply_goal_action_service(
     action: &str,
     note: Option<&str>,
 ) -> Result<GoalView> {
+    let uid = validate_safe_id(user_id, "invalid user_id")?.to_owned();
+    let gid = validate_goal_id(goal_id)?.to_owned();
     let act = action.trim().to_ascii_lowercase();
-    let note_str = truncate_bytes(note.unwrap_or("").trim(), 1000);
+    let note_str = validate_text_bounds(
+        note.unwrap_or(""),
+        0,
+        MAX_GOAL_NOTE_BYTES,
+        "goal note must be <=1000 safe bytes",
+    )?;
     match act.as_str() {
         "complete" => {
-            let (view, _) = complete_goal_service(hub, user_id, goal_id, &note_str, true).await?;
+            let (view, _) = complete_goal_service(hub, &uid, &gid, &note_str, true).await?;
             return Ok(view);
         }
         "approve" | "resume" | "pause" | "cancel" => {}
         _ => return Err(invalid("unsupported goal action")),
     }
 
-    let uid = user_id.to_owned();
-    let gid = goal_id.to_owned();
+    let uid_db = uid.clone();
+    let gid_db = gid.clone();
     let act_db = act.clone();
     let note_db = note_str.clone();
     let (view, notify_nodes, affected_tasks, should_drive) = hub
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = now_unix();
-            let Some(goal) = get_goal_sync(&tx, &uid, &gid)? else {
+            let Some(goal) = get_goal_sync(&tx, &uid_db, &gid_db)? else {
                 return Err(denied());
             };
             let mut notify_nodes: Vec<String> = Vec::new();
             let mut affected_tasks: Vec<(String, &'static str)> = Vec::new();
             let mut should_drive = false;
+            let prev_status = goal.status.clone();
 
             match act_db.as_str() {
                 "approve" | "resume" => {
                     if matches!(goal.status.as_str(), "done" | "canceled") {
                         return Err(invalid("completed or canceled goal cannot be resumed"));
                     }
+                    if act_db == "approve" && goal.status != "waiting" {
+                        return Err(invalid("only waiting goals can be approved"));
+                    }
+                    if act_db == "resume" && !matches!(goal.status.as_str(), "waiting" | "blocked")
+                    {
+                        return Err(invalid("only waiting or blocked goals can be resumed"));
+                    }
+                    if has_in_flight_tasks_sync(&tx, &gid_db, None)? {
+                        return Err(invalid(
+                            "cannot approve or resume goal while a work order is still running",
+                        ));
+                    }
+                    // Grant 2 extra iterations (up to hard ceiling) if user explicitly resumes a budget-exhausted goal.
+                    let bumped_max = if goal.iterations_used >= goal.max_iterations {
+                        if goal.iterations_used >= MAX_ALLOWED_ITERATIONS {
+                            return Err(invalid(
+                                "goal has reached maximum allowed iterations (12)",
+                            ));
+                        }
+                        goal.iterations_used
+                            .max(0)
+                            .saturating_add(2)
+                            .min(MAX_ALLOWED_ITERATIONS)
+                    } else {
+                        goal.max_iterations
+                    };
                     let approved = act_db == "approve";
                     append_fact_in_tx(
                         &tx,
-                        &gid,
+                        &gid_db,
                         "human",
                         "",
                         if approved { "人工批准继续" } else { "人工恢复/补充指令" },
                         &json!({"approved": approved, "note": note_db}),
                         now,
                     )?;
-                    // Grant 2 extra iterations if user explicitly resumes a budget-exhausted blocked goal.
-                    let bumped_max = if goal.iterations_used >= goal.max_iterations {
-                        (goal.iterations_used + 2).min(MAX_ALLOWED_ITERATIONS)
-                    } else {
-                        goal.max_iterations
-                    };
-                    tx.execute(
+                    let changed = tx.execute(
                         "UPDATE goals
                          SET status = 'active', waiting_reason = '', block_reason = '',
-                             max_iterations = ?2, updated_at = ?3
-                         WHERE id = ?1",
-                        params![gid, bumped_max, now],
+                             max_iterations = ?3, updated_at = ?4
+                         WHERE id = ?1 AND user_id = ?2 AND status = ?5",
+                        params![gid_db, uid_db, bumped_max, now, prev_status],
                     )?;
-                    record_audit(&tx, &uid, "goal_resume", "active", &goal.title, &gid)?;
+                    if changed != 1 {
+                        return Err(invalid("goal state changed concurrently"));
+                    }
+                    record_audit(&tx, &uid_db, "goal_resume", "active", &goal.title, &gid_db)?;
                     should_drive = true;
                 }
                 "pause" => {
@@ -1079,12 +1435,15 @@ pub async fn apply_goal_action_service(
                     } else {
                         note_db
                     };
-                    tx.execute(
-                        "UPDATE goals SET status = 'waiting', waiting_reason = ?2, updated_at = ?3
-                         WHERE id = ?1",
-                        params![gid, reason, now],
+                    let changed = tx.execute(
+                        "UPDATE goals SET status = 'waiting', waiting_reason = ?3, updated_at = ?4
+                         WHERE id = ?1 AND user_id = ?2 AND status = ?5",
+                        params![gid_db, uid_db, reason, now, prev_status],
                     )?;
-                    record_audit(&tx, &uid, "goal_pause", "waiting", &goal.title, &gid)?;
+                    if changed != 1 {
+                        return Err(invalid("goal state changed concurrently"));
+                    }
+                    record_audit(&tx, &uid_db, "goal_pause", "waiting", &goal.title, &gid_db)?;
                 }
                 "cancel" => {
                     if matches!(goal.status.as_str(), "done" | "canceled") {
@@ -1097,7 +1456,7 @@ pub async fn apply_goal_action_service(
                          WHERE t.goal_id = ?1 AND t.status IN ('pending', 'running')",
                     )?;
                     let rows: Vec<(String, Option<String>)> = stmt
-                        .query_map([&gid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .query_map([&gid_db], |r| Ok((r.get(0)?, r.get(1)?)))?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     drop(stmt);
                     for (tid, nid) in rows {
@@ -1109,56 +1468,68 @@ pub async fn apply_goal_action_service(
                         }
                     }
                     tx.execute(
-                        "UPDATE tasks SET status = 'canceled', revision = revision + 1, updated_at = ?2
+                        "UPDATE tasks
+                         SET status = 'canceled',
+                             revision = MIN(MAX(revision, 0), 9223372036854775806) + 1,
+                             updated_at = ?2
                          WHERE goal_id = ?1 AND status IN ('pending', 'running')",
-                        params![gid, now],
+                        params![gid_db, now],
                     )?;
                     tx.execute(
                         "UPDATE node_jobs SET status = 'failed', lease_hash = NULL, lease_until = NULL, updated_at = ?2
                          WHERE task_id IN (SELECT id FROM tasks WHERE goal_id = ?1)
                            AND status IN ('queued', 'running')",
-                        params![gid, now],
+                        params![gid_db, now],
                     )?;
-                    tx.execute(
-                        "UPDATE goals SET status = 'canceled', waiting_reason = '', block_reason = '', updated_at = ?2
-                         WHERE id = ?1",
-                        params![gid, now],
+                    let changed = tx.execute(
+                        "UPDATE goals SET status = 'canceled', waiting_reason = '', block_reason = '', updated_at = ?3
+                         WHERE id = ?1 AND user_id = ?2 AND status = ?4",
+                        params![gid_db, uid_db, now, prev_status],
                     )?;
-                    record_audit(&tx, &uid, "goal_cancel", "canceled", &goal.title, &gid)?;
+                    if changed != 1 {
+                        return Err(invalid("goal state changed concurrently"));
+                    }
+                    record_audit(&tx, &uid_db, "goal_cancel", "canceled", &goal.title, &gid_db)?;
                 }
                 _ => unreachable!(),
             }
 
-            let updated = get_goal_sync(&tx, &uid, &gid)?.ok_or_else(denied)?;
+            let updated = get_goal_sync(&tx, &uid_db, &gid_db)?.ok_or_else(denied)?;
             tx.commit()?;
             Ok((updated, notify_nodes, affected_tasks, should_drive))
         })
         .await?;
 
     for nid in notify_nodes {
-        hub.node_waiters.notify(user_id, &nid);
+        hub.node_waiters.notify(&uid, &nid);
     }
     hub.events.emit(
-        user_id,
+        &uid,
         "goal",
         json!({"goal_id": view.id, "status": view.status, "action": act}),
     );
     for (tid, st) in affected_tasks {
         hub.events.emit(
-            user_id,
+            &uid,
             "task",
             json!({"task_id": tid, "goal_id": view.id, "status": st}),
         );
     }
     if should_drive {
-        spawn_goal_driver(hub.clone(), user_id.to_owned(), view.id.clone());
+        spawn_goal_driver(hub.clone(), uid, view.id.clone());
     }
     Ok(view)
 }
 
 pub fn spawn_goal_driver(hub: Hub, user_id: String, goal_id: String) {
     tokio::spawn(async move {
-        drive_goal_turn(hub, user_id, goal_id).await;
+        drive_goal_turn_inner(hub, user_id, goal_id, false).await;
+    });
+}
+
+pub fn spawn_goal_driver_from_task(hub: Hub, user_id: String, goal_id: String) {
+    tokio::spawn(async move {
+        drive_goal_turn_inner(hub, user_id, goal_id, true).await;
     });
 }
 
@@ -1191,172 +1562,246 @@ fn format_goal_facts_for_prompt(facts: &[GoalFactView]) -> String {
 /// Event-driven autonomous Goal wakeup turn: reads ONLY structured Goal state & facts,
 /// checks hard budget guardrails, and lets the Brain dynamically choose the next primitive.
 pub async fn drive_goal_turn(hub: Hub, user_id: String, goal_id: String) {
-    let gate = hub.user_gate(&user_id);
-    let _guard = gate.lock_owned().await;
+    drive_goal_turn_inner(hub, user_id, goal_id, false).await;
+}
 
-    let uid_claim = user_id.clone();
-    let gid_claim = goal_id.clone();
-    let claimed = hub
-        .db
-        .write(move |conn| -> Result<Option<GoalView>> {
-            let tx = conn.transaction()?;
-            let Some(goal) = get_goal_sync(&tx, &uid_claim, &gid_claim)? else {
-                return Ok(None);
-            };
-            if goal.status != "active" {
-                return Ok(None);
-            }
-            let now = now_unix();
-            if goal.iterations_used >= goal.max_iterations {
-                let reason = format!(
-                    "已达最大自治轮数上限（{} 轮），等待人工裁决",
-                    goal.max_iterations
-                );
-                tx.execute(
-                    "UPDATE goals SET status = 'blocked', block_reason = ?2, waiting_reason = '', updated_at = ?3
-                     WHERE id = ?1",
-                    params![gid_claim, reason, now],
-                )?;
-                let body = format!("**[目标受阻 · {}]**\n\n{reason}", goal.title);
-                tx.execute(
-                    "INSERT INTO messages(user_id, thread_id, role, content, status, created_at)
-                     VALUES (?1, ?2, 'assistant', ?3, 'complete', ?4)",
-                    params![uid_claim, goal.thread_id, body, now],
-                )?;
-                tx.commit()?;
-                return Ok(None);
-            }
-            tx.execute(
-                "UPDATE goals SET iterations_used = iterations_used + 1, updated_at = ?2 WHERE id = ?1",
-                params![gid_claim, now],
-            )?;
-            let updated = get_goal_sync(&tx, &uid_claim, &gid_claim)?;
-            tx.commit()?;
-            Ok(updated)
-        })
-        .await;
+enum ClaimOutcome {
+    Claimed(Box<GoalView>),
+    BlockedByBudget { reason: String },
+    Skip,
+}
 
-    let Ok(Some(goal)) = claimed else {
+async fn drive_goal_turn_inner(hub: Hub, user_id: String, goal_id: String, from_task_wakeup: bool) {
+    let Ok(uid_clean) = validate_safe_id(&user_id, "invalid user_id").map(str::to_owned) else {
+        return;
+    };
+    let Ok(gid_clean) = validate_goal_id(&goal_id).map(str::to_owned) else {
+        return;
+    };
+    let Some(mut drive_guard) = GoalDriveGuard::try_acquire(&hub, &gid_clean, from_task_wakeup)
+    else {
         return;
     };
 
-    let facts_block = format_goal_facts_for_prompt(&goal.facts);
-    let criteria = if goal.done_criteria.is_empty() {
-        "（无显式附加条款，需具备可验证的真实客观回执或信源证据）"
-    } else {
-        goal.done_criteria.as_str()
-    };
-    let proj_line = if goal.project_name.is_empty() {
-        "无绑定代码项目".to_owned()
-    } else {
-        format!(
-            "项目=`{}` | 持久分支=`{}`",
-            goal.project_name, goal.artifact_branch
-        )
-    };
-    let instruction = format!(
-        "[GOAL_ORCHESTRATION_TURN]\n\
-         当前正在自主推进目标「{}」（goal_id=`{}`，风险分级=Tier {}，{}）。\n\
-         剩余预算：轮次 {}/{} | 工单 {}/{}。\n\
-         目标描述：{}\n\
-         完成判据：{}\n\n\
-         【已采集的不可篡改结构化事实】\n{}\n\n\
-         请基于上述结构化事实，自由选择最合适的下一步原子动作（不拘泥固定流程）：\n\
-         1. 需要查代码/写代码/跑校验/独立只读审查 → 调用 `dispatch_node(goal_id=\"{}\", ...)`；\n\
-         2. 需要同事提供资料或验收 → 调用 `delegate_colleague(...)` 并用 `manage_goal(action=\"wait_human\", ...)` 说明等待事项；\n\
-         3. 遇到高风险拍板或歧义 → 调用 `manage_goal(action=\"wait_human\", goal_id=\"{}\", reason=...)`；\n\
-         4. 客观证据已满足完成判据 → 调用 `manage_goal(action=\"complete\", goal_id=\"{}\", summary=...)`。",
-        goal.title,
-        goal.id,
-        goal.risk_tier,
-        proj_line,
-        goal.iterations_used,
-        goal.max_iterations,
-        goal.work_orders_used,
-        goal.max_work_orders,
-        goal.objective,
-        criteria,
-        facts_block,
-        goal.id,
-        goal.id,
-        goal.id,
-    );
-    let suffix = "\n\n=== 当前运行模式：Goal 自主推进调度回合 ===\n\
-        - 你只负责基于结构化事实做下一步决策并调用原子工具，不要复述长篇原始日志。\n\
-        - 严禁空口宣布完成：只有在【已采集的结构化事实】满足完成判据时才调用 `manage_goal(action=\"complete\")`。\n\
-        - 如派发节点任务，务必带上 `goal_id` 参数以自动绑定持久分支、项目规范与回流唤醒。";
+    loop {
+        let gate = hub.user_gate(&uid_clean);
+        let _user_guard = gate.lock_owned().await;
 
-    let out = crate::brain::run_headless_with_thread(
-        &hub,
-        &user_id,
-        &instruction,
-        suffix,
-        GOAL_ORCHESTRATOR_TOOLS,
-        goal.thread_id.clone(),
-    )
-    .await;
-
-    // Prevent runaway active loops: if the turn ended without transitioning Goal out of `active`
-    // (no work_order dispatched, no wait_human/complete/block called), safely park in `waiting`.
-    let uid_chk = user_id.clone();
-    let gid_chk = goal_id.clone();
-    let reply_text = out
-        .as_ref()
-        .map(|o| o.reply.trim().to_owned())
-        .unwrap_or_default();
-    let parked = hub
-        .db
-        .write(move |conn| -> Result<Option<(String, Option<String>, String)>> {
-            let tx = conn.transaction()?;
-            let Some(cur) = get_goal_sync(&tx, &uid_chk, &gid_chk)? else {
-                return Ok(None);
-            };
-            if cur.status != "active" {
-                return Ok(None);
-            }
-            let now = now_unix();
-            let reason = if let Err(ref err) = out {
-                let r = format!("调度回合失败：{}", err.1);
-                tx.execute(
-                    "UPDATE goals SET status = 'blocked', block_reason = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![gid_chk, r, now],
-                )?;
-                r
-            } else {
-                let r = if reply_text.is_empty() {
-                    "本轮未派发新动作，等待人工确认或补充指示".to_owned()
-                } else {
-                    truncate_bytes(&reply_text, 240)
+        let uid_claim = uid_clean.clone();
+        let gid_claim = gid_clean.clone();
+        let claimed = hub
+            .db
+            .write(move |conn| -> Result<ClaimOutcome> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let Some(goal) = get_goal_sync(&tx, &uid_claim, &gid_claim)? else {
+                    return Ok(ClaimOutcome::Skip);
                 };
-                tx.execute(
-                    "UPDATE goals SET status = 'waiting', waiting_reason = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![gid_chk, r, now],
+                if goal.status != "active" || has_in_flight_tasks_sync(&tx, &gid_claim, None)? {
+                    return Ok(ClaimOutcome::Skip);
+                }
+                let now = now_unix();
+                if goal.iterations_used >= goal.max_iterations {
+                    let reason = format!(
+                        "已达最大自治轮数上限（{} 轮），等待人工裁决",
+                        goal.max_iterations
+                    );
+                    let changed = tx.execute(
+                        "UPDATE goals SET status = 'blocked', block_reason = ?3, waiting_reason = '', updated_at = ?4
+                         WHERE id = ?1 AND user_id = ?2 AND status = 'active'",
+                        params![gid_claim, uid_claim, reason, now],
+                    )?;
+                    if changed != 1 {
+                        return Ok(ClaimOutcome::Skip);
+                    }
+                    let body = format!("**[目标受阻 · {}]**\n\n{reason}", goal.title);
+                    tx.execute(
+                        "INSERT INTO messages(user_id, thread_id, role, content, status, created_at)
+                         VALUES (?1, ?2, 'assistant', ?3, 'complete', ?4)",
+                        params![uid_claim, goal.thread_id, body, now],
+                    )?;
+                    record_audit(
+                        &tx,
+                        &uid_claim,
+                        "goal_blocked",
+                        "blocked",
+                        &goal.title,
+                        &format!("goal={gid_claim} max_iterations={}", goal.max_iterations),
+                    )?;
+                    tx.commit()?;
+                    return Ok(ClaimOutcome::BlockedByBudget { reason });
+                }
+                let next_iter = goal.iterations_used.max(0).saturating_add(1);
+                let changed = tx.execute(
+                    "UPDATE goals SET iterations_used = ?3, updated_at = ?4
+                     WHERE id = ?1 AND user_id = ?2 AND status = 'active'
+                       AND iterations_used < max_iterations",
+                    params![gid_claim, uid_claim, next_iter, now],
                 )?;
-                r
-            };
-            let msg_body = format!(
-                "**[目标暂停 · {}]**\n\n{}",
-                cur.title,
-                if reply_text.is_empty() { &reason } else { &reply_text }
-            );
-            tx.execute(
-                "INSERT INTO messages(user_id, thread_id, role, content, status, created_at)
-                 VALUES (?1, ?2, 'assistant', ?3, 'complete', ?4)",
-                params![uid_chk, cur.thread_id, truncate_bytes(&msg_body, 16_000), now],
-            )?;
-            tx.commit()?;
-            Ok(Some((cur.title, cur.thread_id, reason)))
-        })
+                if changed != 1 {
+                    return Ok(ClaimOutcome::Skip);
+                }
+                let Some(updated) = get_goal_sync(&tx, &uid_claim, &gid_claim)? else {
+                    return Ok(ClaimOutcome::Skip);
+                };
+                tx.commit()?;
+                Ok(ClaimOutcome::Claimed(Box::new(updated)))
+            })
+            .await;
+
+        let goal = match claimed {
+            Ok(ClaimOutcome::Claimed(g)) => *g,
+            Ok(ClaimOutcome::BlockedByBudget { reason }) => {
+                hub.events.emit(
+                    &uid_clean,
+                    "goal",
+                    json!({"goal_id": gid_clean, "status": "blocked", "reason": reason}),
+                );
+                hub.events
+                    .emit(&uid_clean, "message", json!({"goal_id": gid_clean}));
+                break;
+            }
+            Ok(ClaimOutcome::Skip) | Err(_) => break,
+        };
+
+        let claimed_work_orders = goal.work_orders_used;
+        drive_guard.set_claimed_work_orders(claimed_work_orders);
+
+        let facts_block = format_goal_facts_for_prompt(&goal.facts);
+        let criteria = if goal.done_criteria.is_empty() {
+            "（无显式附加条款，需具备可验证的真实客观回执或信源证据）"
+        } else {
+            goal.done_criteria.as_str()
+        };
+        let proj_line = if goal.project_name.is_empty() {
+            "无绑定代码项目".to_owned()
+        } else {
+            format!(
+                "项目=`{}` | 持久分支=`{}`",
+                goal.project_name, goal.artifact_branch
+            )
+        };
+        let instruction = format!(
+            "[GOAL_ORCHESTRATION_TURN]\n\
+             当前正在自主推进目标「{}」（goal_id=`{}`，风险分级=Tier {}，{}）。\n\
+             剩余预算：轮次 {}/{} | 工单 {}/{}。\n\
+             目标描述：{}\n\
+             完成判据：{}\n\n\
+             【已采集的不可篡改结构化事实】\n{}\n\n\
+             请基于上述结构化事实，自由选择最合适的下一步原子动作（不拘泥固定流程）：\n\
+             1. 需要查代码/写代码/跑校验/独立只读审查 → 调用 `dispatch_node(goal_id=\"{}\", ...)`；\n\
+             2. 需要同事提供资料或验收 → 调用 `delegate_colleague(...)` 并用 `manage_goal(action=\"wait_human\", ...)` 说明等待事项；\n\
+             3. 遇到高风险拍板或歧义 → 调用 `manage_goal(action=\"wait_human\", goal_id=\"{}\", reason=...)`；\n\
+             4. 客观证据已满足完成判据 → 调用 `manage_goal(action=\"complete\", goal_id=\"{}\", summary=...)`。",
+            goal.title,
+            goal.id,
+            goal.risk_tier,
+            proj_line,
+            goal.iterations_used,
+            goal.max_iterations,
+            goal.work_orders_used,
+            goal.max_work_orders,
+            goal.objective,
+            criteria,
+            facts_block,
+            goal.id,
+            goal.id,
+            goal.id,
+        );
+        let suffix = "\n\n=== 当前运行模式：Goal 自主推进调度回合 ===\n\
+            - 你只负责基于结构化事实做下一步决策并调用原子工具，不要复述长篇原始日志。\n\
+            - 严禁空口宣布完成：只有在【已采集的结构化事实】满足完成判据时才调用 `manage_goal(action=\"complete\")`。\n\
+            - 如派发节点任务，务必带上 `goal_id` 参数以自动绑定持久分支、项目规范与回流唤醒。";
+
+        let out = crate::brain::run_headless_with_thread(
+            &hub,
+            &uid_clean,
+            &instruction,
+            suffix,
+            GOAL_ORCHESTRATOR_TOOLS,
+            goal.thread_id.clone(),
+        )
         .await;
 
-    if let Ok(Some(_)) = parked {
-        hub.events.emit(
-            &user_id,
-            "goal",
-            json!({"goal_id": goal_id, "action": "parked"}),
-        );
-        hub.events
-            .emit(&user_id, "message", json!({"goal_id": goal_id}));
+        // Prevent runaway active loops: if the turn ended without transitioning Goal out of `active`
+        // AND without dispatching any new work order in this turn, safely park in `waiting` (or `blocked` on error).
+        let uid_chk = uid_clean.clone();
+        let gid_chk = gid_clean.clone();
+        let reply_text = out
+            .as_ref()
+            .map(|o| o.reply.trim().to_owned())
+            .unwrap_or_default();
+        let parked = hub
+            .db
+            .write(move |conn| -> Result<Option<(&'static str, String)>> {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let Some(cur) = get_goal_sync(&tx, &uid_chk, &gid_chk)? else {
+                    return Ok(None);
+                };
+                if cur.status != "active"
+                    || cur.work_orders_used != claimed_work_orders
+                    || has_in_flight_tasks_sync(&tx, &gid_chk, None)?
+                {
+                    return Ok(None);
+                }
+                let now = now_unix();
+                let (next_status, reason) = if let Err(ref err) = out {
+                    let r = format!("调度回合失败：{}", err.1);
+                    let changed = tx.execute(
+                        "UPDATE goals SET status = 'blocked', block_reason = ?3, waiting_reason = '', updated_at = ?4
+                         WHERE id = ?1 AND user_id = ?2 AND status = 'active' AND work_orders_used = ?5",
+                        params![gid_chk, uid_chk, r, now, claimed_work_orders],
+                    )?;
+                    if changed != 1 {
+                        return Ok(None);
+                    }
+                    record_audit(&tx, &uid_chk, "goal_blocked", "blocked", &cur.title, &r)?;
+                    ("blocked", r)
+                } else {
+                    let r = if reply_text.is_empty() {
+                        "本轮未派发新动作，等待人工确认或补充指示".to_owned()
+                    } else {
+                        truncate_bytes(&reply_text, 240)
+                    };
+                    let changed = tx.execute(
+                        "UPDATE goals SET status = 'waiting', waiting_reason = ?3, updated_at = ?4
+                         WHERE id = ?1 AND user_id = ?2 AND status = 'active' AND work_orders_used = ?5",
+                        params![gid_chk, uid_chk, r, now, claimed_work_orders],
+                    )?;
+                    if changed != 1 {
+                        return Ok(None);
+                    }
+                    record_audit(&tx, &uid_chk, "goal_parked", "waiting", &cur.title, &r)?;
+                    ("waiting", r)
+                };
+                let msg_body = format!(
+                    "**[目标暂停 · {}]**\n\n{}",
+                    cur.title,
+                    if reply_text.is_empty() { &reason } else { &reply_text }
+                );
+                tx.execute(
+                    "INSERT INTO messages(user_id, thread_id, role, content, status, created_at)
+                     VALUES (?1, ?2, 'assistant', ?3, 'complete', ?4)",
+                    params![uid_chk, cur.thread_id, truncate_bytes(&msg_body, 16_000), now],
+                )?;
+                tx.commit()?;
+                Ok(Some((next_status, reason)))
+            })
+            .await;
+
+        if let Ok(Some((st, _))) = parked {
+            hub.events.emit(
+                &uid_clean,
+                "goal",
+                json!({"goal_id": gid_clean, "status": st, "action": "parked"}),
+            );
+            hub.events
+                .emit(&uid_clean, "message", json!({"goal_id": gid_clean}));
+        }
+
+        drop(_user_guard);
+        if !drive_guard.continue_for_pending_wakeup() {
+            break;
+        }
     }
 }
 
@@ -1384,4 +1829,1110 @@ pub async fn goal_action(
     )
     .await
     .map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{Config, LlmConfig},
+        receipt::GateReceipt,
+    };
+    use axum::http::StatusCode;
+    use std::{
+        collections::HashSet,
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    async fn open_test_hub() -> Hub {
+        open_test_hub_with_llm(LlmConfig::Stub).await
+    }
+
+    async fn open_test_hub_with_llm(llm: LlmConfig) -> Hub {
+        let cfg = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            data_dir: PathBuf::from("/tmp/agenct-goals-unit"),
+            database_path: PathBuf::from(":memory:"),
+            public_origin: "http://127.0.0.1:8080".into(),
+            local_http: true,
+            gitlab: None,
+            local_login: false,
+            local_login_token: None,
+            session_ttl_seconds: 3600,
+            llm,
+            llm_supports_images: false,
+            vision_llm: None,
+            gitlab_webhook_secret: None,
+            allowed_gitlab_origins: HashSet::new(),
+            allow_generic_im_webhook: false,
+            allow_private_outbound: true,
+            admin_usernames: HashSet::from(["alice".into()]),
+            master_key: None,
+        };
+        let hub = Hub::open(cfg).unwrap();
+        hub.db
+            .write(|conn| {
+                conn.execute(
+                    "INSERT INTO users(id, username, display_name, is_admin, status, created_at)
+                     VALUES ('u_alice', 'alice', 'Alice', 1, 'active', 1000)",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO nodes(id, user_id, name, kind, capabilities, token_hash, last_seen_at, created_at)
+                     VALUES ('node_1', 'u_alice', 'DevNode', 'pc', 'kind:pc | agent:codex', 'tok_hash_1', ?1, 1000)",
+                    [now_unix()],
+                )?;
+                conn.execute(
+                    "INSERT INTO projects(id, owner_id, scope, name, node_id, repo_path, base_branch, verify_cmd, created_at, updated_at)
+                     VALUES ('prj_1', 'u_alice', 'personal', 'demo_repo', 'node_1', '/tmp/demo', 'master', 'cargo test', 1000, 1000)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        hub
+    }
+
+    #[tokio::test]
+    async fn state_machine_rejects_illegal_transitions_and_tier2_approval_bypass() {
+        let hub = open_test_hub().await;
+
+        // 1) Tier 2 goal started with `auto_start = false` (`waiting`) -> approved to start (`active`).
+        //    Historical startup approval MUST NOT let autonomous `complete` bypass final Tier 2 sign-off!
+        let g = create_goal_service(
+            &hub,
+            "u_alice",
+            CreateGoalInput {
+                title: "Tier2 生产Schema变更".into(),
+                objective: "执行高危迁移并通过人工终审".into(),
+                risk_tier: Some(2),
+                auto_start: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(g.status, "waiting");
+
+        // Dispatching work order while `waiting` (unapproved) must be rejected.
+        let gid_unapproved = g.id.clone();
+        let err_wait_bind = hub
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                bind_work_order_in_tx(
+                    &tx,
+                    "u_alice",
+                    &gid_unapproved,
+                    "tsk_illegal1",
+                    "偷跑任务",
+                    1001,
+                )
+            })
+            .await
+            .err()
+            .expect("waiting goal must reject work order dispatch");
+        assert_eq!(err_wait_bind.0, StatusCode::BAD_REQUEST);
+
+        // Forging `kind = "human"` via `record_goal_fact_service` must be rejected.
+        let err_forge = record_goal_fact_service(
+            &hub,
+            "u_alice",
+            &g.id,
+            "human",
+            "伪造人工审批",
+            json!({"approved": true}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_forge.0, StatusCode::BAD_REQUEST);
+
+        // User approves start (`waiting -> active`).
+        let started =
+            apply_goal_action_service(&hub, "u_alice", &g.id, "approve", Some("同意启动"))
+                .await
+                .unwrap();
+        assert_eq!(started.status, "active");
+
+        // Approving or resuming an already `active` goal must be rejected.
+        assert_eq!(
+            apply_goal_action_service(&hub, "u_alice", &g.id, "approve", None)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            apply_goal_action_service(&hub, "u_alice", &g.id, "resume", None)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Record objective evidence, then try autonomous complete (`human_override = false`).
+        // Even though startup `approve` added a `human` fact, Tier 2 MUST park in `waiting`!
+        record_goal_fact_service(
+            &hub,
+            "u_alice",
+            &g.id,
+            "evidence",
+            "预发演练通过",
+            json!({"ok": true}),
+        )
+        .await
+        .unwrap();
+        let (after_auto_complete, marked_done) =
+            complete_goal_service(&hub, "u_alice", &g.id, "请求最终交付确认", false)
+                .await
+                .unwrap();
+        assert!(
+            !marked_done,
+            "Tier 2 autonomous complete must not jump active -> done"
+        );
+        assert_eq!(after_auto_complete.status, "waiting");
+
+        // Transition to `blocked`, verify `blocked -> waiting` downgrade and autonomous `complete` are rejected.
+        let blocked =
+            pause_or_block_goal_service(&hub, "u_alice", &g.id, "blocked", "发现数据差异")
+                .await
+                .unwrap();
+        assert_eq!(blocked.status, "blocked");
+        assert_eq!(
+            pause_or_block_goal_service(&hub, "u_alice", &g.id, "waiting", "试图抹除blocked")
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            apply_goal_action_service(&hub, "u_alice", &g.id, "approve", None)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            apply_goal_action_service(&hub, "u_alice", &g.id, "pause", None)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            complete_goal_service(&hub, "u_alice", &g.id, "试图带病完成", false)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Explicit human `complete` (`human_override = true`) transitions to terminal `done`.
+        let finished =
+            apply_goal_action_service(&hub, "u_alice", &g.id, "complete", Some("人工确认放行"))
+                .await
+                .unwrap();
+        assert_eq!(finished.status, "done");
+
+        // Terminal `done` rejects all state changes, fact additions, and work order bindings.
+        for act in ["approve", "resume", "pause", "cancel", "complete"] {
+            assert_eq!(
+                apply_goal_action_service(&hub, "u_alice", &g.id, act, None)
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::BAD_REQUEST,
+                "done goal must reject action {act}"
+            );
+        }
+        assert_eq!(
+            record_goal_fact_service(&hub, "u_alice", &g.id, "note", "终态追加", json!({}))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            pause_or_block_goal_service(&hub, "u_alice", &g.id, "blocked", "终态阻断")
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Terminal `canceled` likewise rejects all subsequent mutations, and in-flight task blocks premature approve/complete.
+        let g2 = create_goal_service(
+            &hub,
+            "u_alice",
+            CreateGoalInput {
+                title: "运行中工单与取消终态校验".into(),
+                objective: "验证运行中工单互斥与取消后不可变更".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let g2_id = g2.id.clone();
+        hub.db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let out =
+                    bind_work_order_in_tx(&tx, "u_alice", &g2_id, "tsk_live1", "执行单1", 1005)?;
+                assert!(matches!(out, GoalBindOutcome::Bound { .. }));
+                crate::nodes::create_task_and_enqueue_in_tx(
+                    &tx,
+                    "tsk_live1",
+                    "u_alice",
+                    "u_alice",
+                    "node_1",
+                    "执行单1",
+                    "echo ok",
+                    "manual",
+                    crate::nodes::EnqueueOptions {
+                        goal_id: Some(&g2_id),
+                        ..Default::default()
+                    },
+                    1005,
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // While `tsk_live1` is running, `approve` and `complete` must be rejected.
+        assert_eq!(
+            apply_goal_action_service(&hub, "u_alice", &g2.id, "approve", None)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            apply_goal_action_service(&hub, "u_alice", &g2.id, "complete", Some("强行完成"))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let canceled = apply_goal_action_service(&hub, "u_alice", &g2.id, "cancel", None)
+            .await
+            .unwrap();
+        assert_eq!(canceled.status, "canceled");
+        for act in ["approve", "resume", "pause", "cancel", "complete"] {
+            assert_eq!(
+                apply_goal_action_service(&hub, "u_alice", &g2.id, act, None)
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_updates_and_fact_window_preserve_consistency_without_lost_facts() {
+        let hub = open_test_hub().await;
+        let g = create_goal_service(
+            &hub,
+            "u_alice",
+            CreateGoalInput {
+                title: "并发事实与状态竞态".into(),
+                objective: "验证超过40条事实不丢最新门禁且并发动作互斥".into(),
+                project: Some("demo_repo".into()),
+                risk_tier: Some(1),
+                auto_start: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Concurrently append 45 facts across parallel tasks -> zero lost writes.
+        let mut handles = Vec::new();
+        for i in 0..45 {
+            let h = hub.clone();
+            let gid = g.id.clone();
+            handles.push(tokio::spawn(async move {
+                record_goal_fact_service(
+                    &h,
+                    "u_alice",
+                    &gid,
+                    "evidence",
+                    &format!("证据条目 #{i}"),
+                    json!({"seq": i}),
+                )
+                .await
+            }));
+        }
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+
+        let gid_cnt = g.id.clone();
+        let total_facts: i64 = hub
+            .db
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM goal_facts WHERE goal_id = ?1",
+                    [gid_cnt],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(total_facts, 45);
+
+        // Append fact #46 as a FAILING code receipt beyond the old 40-item window:
+        // `complete_goal_service` MUST still see fact #46 and reject premature completion!
+        let gid_fail = g.id.clone();
+        hub.db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let fail_rec = TaskReceipt {
+                    outcome: "failed".into(),
+                    failure_kind: "code_verify".into(),
+                    files_changed: vec!["src/lib.rs".into()],
+                    gates: vec![GateReceipt {
+                        name: "rust_test".into(),
+                        status: "fail".into(),
+                        secs: 1.0,
+                        error: "assertion failed".into(),
+                    }],
+                    ..Default::default()
+                };
+                append_fact_in_tx(
+                    &tx,
+                    &gid_fail,
+                    "receipt",
+                    "tsk_46",
+                    "第46条失败回执",
+                    &serde_json::to_value(fail_rec).unwrap(),
+                    2000,
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let err_46 = complete_goal_service(&hub, "u_alice", &g.id, "试图忽略第46条失败门禁", false)
+            .await
+            .unwrap_err();
+        assert!(err_46.1.contains("最近一次代码门禁未通过"));
+
+        // Append fact #47 as a PASSING code receipt -> `get_goal_sync` returns newest 40 facts including #47.
+        let gid_pass = g.id.clone();
+        hub.db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let ok_rec = TaskReceipt {
+                    outcome: "ok".into(),
+                    failure_kind: "none".into(),
+                    files_changed: vec!["src/lib.rs".into()],
+                    gates: vec![GateReceipt {
+                        name: "rust_test".into(),
+                        status: "pass".into(),
+                        secs: 1.2,
+                        error: String::new(),
+                    }],
+                    ..Default::default()
+                };
+                append_fact_in_tx(
+                    &tx,
+                    &gid_pass,
+                    "receipt",
+                    "tsk_47",
+                    "第47条通过回执",
+                    &serde_json::to_value(ok_rec).unwrap(),
+                    2001,
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let latest_view = hub
+            .db
+            .read({
+                let gid = g.id.clone();
+                move |conn| get_goal_sync(conn, "u_alice", &gid)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest_view.facts.len(), 40);
+        assert_eq!(latest_view.facts.last().unwrap().title, "第47条通过回执");
+
+        // Race concurrent terminal transitions (`complete` vs `cancel`): exactly ONE must succeed.
+        let h1 = hub.clone();
+        let h2 = hub.clone();
+        let gid1 = g.id.clone();
+        let gid2 = g.id.clone();
+        let (r1, r2) = tokio::join!(
+            complete_goal_service(&h1, "u_alice", &gid1, "并发完成", false),
+            apply_goal_action_service(&h2, "u_alice", &gid2, "cancel", None),
+        );
+        assert_eq!(
+            usize::from(r1.is_ok()) + usize::from(r2.is_ok()),
+            1,
+            "exactly one concurrent terminal transition may succeed: r1={r1:?}, r2={r2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn budget_bounds_clamp_or_reject_and_halt_over_limit_execution() {
+        let hub = open_test_hub().await;
+
+        // Zero or negative budgets must be rejected.
+        for bad_iter in [0, -1, i64::MIN] {
+            assert_eq!(
+                create_goal_service(
+                    &hub,
+                    "u_alice",
+                    CreateGoalInput {
+                        title: "非法轮次预算".into(),
+                        objective: "测试0和负数轮次".into(),
+                        max_iterations: Some(bad_iter),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err()
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        for bad_wo in [0, -5, i64::MIN] {
+            assert_eq!(
+                create_goal_service(
+                    &hub,
+                    "u_alice",
+                    CreateGoalInput {
+                        title: "非法工单预算".into(),
+                        objective: "测试0和负数工单".into(),
+                        max_work_orders: Some(bad_wo),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err()
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        // Above-ceiling budgets are clamped to hard ceilings (12 iterations / 20 work orders).
+        let clamped = create_goal_service(
+            &hub,
+            "u_alice",
+            CreateGoalInput {
+                title: "超上限钳制".into(),
+                objective: "钳制到系统最大预算".into(),
+                max_iterations: Some(999),
+                max_work_orders: Some(999),
+                auto_start: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(clamped.max_iterations, MAX_ALLOWED_ITERATIONS);
+        assert_eq!(clamped.max_work_orders, MAX_ALLOWED_WORK_ORDERS);
+
+        // Budget = 1 work order, 1 iteration:
+        // 1) Last allowed work order failing with recoverable `code_verify` immediately blocks (no wasted wakeup).
+        let g = create_goal_service(
+            &hub,
+            "u_alice",
+            CreateGoalInput {
+                title: "单次预算护栏".into(),
+                objective: "验证轮次与工单双重硬上限".into(),
+                max_iterations: Some(2),
+                max_work_orders: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let gid = g.id.clone();
+        let tr = hub
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let b = bind_work_order_in_tx(&tx, "u_alice", &gid, "tsk_b1", "唯一工单", 3000)?;
+                assert!(matches!(b, GoalBindOutcome::Bound { .. }));
+                crate::nodes::create_task_and_enqueue_in_tx(
+                    &tx,
+                    "tsk_b1",
+                    "u_alice",
+                    "u_alice",
+                    "node_1",
+                    "唯一工单",
+                    "cargo test",
+                    "manual",
+                    crate::nodes::EnqueueOptions {
+                        goal_id: Some(&gid),
+                        ..Default::default()
+                    },
+                    3000,
+                )?;
+                tx.execute("UPDATE tasks SET status = 'failed' WHERE id = 'tsk_b1'", [])?;
+                let rec = TaskReceipt {
+                    outcome: "failed".into(),
+                    failure_kind: "code_verify".into(),
+                    summary: "单测未过".into(),
+                    ..Default::default()
+                };
+                let tr = on_task_finished_in_tx(
+                    &tx,
+                    "u_alice",
+                    "tsk_b1",
+                    "唯一工单",
+                    "failed",
+                    Some(&rec),
+                    "test failed",
+                    3001,
+                )?;
+                tx.commit()?;
+                Ok(tr)
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(tr, Some(GoalTaskTransition::Blocked { .. })),
+            "recoverable failure at exhausted work_order budget must immediately block: {tr:?}"
+        );
+
+        // 2) Hard ceiling `iterations_used == MAX_ALLOWED_ITERATIONS (12)`: `resume` is rejected and `drive_goal_turn` blocks.
+        let gid_ceil = clamped.id.clone();
+        hub.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE goals SET status = 'blocked', iterations_used = ?2 WHERE id = ?1",
+                    params![gid_ceil, MAX_ALLOWED_ITERATIONS],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let err_ceil = apply_goal_action_service(&hub, "u_alice", &clamped.id, "resume", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err_ceil.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn wakeup_driver_is_idempotent_against_reentrant_duplicate_triggers_and_sibling_tasks() {
+        let llm_hits = Arc::new(AtomicUsize::new(0));
+        let llm_hits_srv = llm_hits.clone();
+        let mock_llm = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let hits = llm_hits_srv.clone();
+                async move {
+                    let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                    let last_role = msgs.last().and_then(|m| m["role"].as_str()).unwrap_or("");
+                    if last_role == "tool" {
+                        return axum::Json(json!({
+                            "choices": [{"message": {"role": "assistant", "content": "已派单。"}}]
+                        }));
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let all = msgs
+                        .iter()
+                        .filter_map(|m| m["content"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let idx = all.find("gol_").unwrap();
+                    let gid: String = all[idx..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    axum::Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "dispatch_node",
+                                        "arguments": json!({
+                                            "goal_id": gid,
+                                            "title": "幂等派单验证",
+                                            "instruction": "echo once"
+                                        }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_llm).await;
+        });
+
+        let hub = open_test_hub_with_llm(LlmConfig::OpenAi {
+            url: format!("http://{addr}/v1/chat/completions"),
+            api_key: "sk-test".into(),
+            model: "mock-model".into(),
+        })
+        .await;
+
+        let goal = create_goal_service(
+            &hub,
+            "u_alice",
+            CreateGoalInput {
+                title: "防重入唤醒目标".into(),
+                objective: "并发触发5次唤醒只应执行1轮派1单".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Fire 5 concurrent `drive_goal_turn` calls simultaneously for the same active goal.
+        let mut drivers = Vec::new();
+        for _ in 0..5 {
+            let h = hub.clone();
+            let gid = goal.id.clone();
+            drivers.push(tokio::spawn(async move {
+                drive_goal_turn(h, "u_alice".into(), gid).await;
+            }));
+        }
+        for d in drivers {
+            d.await.unwrap();
+        }
+
+        assert_eq!(
+            llm_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent duplicate wakeups must only invoke orchestration turn once"
+        );
+        let gid_chk = goal.id.clone();
+        let refreshed = hub
+            .db
+            .read(move |conn| get_goal_sync(conn, "u_alice", &gid_chk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.iterations_used, 1);
+        assert_eq!(refreshed.work_orders_used, 1);
+        assert_eq!(refreshed.status, "waiting");
+
+        // Also verify sibling task guard in `on_task_finished_in_tx`: while a second task is still running,
+        // finishing the first task must NOT wake the goal prematurely.
+        let gid_sib = goal.id.clone();
+        let wake_while_sibling_running = hub
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let first_tid: String =
+                    tx.query_row("SELECT id FROM tasks WHERE goal_id = ?1", [&gid_sib], |r| {
+                        r.get(0)
+                    })?;
+                crate::nodes::create_task_and_enqueue_in_tx(
+                    &tx,
+                    "tsk_sibling2",
+                    "u_alice",
+                    "u_alice",
+                    "node_1",
+                    "并行子单2",
+                    "echo second",
+                    "manual",
+                    crate::nodes::EnqueueOptions {
+                        goal_id: Some(&gid_sib),
+                        ..Default::default()
+                    },
+                    4000,
+                )?;
+                tx.execute(
+                    "UPDATE tasks SET status = 'done' WHERE id = ?1",
+                    [&first_tid],
+                )?;
+                let tr1 = on_task_finished_in_tx(
+                    &tx,
+                    "u_alice",
+                    &first_tid,
+                    "幂等派单验证",
+                    "done",
+                    None,
+                    "ok",
+                    4001,
+                )?;
+                assert!(
+                    tr1.is_none(),
+                    "must stay waiting while sibling task is still running"
+                );
+                tx.execute(
+                    "UPDATE tasks SET status = 'done' WHERE id = 'tsk_sibling2'",
+                    [],
+                )?;
+                let tr2 = on_task_finished_in_tx(
+                    &tx,
+                    "u_alice",
+                    "tsk_sibling2",
+                    "并行子单2",
+                    "done",
+                    None,
+                    "ok",
+                    4002,
+                )?;
+                tx.commit()?;
+                Ok(tr2)
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            wake_while_sibling_running,
+            Some(GoalTaskTransition::WakeActive { .. })
+        ));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn storage_write_failure_rolls_back_atomically_and_keeps_driver_state_clean() {
+        let hub = open_test_hub().await;
+        let goal = create_goal_service(
+            &hub,
+            "u_alice",
+            CreateGoalInput {
+                title: "写盘故障回滚验证".into(),
+                objective: "模拟SQLite写盘中止时保证零脏状态与内存锁释放".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        record_goal_fact_service(
+            &hub,
+            "u_alice",
+            &goal.id,
+            "evidence",
+            "初始证据",
+            json!({"ok": true}),
+        )
+        .await
+        .unwrap();
+        let gid_task = goal.id.clone();
+        hub.db
+            .write(move |conn| {
+                crate::nodes::create_task_and_enqueue_with_options_sync(
+                    conn,
+                    "u_alice",
+                    "u_alice",
+                    "node_1",
+                    "在途子任务",
+                    "echo running",
+                    "manual",
+                    crate::nodes::EnqueueOptions {
+                        goal_id: Some(&gid_task),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Inject a storage failure mid-transaction on `audit_logs` AND `goals` updates:
+        // `cancel` updates `tasks` and `node_jobs` BEFORE `record_audit`; when `record_audit` aborts,
+        // all prior `tasks`, `node_jobs`, `goal_facts`, and `goals` mutations MUST roll back completely!
+        hub.db
+            .write(|conn| {
+                conn.execute_batch(
+                    "CREATE TEMP TRIGGER fail_audit_write
+                     BEFORE INSERT ON audit_logs
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated disk I/O write failure');
+                     END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // 1) `cancel` fails mid-transaction -> child task MUST still be `running` and goal still `active`!
+        assert!(
+            apply_goal_action_service(&hub, "u_alice", &goal.id, "cancel", None)
+                .await
+                .is_err()
+        );
+        let gid_verify = goal.id.clone();
+        let (goal_st, task_st, fact_cnt): (String, String, i64) = hub
+            .db
+            .read(move |conn| {
+                let gs: String = conn.query_row(
+                    "SELECT status FROM goals WHERE id = ?1",
+                    [&gid_verify],
+                    |r| r.get(0),
+                )?;
+                let ts: String = conn.query_row(
+                    "SELECT status FROM tasks WHERE goal_id = ?1",
+                    [&gid_verify],
+                    |r| r.get(0),
+                )?;
+                let fc: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM goal_facts WHERE goal_id = ?1",
+                    [&gid_verify],
+                    |r| r.get(0),
+                )?;
+                Ok((gs, ts, fc))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            goal_st, "active",
+            "goal status must roll back on mid-tx write failure"
+        );
+        assert_eq!(
+            task_st, "running",
+            "child task cancel must roll back on mid-tx write failure"
+        );
+        assert_eq!(
+            fact_cnt, 1,
+            "no partial facts may persist on failed transaction"
+        );
+
+        // 2) `drive_goal_turn` encountering storage failure (e.g. budget block audit abort) must release `goal_drivers`!
+        let gid_budget = goal.id.clone();
+        hub.db
+            .write(move |conn| {
+                conn.execute("DELETE FROM tasks WHERE goal_id = ?1", [&gid_budget])?;
+                conn.execute(
+                    "UPDATE goals SET iterations_used = max_iterations WHERE id = ?1",
+                    [&gid_budget],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drive_goal_turn(hub.clone(), "u_alice".into(), goal.id.clone()).await;
+        assert!(
+            !hub.goal_drivers.lock().unwrap().contains_key(&goal.id),
+            "in-memory goal_drivers slot must be released after storage failure"
+        );
+
+        // Remove fault trigger -> `drive_goal_turn` now cleanly transitions the budget-exhausted goal to `blocked`.
+        hub.db
+            .write(|conn| {
+                conn.execute_batch("DROP TRIGGER fail_audit_write;")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drive_goal_turn(hub.clone(), "u_alice".into(), goal.id.clone()).await;
+        let after_recover = hub
+            .db
+            .read({
+                let gid = goal.id.clone();
+                move |conn| get_goal_sync(conn, "u_alice", &gid)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_recover.status, "blocked");
+    }
+
+    #[tokio::test]
+    async fn parameter_validation_and_saturating_counters_prevent_overflow_and_bad_inputs() {
+        let hub = open_test_hub().await;
+
+        // Invalid goal_ids rejected across service entrypoints.
+        let bad_ids = [
+            "",
+            "   ",
+            "gol_",
+            "tsk_123456",
+            "gol_../passwd",
+            "gol_bad space",
+            "gol_bad\0nul",
+            &format!("gol_{}", "x".repeat(70)),
+        ];
+        for bid in bad_ids {
+            assert_eq!(
+                validate_goal_id(bid).unwrap_err().0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                apply_goal_action_service(&hub, "u_alice", bid, "pause", None)
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                complete_goal_service(&hub, "u_alice", bid, "ok", true)
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        // Empty / control-char / overlong title, objective, done_criteria, thread_id, risk_tier rejected.
+        let invalid_creates = vec![
+            CreateGoalInput {
+                title: "".into(),
+                objective: "ok".into(),
+                ..Default::default()
+            },
+            CreateGoalInput {
+                title: "a".repeat(MAX_GOAL_TITLE_BYTES + 1),
+                objective: "ok".into(),
+                ..Default::default()
+            },
+            CreateGoalInput {
+                title: "bad\0title".into(),
+                objective: "ok".into(),
+                ..Default::default()
+            },
+            CreateGoalInput {
+                title: "ok".into(),
+                objective: "b".repeat(MAX_GOAL_OBJECTIVE_BYTES + 1),
+                ..Default::default()
+            },
+            CreateGoalInput {
+                title: "ok".into(),
+                objective: "ok".into(),
+                done_criteria: Some("c".repeat(MAX_GOAL_CRITERIA_BYTES + 1)),
+                ..Default::default()
+            },
+            CreateGoalInput {
+                title: "ok".into(),
+                objective: "ok".into(),
+                thread_id: Some("bad/../thread".into()),
+                ..Default::default()
+            },
+            CreateGoalInput {
+                title: "ok".into(),
+                objective: "ok".into(),
+                risk_tier: Some(3),
+                ..Default::default()
+            },
+        ];
+        for bad in invalid_creates {
+            assert_eq!(
+                create_goal_service(&hub, "u_alice", bad)
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        let valid = create_goal_service(
+            &hub,
+            "u_alice",
+            CreateGoalInput {
+                title: "参数边界校验".into(),
+                objective: "正常创建用于测试summary和note超长".into(),
+                auto_start: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Overlong summary, fact title, reason, and note must be rejected rather than silently accepted.
+        assert_eq!(
+            complete_goal_service(
+                &hub,
+                "u_alice",
+                &valid.id,
+                &"s".repeat(MAX_GOAL_SUMMARY_BYTES + 1),
+                true,
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            record_goal_fact_service(
+                &hub,
+                "u_alice",
+                &valid.id,
+                "note",
+                &"t".repeat(MAX_FACT_TITLE_BYTES + 1),
+                json!({}),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            pause_or_block_goal_service(
+                &hub,
+                "u_alice",
+                &valid.id,
+                "blocked",
+                &"r".repeat(MAX_GOAL_REASON_BYTES + 1),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            apply_goal_action_service(
+                &hub,
+                "u_alice",
+                &valid.id,
+                "approve",
+                Some(&"n".repeat(MAX_GOAL_NOTE_BYTES + 1)),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Extreme counter values (`i64::MAX`) do not overflow or panic on `resume` or `cancel` task revision bump.
+        let gid_ext = valid.id.clone();
+        hub.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE goals SET status = 'blocked', iterations_used = ?2, work_orders_used = ?2 WHERE id = ?1",
+                    params![gid_ext, i64::MAX],
+                )?;
+                conn.execute(
+                    "INSERT INTO tasks(id, requester_id, owner_id, goal_id, title, instruction, status, revision, created_at, updated_at)
+                     VALUES ('tsk_maxrev', 'u_alice', 'u_alice', ?1, '极大revision', 'noop', 'running', ?2, 1000, 1000)",
+                    params![gid_ext, i64::MAX],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // `resume` with `iterations_used == i64::MAX` cleanly returns BAD_REQUEST without integer overflow panic!
+        assert_eq!(
+            apply_goal_action_service(&hub, "u_alice", &valid.id, "resume", None)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        // `cancel` with child task `revision == i64::MAX` saturates cleanly without SQLite integer overflow!
+        let canceled = apply_goal_action_service(&hub, "u_alice", &valid.id, "cancel", None)
+            .await
+            .unwrap();
+        assert_eq!(canceled.status, "canceled");
+    }
 }
