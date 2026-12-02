@@ -808,3 +808,373 @@ async fn security_headers_attachment_isolation_and_approval_rate_limit() {
         .unwrap();
     assert_eq!(denied_audits, 5);
 }
+
+#[tokio::test]
+async fn cross_user_auto_deliver_enforces_privacy_boundary_and_downgrades_to_manual_confirm() {
+    let hub = Hub::open(test_config("https://git.example.com")).unwrap();
+    let (alice_c, _alice_csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let (bob_c, bob_csrf) = seed_user(&hub, "u-bob", "bob", "Bob", false).await;
+    let _ = seed_user(&hub, "u-charlie", "charlie", "Charlie", false).await;
+    let router = app(hub.clone());
+
+    let (st, created) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&bob_c),
+        Some(&bob_csrf),
+        Some(json!({"id": "bob-pc", "name": "BobPC", "kind": "pc"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bob_node_token = created["token"].as_str().unwrap().to_owned();
+    let _ = node_poll_work(&router, &bob_node_token, Some("kind:pc | agent:codex")).await;
+
+    // Bob enables both auto_accept and auto_deliver, registers a PERSONAL project `secret-payroll`,
+    // and uploads an internal private attachment `bob-secret.txt`.
+    let (st, _) = req_json(
+        &router,
+        "PUT",
+        "/api/automation/permissions",
+        Some(&bob_c),
+        Some(&bob_csrf),
+        Some(json!({
+            "auto_accept": true,
+            "auto_deliver": true,
+            "gitlab_execute": false,
+            "gitlab_reply": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, priv_proj) = req_json(
+        &router,
+        "POST",
+        "/api/projects",
+        Some(&bob_c),
+        Some(&bob_csrf),
+        Some(json!({
+            "name": "secret-payroll",
+            "scope": "personal",
+            "repo_path": "/work/secret-payroll"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(priv_proj["scope"], "personal");
+
+    let (st, bob_priv_att) = req_json(
+        &router,
+        "POST",
+        "/api/attachments",
+        Some(&bob_c),
+        Some(&bob_csrf),
+        Some(json!({
+            "name": "bob-secret.txt",
+            "mime_type": "text/plain",
+            "data_base64": STANDARD.encode("internal-salary-sheet")
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bob_priv_att_id = bob_priv_att["id"].as_str().unwrap().to_owned();
+
+    // 1) Legitimate public delegation within boundary -> `auto_deliver` delivers result & node evidence grant.
+    let (_, clean_tid, clean_mode) =
+        agenct_hub::collab::delegate_to_peer(&hub, "u-alice", "bob", "check public staging health")
+            .await
+            .unwrap();
+    assert_eq!(clean_mode, "auto_queued");
+    let (_, w1) = node_poll_work(&router, &bob_node_token, None).await;
+    assert_eq!(w1["job"]["task_id"], clean_tid);
+    let lease1 = w1["job"]["lease_token"].as_str().unwrap();
+    let (st_sub1, sub1_body) = node_submit_result(
+        &router,
+        &bob_node_token,
+        &clean_tid,
+        json!({
+            "lease_token": lease1,
+            "request_id": "clean-auto-1",
+            "expected_revision": 1,
+            "status": "completed",
+            "content": "staging healthy",
+            "attachments": [{
+                "name": "health.txt",
+                "mime_type": "text/plain",
+                "data_base64": STANDARD.encode("ok-200")
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st_sub1, StatusCode::OK);
+    assert_eq!(sub1_body["status"], "done");
+
+    let (_, alice_boot1) =
+        req_json(&router, "GET", "/api/bootstrap", Some(&alice_c), None, None).await;
+    let alice_clean_row = alice_boot1["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == clean_tid)
+        .unwrap();
+    assert_eq!(alice_clean_row["status"], "done");
+    let delivered_res = alice_clean_row["result"].as_str().unwrap();
+    assert!(delivered_res.contains("staging healthy"));
+    let granted_att_id = agenct_hub::attachments::extract_attachment_ids(delivered_res)
+        .into_iter()
+        .next()
+        .expect("evidence attachment attached");
+    let alice_dl_ok = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/attachments/{granted_att_id}"))
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::COOKIE, format!("agenct-local-session={alice_c}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_dl_ok.status(), StatusCode::OK);
+
+    // 2) Boundary violation A: task touches Bob's `personal` project `secret-payroll` ->
+    //    `auto_deliver` MUST intercept & downgrade to `pending` manual confirmation with ZERO leak to Alice!
+    let (_, leak_proj_tid, _) = agenct_hub::collab::delegate_to_peer(
+        &hub,
+        "u-alice",
+        "bob",
+        "inspect secret-payroll env variables",
+    )
+    .await
+    .unwrap();
+    let (_, w2) = node_poll_work(&router, &bob_node_token, None).await;
+    assert_eq!(w2["job"]["task_id"], leak_proj_tid);
+    let lease2 = w2["job"]["lease_token"].as_str().unwrap();
+    let (st_sub2, sub2_body) = node_submit_result(
+        &router,
+        &bob_node_token,
+        &leak_proj_tid,
+        json!({
+            "lease_token": lease2,
+            "request_id": "priv-proj-1",
+            "expected_revision": 1,
+            "status": "completed",
+            "content": "DB_PASSWORD=super-secret-payroll-pw",
+            "attachments": [{
+                "name": "env-dump.txt",
+                "mime_type": "text/plain",
+                "data_base64": STANDARD.encode("DB_PASSWORD=super-secret-payroll-pw")
+            }],
+            "receipt": {
+                "outcome": "ok",
+                "failure_kind": "none",
+                "repo": "secret-payroll",
+                "files_changed": [".env.production"],
+                "summary": "dumped internal payroll env"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_sub2, StatusCode::OK);
+    assert_eq!(
+        sub2_body["status"], "pending",
+        "personal project boundary violation must downgrade task to pending manual confirmation"
+    );
+
+    // Alice MUST NOT receive any message, MUST NOT see raw result/receipt/log_tail in bootstrap,
+    // and MUST get 403 Forbidden on the node's evidence attachment!
+    let (_, alice_boot2) =
+        req_json(&router, "GET", "/api/bootstrap", Some(&alice_c), None, None).await;
+    let alice_held_row = alice_boot2["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == leak_proj_tid)
+        .unwrap();
+    assert_eq!(alice_held_row["status"], "pending");
+    assert!(alice_held_row["result"].is_null());
+    assert!(alice_held_row["receipt"].is_null());
+    assert!(alice_held_row["stage"].is_null());
+    assert!(
+        !alice_boot2["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("super-secret-payroll-pw")),
+        "downgraded auto_deliver must never push secret output to requester chat"
+    );
+
+    let (_, bob_boot2) = req_json(&router, "GET", "/api/bootstrap", Some(&bob_c), None, None).await;
+    let bob_held_row = bob_boot2["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == leak_proj_tid)
+        .unwrap();
+    assert_eq!(bob_held_row["status"], "pending");
+    assert_eq!(bob_held_row["stage"], "待人工确认交付");
+    let bob_raw_res = bob_held_row["result"].as_str().unwrap();
+    let held_ev_att = agenct_hub::attachments::extract_attachment_ids(bob_raw_res)
+        .into_iter()
+        .next()
+        .unwrap();
+    let bob_dl_held = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/attachments/{held_ev_att}"))
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::COOKIE, format!("agenct-local-session={bob_c}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_dl_held.status(), StatusCode::OK);
+    let alice_dl_held = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/attachments/{held_ev_att}"))
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::COOKIE, format!("agenct-local-session={alice_c}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_dl_held.status(),
+        StatusCode::NOT_FOUND,
+        "withheld auto_deliver must not grant node evidence attachment ACL to requester"
+    );
+    assert!(
+        bob_boot2["audit_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "auto_deliver_blocked" && a["status"] == "downgraded"),
+        "audit log must record downgraded auto_deliver boundary interception"
+    );
+
+    // 3) Boundary violations B & C: private thread/session binding, ungranted internal attachment, and disabled recipient.
+    let (_, leak_thr_tid, _) =
+        agenct_hub::collab::delegate_to_peer(&hub, "u-alice", "bob", "summarize report")
+            .await
+            .unwrap();
+    let leak_thr_tid_db = leak_thr_tid.clone();
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO threads(id, user_id, title, status, summary, turn_count, updated_at)
+                 VALUES ('thr_bob_internal', 'u-bob', 'Bob 私人财务会话', 'active', '', 1, 1000)",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE tasks SET thread_id = 'thr_bob_internal' WHERE id = ?1",
+                [&leak_thr_tid_db],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, w3) = node_poll_work(&router, &bob_node_token, None).await;
+    let lease3 = w3["job"]["lease_token"].as_str().unwrap();
+    let (st_sub3, sub3_body) = node_submit_result(
+        &router,
+        &bob_node_token,
+        &leak_thr_tid,
+        json!({
+            "lease_token": lease3,
+            "request_id": "priv-thr-1",
+            "expected_revision": 1,
+            "status": "completed",
+            "content": format!("Internal note see [secret](/api/attachments/{bob_priv_att_id})")
+        }),
+    )
+    .await;
+    assert_eq!(st_sub3, StatusCode::OK);
+    assert_eq!(sub3_body["status"], "pending");
+
+    // Disabled colleague (`u-charlie`) after delegation also downgrades `auto_deliver` instead of pushing to inactive user.
+    let (_, charlie_tid, _) =
+        agenct_hub::collab::delegate_to_peer(&hub, "u-charlie", "bob", "ping health")
+            .await
+            .unwrap();
+    hub.db
+        .write(|conn| {
+            conn.execute(
+                "UPDATE users SET status = 'disabled' WHERE id = 'u-charlie'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, w4) = node_poll_work(&router, &bob_node_token, None).await;
+    let lease4 = w4["job"]["lease_token"].as_str().unwrap();
+    let (_, sub4_body) = node_submit_result(
+        &router,
+        &bob_node_token,
+        &charlie_tid,
+        json!({
+            "lease_token": lease4,
+            "request_id": "disabled-req-1",
+            "expected_revision": 1,
+            "status": "completed",
+            "content": "pong"
+        }),
+    )
+    .await;
+    assert_eq!(sub4_body["status"], "pending");
+
+    // 4) Bob manually sanitizes and delivers `leak_proj_tid` -> transitions `pending -> done`,
+    //    and repeating the exact same manual `deliver` is 100% idempotent!
+    let (st_man1, man1) = req_json(
+        &router,
+        "POST",
+        &format!("/api/tasks/{leak_proj_tid}/action"),
+        Some(&bob_c),
+        Some(&bob_csrf),
+        Some(json!({"action": "deliver", "result": "已人工核查：生产环境变量配置合规（敏感凭据已脱敏）"})),
+    )
+    .await;
+    assert_eq!(st_man1, StatusCode::OK);
+    assert_eq!(man1["status"], "done");
+
+    let (st_man2, man2) = req_json(
+        &router,
+        "POST",
+        &format!("/api/tasks/{leak_proj_tid}/action"),
+        Some(&bob_c),
+        Some(&bob_csrf),
+        Some(json!({"action": "deliver", "result": "已人工核查：生产环境变量配置合规（敏感凭据已脱敏）"})),
+    )
+    .await;
+    assert_eq!(st_man2, StatusCode::OK);
+    assert_eq!(man2["replayed"], true);
+
+    let (_, alice_boot_final) =
+        req_json(&router, "GET", "/api/bootstrap", Some(&alice_c), None, None).await;
+    let sanitized_msgs: Vec<&Value> = alice_boot_final["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("敏感凭据已脱敏")
+        })
+        .collect();
+    assert_eq!(
+        sanitized_msgs.len(),
+        1,
+        "duplicate manual deliver must be idempotent and never emit duplicate peer messages"
+    );
+}

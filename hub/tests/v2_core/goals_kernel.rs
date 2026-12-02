@@ -2079,3 +2079,401 @@ async fn goal_wait_human_decision_resume_and_manual_task_deliver_closed_loop() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn manual_deliver_recovers_abnormal_terminal_states_and_replays_idempotently() {
+    let turn_seq = Arc::new(AtomicUsize::new(0));
+    let turn_srv = turn_seq.clone();
+
+    let mock_llm = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let seq = turn_srv.clone();
+            async move {
+                let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                let last_role = msgs.last().and_then(|m| m["role"].as_str()).unwrap_or("");
+                if last_role == "tool" {
+                    return axum::Json(json!({
+                        "choices": [{"message": {"role": "assistant", "content": "已收口。"}}]
+                    }));
+                }
+                let all_text = msgs
+                    .iter()
+                    .filter_map(|m| m["content"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let gid = extract_goal_id(&all_text).unwrap();
+                if n == 1 {
+                    return axum::Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_wo_deadlock",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "dispatch_node",
+                                        "arguments": json!({
+                                            "goal_id": gid,
+                                            "title": "门禁构建与回归",
+                                            "instruction": "cargo test"
+                                        }).to_string()
+                                    }
+                                }]
+                            }
+                        }]
+                    }));
+                }
+                axum::Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_goal_done",
+                                "type": "function",
+                                "function": {
+                                    "name": "manage_goal",
+                                    "arguments": json!({
+                                        "action": "complete",
+                                        "goal_id": gid,
+                                        "summary": "人工补跑交付已闭环验收。"
+                                    }).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_llm).await;
+    });
+
+    let mut cfg = test_config("https://git.example.com");
+    cfg.allow_private_outbound = true;
+    let hub = Hub::open(cfg).unwrap();
+    let (alice_c, alice_csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let (bob_c, bob_csrf) = seed_user(&hub, "u-bob", "bob", "Bob", false).await;
+    let router = app(hub.clone());
+
+    let (st_m, _) = req_json(
+        &router,
+        "PUT",
+        "/api/settings/models",
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({
+            "brain": {
+                "url": format!("http://{addr}/v1/chat/completions"),
+                "model": "mock-brain",
+                "api_key": "sk-mock"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_m, StatusCode::OK);
+
+    let (_, node_body) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({"id": "devbox", "name": "DevBox", "kind": "pc"})),
+    )
+    .await;
+    let node_token = node_body["token"].as_str().unwrap().to_owned();
+    let _ = node_poll_work(&router, &node_token, Some("kind:pc | agent:codex")).await;
+
+    let (_, proj_body) = req_json(
+        &router,
+        "POST",
+        "/api/projects",
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({"name": "core-svc", "scope": "personal", "repo_path": "/tmp/core-svc"})),
+    )
+    .await;
+    let proj_id = proj_body["id"].as_str().unwrap().to_owned();
+
+    // 1) Deadlock scenario A: code-project Goal with `max_iterations = 1, max_work_orders = 1`
+    //    hits non-recoverable `sandbox` + failed gate receipt -> Task `failed`, Goal `blocked` at exhausted budget.
+    let goal = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "异常终态手动交付破除死锁".into(),
+            objective: "自动路径失败熔断后由人工交付确定性收口到 done".into(),
+            project: Some(proj_id.clone()),
+            risk_tier: Some(1),
+            max_iterations: Some(1),
+            max_work_orders: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    agenct_hub::goals::spawn_goal_driver(hub.clone(), "u-alice".into(), goal.id.clone());
+
+    let mut failed_tid = String::new();
+    let mut lease_fail = String::new();
+    for _ in 0..120 {
+        let (_, pol) = node_poll_work(&router, &node_token, None).await;
+        if let Some(tid) = pol["job"]["task_id"].as_str() {
+            failed_tid = tid.to_owned();
+            lease_fail = pol["job"]["lease_token"].as_str().unwrap().to_owned();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(!failed_tid.is_empty());
+
+    let (st_fail_sub, _) = node_submit_result(
+        &router,
+        &node_token,
+        &failed_tid,
+        json!({
+            "lease_token": lease_fail,
+            "request_id": "deadlock-fail-1",
+            "expected_revision": 1,
+            "status": "failed",
+            "blocked_reason": "sandbox network restricted",
+            "content": "gate failed",
+            "receipt": {
+                "outcome": "blocked",
+                "failure_kind": "sandbox",
+                "files_changed": ["src/lib.rs"],
+                "gates": [{"name": "rust_test", "status": "fail", "secs": 1.2, "error": "network denied"}],
+                "summary": "沙箱阻断导致门禁失败"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_fail_sub, StatusCode::OK);
+    let blocked_g = wait_for_goal_status(&router, &alice_c, &goal.id, "blocked").await;
+    assert_eq!(blocked_g["status"], "blocked");
+    assert_eq!(blocked_g["iterations_used"], 1);
+
+    // Human manually delivers `failed_tid`: must unblock Goal, extend wakeup budget by 1,
+    // supersede the failed gate receipt with `manual_deliver: pass`, and converge Goal -> `done`!
+    let (st_recov, recov_body) = req_json(
+        &router,
+        "POST",
+        &format!("/api/tasks/{failed_tid}/action"),
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({"action": "deliver", "result": "宿主机离线复测全绿并确认通过"})),
+    )
+    .await;
+    assert_eq!(st_recov, StatusCode::OK);
+    assert_eq!(recov_body["status"], "done");
+
+    let converged_g = wait_for_goal_status(&router, &alice_c, &goal.id, "done").await;
+    assert_eq!(converged_g["status"], "done");
+
+    // Repeated manual `deliver` calls with the SAME result (even after Goal reached `done`) MUST be idempotent!
+    let pre_rev: i64 = hub
+        .db
+        .read({
+            let tid = failed_tid.clone();
+            move |conn| {
+                Ok(
+                    conn.query_row("SELECT revision FROM tasks WHERE id = ?1", [&tid], |r| {
+                        r.get(0)
+                    })?,
+                )
+            }
+        })
+        .await
+        .unwrap();
+    let pre_fact_cnt = converged_g["facts"].as_array().unwrap().len();
+    for _ in 0..2 {
+        let (st_idem, idem_body) = req_json(
+            &router,
+            "POST",
+            &format!("/api/tasks/{failed_tid}/action"),
+            Some(&alice_c),
+            Some(&alice_csrf),
+            Some(json!({"action": "deliver", "result": "宿主机离线复测全绿并确认通过"})),
+        )
+        .await;
+        assert_eq!(st_idem, StatusCode::OK);
+        assert_eq!(idem_body["status"], "done");
+        assert_eq!(idem_body["replayed"], true);
+    }
+    let post_rev: i64 = hub
+        .db
+        .read({
+            let tid = failed_tid.clone();
+            move |conn| {
+                Ok(
+                    conn.query_row("SELECT revision FROM tasks WHERE id = ?1", [&tid], |r| {
+                        r.get(0)
+                    })?,
+                )
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        post_rev, pre_rev,
+        "idempotent replay must not bump task revision"
+    );
+    let (_, goals_after) = req_json(&router, "GET", "/api/goals", Some(&alice_c), None, None).await;
+    let g_after = goals_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == goal.id)
+        .unwrap();
+    assert_eq!(
+        g_after["facts"].as_array().unwrap().len(),
+        pre_fact_cnt,
+        "idempotent replay must not append duplicate goal_facts"
+    );
+
+    // 2) Deadlock scenario B: Lease-expired refunded task at hard ceiling `iterations_used = 12`
+    //    AND unconverged cross-user `done` task without peer delivery.
+    let ceil_goal = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "硬上限12轮与租约中断手动收口".into(),
+            objective: "即使达自治轮数硬上限且租约过期退回预算，手动交付仍直接收口为 done".into(),
+            risk_tier: Some(1),
+            max_iterations: Some(12),
+            max_work_orders: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ceil_gid = ceil_goal.id.clone();
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE goals SET iterations_used = 12 WHERE id = ?1",
+                [&ceil_gid],
+            )?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let b = agenct_hub::goals::bind_work_order_in_tx(
+                &tx,
+                "u-alice",
+                &ceil_gid,
+                "tsk_ceil_exp",
+                "上限收尾单",
+                4000,
+            )?;
+            assert!(matches!(
+                b,
+                agenct_hub::goals::GoalBindOutcome::Bound { .. }
+            ));
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_ceil_exp",
+                "u-alice",
+                "u-alice",
+                "devbox",
+                "上限收尾单",
+                "verify final",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&ceil_gid),
+                    ..Default::default()
+                },
+                4000,
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, w_ceil) = node_poll_work(&router, &node_token, None).await;
+    assert_eq!(w_ceil["job"]["task_id"], "tsk_ceil_exp");
+    hub.db
+        .write(|conn| {
+            conn.execute(
+                "UPDATE node_jobs SET lease_until = 0 WHERE task_id = 'tsk_ceil_exp'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    agenct_hub::nodes::reap_expired_leases(&hub).await;
+    let ceil_blocked = wait_for_goal_status(&router, &alice_c, &ceil_goal.id, "blocked").await;
+    assert_eq!(ceil_blocked["work_orders_used"], 0);
+
+    let (st_ceil_deliv, _) = req_json(
+        &router,
+        "POST",
+        "/api/tasks/tsk_ceil_exp/action",
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({"action": "deliver", "result": "12轮上限工单由人工核验兜底收口"})),
+    )
+    .await;
+    assert_eq!(st_ceil_deliv, StatusCode::OK);
+    let ceil_done = wait_for_goal_status(&router, &alice_c, &ceil_goal.id, "done").await;
+    assert_eq!(ceil_done["status"], "done");
+    assert_eq!(ceil_done["work_orders_used"], 1);
+
+    // Unconverged legacy cross-user `done` row (no peer delivery message/audit yet):
+    // manual `deliver` deterministically completes peer delivery and replays idempotently.
+    hub.db
+        .write(|conn| {
+            conn.execute(
+                "INSERT INTO tasks(id, requester_id, owner_id, title, instruction, status, result, revision, created_at, updated_at)
+                 VALUES ('tsk_unconv_done', 'u-alice', 'u-bob', '来自 Alice 的协作：核查延迟', 'check p99', 'done', 'internal raw', 1, 5000, 5000)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, alice_pre_boot) =
+        req_json(&router, "GET", "/api/bootstrap", Some(&alice_c), None, None).await;
+    let unconv_view = alice_pre_boot["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "tsk_unconv_done")
+        .unwrap();
+    assert_eq!(unconv_view["status"], "pending");
+    assert!(unconv_view["result"].is_null());
+
+    for idx in 0..2 {
+        let (st_u, body_u) = req_json(
+            &router,
+            "POST",
+            "/api/tasks/tsk_unconv_done/action",
+            Some(&bob_c),
+            Some(&bob_csrf),
+            Some(json!({"action": "deliver", "result": "P99 已回落至 42ms"})),
+        )
+        .await;
+        assert_eq!(st_u, StatusCode::OK);
+        if idx == 1 {
+            assert_eq!(body_u["replayed"], true);
+        }
+    }
+    let (_, alice_post_boot) =
+        req_json(&router, "GET", "/api/bootstrap", Some(&alice_c), None, None).await;
+    let conv_view = alice_post_boot["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "tsk_unconv_done")
+        .unwrap();
+    assert_eq!(conv_view["status"], "done");
+    assert_eq!(conv_view["result"], "P99 已回落至 42ms");
+
+    server.abort();
+}

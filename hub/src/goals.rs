@@ -281,6 +281,14 @@ pub enum GoalTaskTransition {
         goal_title: String,
         block_reason: String,
     },
+    /// Manual task delivery deterministically settled Goal into `done` or `waiting` (`signoff`).
+    Settled {
+        user_id: String,
+        goal_id: String,
+        status: String,
+        action: &'static str,
+        emit_message: bool,
+    },
 }
 
 struct GoalHeaderRow {
@@ -1234,49 +1242,145 @@ pub fn on_task_finished_in_tx(
     result_content: &str,
     now: i64,
 ) -> Result<Option<GoalTaskTransition>> {
-    let target_goal: Option<(String, String)> = tx
+    finish_goal_task_in_tx(
+        tx,
+        user_id,
+        task_id,
+        task_title,
+        final_status,
+        receipt,
+        result_content,
+        false,
+        now,
+    )
+}
+
+/// Returns `Some((goal_status, needs_manual_convergence))` when `task_id` is bound to a Goal.
+pub fn goal_delivery_state_sync(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<Option<(String, bool)>> {
+    let Some((gid, st)): Option<(String, String)> = conn
+        .query_row(
+            "SELECT g.id, g.status FROM tasks t JOIN goals g ON g.id = t.goal_id WHERE t.id = ?1",
+            [task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if matches!(st.as_str(), "done" | "canceled") {
+        return Ok(Some((st, false)));
+    }
+    if st == "blocked" {
+        return Ok(Some((st, true)));
+    }
+    let has_ok: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goal_facts WHERE goal_id=?1 AND source_id=?2 AND kind='receipt' AND instr(payload_json,'\"outcome\":\"ok\"')>0 AND instr(payload_json,'\"budget_refunded\":true')=0)",
+        params![gid, task_id],
+        |r| r.get(0),
+    )?;
+    Ok(Some((st, !has_ok)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_goal_task_in_tx(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    task_id: &str,
+    task_title: &str,
+    final_status: &str,
+    receipt: Option<&TaskReceipt>,
+    result_content: &str,
+    manual_deliver: bool,
+    now: i64,
+) -> Result<Option<GoalTaskTransition>> {
+    let Some((goal_id, goal_uid)) = tx
         .query_row(
             "SELECT g.id, g.user_id FROM tasks t JOIN goals g ON g.id = t.goal_id
              WHERE t.id = ?1 AND (t.owner_id = ?2 OR t.requester_id = ?2)",
             params![task_id, user_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
-        .optional()?;
-    let Some((goal_id, goal_uid)) = target_goal else {
+        .optional()?
+    else {
         return Ok(None);
     };
     let user_id = goal_uid.as_str();
 
+    if manual_deliver {
+        tx.execute(
+            "UPDATE node_jobs SET status='failed', lease_hash=NULL, lease_until=NULL, stage='lease_expired', updated_at=?2 WHERE task_id IN (SELECT id FROM tasks WHERE goal_id=?1 AND id!=?3) AND status='running' AND (lease_until IS NULL OR lease_until<=?2)",
+            params![goal_id, now, task_id],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET status='failed', result=COALESCE(NULLIF(result,''),'节点执行中断或租约已过期'), revision=MIN(MAX(revision,0),9223372036854775806)+1, updated_at=?2 WHERE goal_id=?1 AND id!=?3 AND status='running' AND EXISTS (SELECT 1 FROM node_jobs j WHERE j.task_id=tasks.id AND j.stage='lease_expired')",
+            params![goal_id, now, task_id],
+        )?;
+    }
+
     struct GoalStateRow {
         title: String,
         status: String,
+        risk_tier: i64,
+        thread_id: Option<String>,
         max_iterations: i64,
         iterations_used: i64,
         max_work_orders: i64,
         work_orders_used: i64,
     }
-    let g_row: Option<GoalStateRow> = tx
+    let Some(goal) = tx
         .query_row(
-            "SELECT title, status, max_iterations, iterations_used, max_work_orders, work_orders_used
+            "SELECT title, status, risk_tier, thread_id, max_iterations, iterations_used, max_work_orders, work_orders_used
              FROM goals WHERE id = ?1 AND user_id = ?2",
             params![goal_id, user_id],
             |r| {
                 Ok(GoalStateRow {
                     title: r.get(0)?,
                     status: r.get(1)?,
-                    max_iterations: r.get(2)?,
-                    iterations_used: r.get(3)?,
-                    max_work_orders: r.get(4)?,
-                    work_orders_used: r.get(5)?,
+                    risk_tier: r.get(2)?,
+                    thread_id: r.get(3)?,
+                    max_iterations: r.get(4)?,
+                    iterations_used: r.get(5)?,
+                    max_work_orders: r.get(6)?,
+                    work_orders_used: r.get(7)?,
                 })
             },
         )
-        .optional()?;
-    let Some(goal) = g_row else {
+        .optional()?
+    else {
         return Ok(None);
     };
     if matches!(goal.status.as_str(), "done" | "canceled") {
         return Ok(None);
+    }
+
+    if manual_deliver {
+        let (holds_slot, was_refunded) = task_budget_state_sync(tx, &goal_id, task_id)?;
+        if !holds_slot && was_refunded {
+            let next_used = goal.work_orders_used.max(0).saturating_add(1);
+            if next_used <= MAX_ALLOWED_WORK_ORDERS {
+                let next_max_wo = goal
+                    .max_work_orders
+                    .max(next_used)
+                    .min(MAX_ALLOWED_WORK_ORDERS);
+                tx.execute(
+                    "UPDATE goals SET work_orders_used = ?3, max_work_orders = ?4, updated_at = ?5
+                     WHERE id = ?1 AND user_id = ?2",
+                    params![goal_id, user_id, next_used, next_max_wo, now],
+                )?;
+                append_fact_in_tx(
+                    tx,
+                    &goal_id,
+                    "work_order",
+                    task_id,
+                    task_title,
+                    &json!({"task_id": task_id, "manual_deliver": true}),
+                    now,
+                )?;
+            }
+        }
     }
 
     let fact_payload = match receipt {
@@ -1353,16 +1457,15 @@ pub fn on_task_finished_in_tx(
         }
     }
 
-    if goal.status == "blocked" {
+    if !manual_deliver && goal.status == "blocked" {
         tx.execute(
-            "UPDATE goals SET updated_at = ?3
-             WHERE id = ?1 AND user_id = ?2 AND status = 'blocked'",
+            "UPDATE goals SET updated_at = ?3 WHERE id = ?1 AND user_id = ?2 AND status = 'blocked'",
             params![goal_id, user_id, now],
         )?;
         return Ok(None);
     }
 
-    if goal.iterations_used >= goal.max_iterations {
+    if !manual_deliver && goal.iterations_used >= goal.max_iterations {
         let reason = format!(
             "已达最大自主迭代预算（{} 轮），等待人工确认或续跑",
             goal.max_iterations
@@ -1392,29 +1495,108 @@ pub fn on_task_finished_in_tx(
     }
 
     if has_in_flight_tasks_sync(tx, &goal_id, Some(task_id))? {
+        if manual_deliver && goal.status == "blocked" {
+            tx.execute(
+                "UPDATE goals SET status = 'waiting', waiting_reason = '人工已交付受阻工单，等待其余并行工单完成',
+                     block_reason = '', updated_at = ?3
+                 WHERE id = ?1 AND user_id = ?2 AND status = 'blocked'",
+                params![goal_id, user_id, now],
+            )?;
+            return Ok(Some(GoalTaskTransition::Settled {
+                user_id: goal_uid,
+                goal_id,
+                status: "waiting".into(),
+                action: "waiting",
+                emit_message: false,
+            }));
+        }
         tx.execute(
-            "UPDATE goals SET updated_at = ?3
-             WHERE id = ?1 AND user_id = ?2 AND status IN ('active', 'waiting')",
+            "UPDATE goals SET updated_at = ?3 WHERE id = ?1 AND user_id = ?2 AND status IN ('active', 'waiting')",
             params![goal_id, user_id, now],
         )?;
         return Ok(None);
     }
 
+    if manual_deliver && goal.iterations_used >= MAX_ALLOWED_ITERATIONS {
+        let sum = truncate_bytes(result_content.trim(), MAX_GOAL_SUMMARY_BYTES);
+        let is_t2 = goal.risk_tier == 2;
+        let st = if is_t2 { "waiting" } else { "done" };
+        let wait_msg = if is_t2 {
+            "高风险目标（Tier 2）已由人工交付工单结果，等待最终确认签收"
+        } else {
+            ""
+        };
+        let f_json = if is_t2 {
+            json!({"decision_kind": "signoff", "prompt": wait_msg, "summary": sum})
+        } else {
+            json!({"summary": sum})
+        };
+        let f_title = if is_t2 {
+            "待最终确认摘要"
+        } else {
+            "最终交付结论"
+        };
+        append_fact_in_tx(tx, &goal_id, "note", "", f_title, &f_json, now)?;
+        tx.execute(
+            "UPDATE goals SET status=?3, waiting_reason=?4, block_reason='', updated_at=?5 WHERE id=?1 AND user_id=?2",
+            params![goal_id, user_id, st, wait_msg, now],
+        )?;
+        let msg = if is_t2 {
+            format!(
+                "**[目标待最终确认 · {}]**\n\n{sum}\n\n> {wait_msg}。",
+                goal.title
+            )
+        } else {
+            format!("**[目标已完成 · {}]**\n\n{sum}", goal.title)
+        };
+        tx.execute(
+            "INSERT INTO messages(user_id, thread_id, role, content, status, created_at) VALUES (?1,?2,'assistant',?3,'complete',?4)",
+            params![user_id, goal.thread_id, truncate_bytes(&msg, 16_000), now],
+        )?;
+        let (aud_act, aud_st) = if is_t2 {
+            ("goal_wait_signoff", "waiting")
+        } else {
+            ("goal_done", "ok")
+        };
+        record_audit(tx, user_id, aud_act, aud_st, &goal.title, &goal_id)?;
+        return Ok(Some(GoalTaskTransition::Settled {
+            user_id: goal_uid,
+            goal_id,
+            status: st.into(),
+            action: st,
+            emit_message: true,
+        }));
+    }
+
+    let next_max_iter = if manual_deliver && goal.iterations_used >= goal.max_iterations {
+        goal.iterations_used
+            .max(0)
+            .saturating_add(1)
+            .min(MAX_ALLOWED_ITERATIONS)
+    } else {
+        goal.max_iterations
+    };
     let changed = tx.execute(
-        "UPDATE goals SET status = 'active', waiting_reason = '', block_reason = '', updated_at = ?3
-         WHERE id = ?1 AND user_id = ?2 AND status IN ('active', 'waiting')",
-        params![goal_id, user_id, now],
+        "UPDATE goals SET status = 'active', waiting_reason = '', block_reason = '', max_iterations = ?3, updated_at = ?4
+         WHERE id = ?1 AND user_id = ?2 AND (?5 = 1 OR status IN ('active', 'waiting'))
+           AND status IN ('active', 'waiting', 'blocked')",
+        params![goal_id, user_id, next_max_iter, now, i64::from(manual_deliver)],
     )?;
     if changed == 0 {
         return Ok(None);
     }
+    let st_label = if manual_deliver {
+        "manual_deliver"
+    } else {
+        final_status
+    };
     record_audit(
         tx,
         user_id,
         "goal_wakeup",
         "active",
         &goal.title,
-        &format!("goal={goal_id} from_task={task_id} status={final_status}"),
+        &format!("goal={goal_id} from_task={task_id} status={st_label}"),
     )?;
     Ok(Some(GoalTaskTransition::WakeActive {
         user_id: goal_uid,
@@ -2125,6 +2307,23 @@ pub fn dispatch_goal_transition(hub: &Hub, tr: GoalTaskTransition) {
                 "goal",
                 json!({"goal_id": goal_id, "status": "blocked", "reason": block_reason}),
             );
+        }
+        GoalTaskTransition::Settled {
+            user_id,
+            goal_id,
+            status,
+            action,
+            emit_message,
+        } => {
+            hub.events.emit(
+                user_id.clone(),
+                "goal",
+                json!({"goal_id": goal_id, "status": status, "action": action}),
+            );
+            if emit_message {
+                hub.events
+                    .emit(user_id, "message", json!({"goal_id": goal_id}));
+            }
         }
     }
 }

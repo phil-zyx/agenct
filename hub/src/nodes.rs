@@ -438,7 +438,7 @@ pub fn extract_node_repos(capabilities: &str) -> Vec<&str> {
         .collect()
 }
 
-fn instruction_mentions_repo(hint_lower: &str, repo: &str) -> bool {
+pub(crate) fn instruction_mentions_repo(hint_lower: &str, repo: &str) -> bool {
     let needle = repo.to_ascii_lowercase();
     if needle.len() < 3 {
         return false;
@@ -1917,11 +1917,8 @@ pub async fn submit_result(
 
     let sanitized_content = sanitize_terminal_text(&input.content);
     let mut content = truncate_bytes(sanitized_content.trim(), 16_000);
-    let extra_grants = if requester_id != user_id {
-        vec![requester_id.clone()]
-    } else {
-        Vec::new()
-    };
+    let raw_body_for_check = content.clone();
+    let mut submitted_att_ids: Vec<String> = Vec::new();
     for att in input.attachments.iter().take(4) {
         if let Ok(meta) = attachments::store_bytes(
             &hub,
@@ -1929,10 +1926,11 @@ pub async fn submit_result(
             &att.name,
             &att.mime_type,
             &att.data_base64,
-            &extra_grants,
+            &[],
         )
         .await
         {
+            submitted_att_ids.push(meta.id.clone());
             if meta.mime_type.starts_with("image/") {
                 content.push_str(&format!(
                     "\n\n![{}](/api/attachments/{})",
@@ -1984,62 +1982,60 @@ pub async fn submit_result(
         .unwrap_or("")
         .to_owned();
 
+    #[derive(Default)]
+    struct SubmitTxOut {
+        title: String,
+        node_label: String,
+        is_cross_user: bool,
+        did_auto_deliver: bool,
+        effective_status: String,
+        already_submitted: bool,
+        task_thread_id: Option<String>,
+        on_complete: String,
+        cb_depth: i64,
+        will_callback: bool,
+        approval_footer: Option<String>,
+        goal_transition: Option<crate::goals::GoalTaskTransition>,
+    }
     let req_for_tx = requester_id.clone();
-    let (
-        title,
-        node_label,
-        is_cross_user,
-        auto_deliver,
-        already_submitted,
-        task_thread_id,
-        on_complete,
-        cb_depth,
-        will_callback,
-        approval_footer,
-        goal_transition,
-    ) = hub
+    let out = hub
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
             let perms = automation::read_permissions_sync(&tx, &uid)?;
             let now = now_unix();
-            struct JobRow {
-                status: String,
-                agent: String,
-                role: String,
-                model: String,
-                lease_hash: Option<String>,
-                lease_until: Option<i64>,
-                submission_hash: Option<String>,
-            }
-            let job: Option<JobRow> = tx
+            let job = tx
                 .query_row(
-                    "SELECT status, agent, role, model, lease_hash, lease_until, submission_hash
+                    "SELECT status, agent, role, model, authorization, sandbox, lease_hash, lease_until, submission_hash
                      FROM node_jobs
                      WHERE task_id = ?1 AND user_id = ?2 AND node_id = ?3 AND task_revision = ?4",
                     params![tid, uid, nid, rev],
                     |r| {
-                        Ok(JobRow {
-                            status: r.get(0)?,
-                            agent: r.get(1)?,
-                            role: r.get(2)?,
-                            model: r.get(3)?,
-                            lease_hash: r.get(4)?,
-                            lease_until: r.get(5)?,
-                            submission_hash: r.get(6)?,
-                        })
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, Option<i64>>(7)?,
+                            r.get::<_, Option<String>>(8)?,
+                        ))
                     },
                 )
                 .optional()?;
-            let Some(JobRow {
-                status: cur_status,
-                agent: job_agent,
-                role: job_role,
-                model: job_model,
-                lease_hash: stored_lease,
+            let Some((
+                cur_status,
+                job_agent,
+                job_role,
+                job_model,
+                job_authorization,
+                job_sandbox,
+                stored_lease,
                 lease_until,
-                submission_hash: stored_sub,
-            }) = job
+                stored_sub,
+            )) = job
             else {
                 return Err(Error(
                     StatusCode::CONFLICT,
@@ -2048,22 +2044,20 @@ pub async fn submit_result(
             };
             // Idempotent replay check for journaled submissions.
             if stored_sub.as_deref() == Some(submission_hash.as_str()) {
-                let title: String =
-                    tx.query_row("SELECT title FROM tasks WHERE id=?1", [&tid], |r| r.get(0))?;
+                let (title, effective_status): (String, String) = tx.query_row(
+                    "SELECT title, status FROM tasks WHERE id=?1",
+                    [&tid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
                 tx.commit()?;
-                return Ok((
+                return Ok(SubmitTxOut {
                     title,
-                    node_name_db,
-                    req_for_tx != uid,
-                    perms.auto_deliver,
-                    true,
-                    None,
-                    String::new(),
-                    0,
-                    false,
-                    None,
-                    None,
-                ));
+                    node_label: node_name_db,
+                    is_cross_user: req_for_tx != uid,
+                    effective_status,
+                    already_submitted: true,
+                    ..Default::default()
+                });
             }
             if cur_status != "running"
                 || stored_lease.as_deref() != Some(lease_hash.as_str())
@@ -2081,93 +2075,154 @@ pub async fn submit_result(
             };
             let role_trim = job_role.trim();
             let model_trim = job_model.trim();
+            let (title, req_id, task_thread_id, on_complete, cb_depth): (
+                String,
+                String,
+                Option<String>,
+                String,
+                i64,
+            ) = tx.query_row(
+                "SELECT title, requester_id, thread_id, on_complete, callback_depth FROM tasks WHERE id = ?1",
+                [&tid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            let mut approval_footer = None;
+            if final_status == "failed" && !blocked_db.is_empty() && req_id == uid {
+                let node_caps: Option<String> = tx
+                    .query_row(
+                        "SELECT capabilities FROM nodes WHERE user_id = ?1 AND id = ?2",
+                        params![uid, nid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let supports_elevated = node_caps.as_deref().is_some_and(|caps| {
+                    caps.split('|')
+                        .any(|seg| seg.trim().eq_ignore_ascii_case("elevated:1"))
+                });
+                if supports_elevated {
+                    let code = crate::auth::random_token()[..6].to_ascii_uppercase();
+                    let code_hash = crate::collab::approval_code_hash(&uid, &code);
+                    let expires_at = now + crate::collab::ELEVATE_APPROVAL_TTL_SECS;
+                    tx.execute(
+                        "INSERT INTO elevate_approvals(task_id, user_id, code_hash, expires_at, used_at, created_at)
+                         VALUES (?1, ?2, ?3, ?4, NULL, ?5)
+                         ON CONFLICT(task_id) DO UPDATE SET
+                           code_hash = excluded.code_hash,
+                           expires_at = excluded.expires_at,
+                           used_at = NULL,
+                           created_at = excluded.created_at",
+                        params![tid, uid, code_hash, expires_at, now],
+                    )?;
+                    approval_footer = Some(format!(
+                        "> 沙箱受阻（{blocked_db}）。如需仅本次放行重试，请回复 `/approve {code}`（10 分钟内有效）或在右侧抽屉长按「单次放行重试」。"
+                    ));
+                }
+            }
+
+            let is_cross_user = req_id != uid;
+            let auto_deliver_decision = if is_cross_user && final_status == "done" {
+                crate::collab::evaluate_auto_deliver_in_tx(
+                    &tx,
+                    &tid,
+                    &uid,
+                    &req_id,
+                    perms.auto_deliver,
+                    &job_authorization,
+                    &job_sandbox,
+                    &raw_body_for_check,
+                    parsed_receipt_db.as_ref(),
+                )?
+            } else {
+                crate::collab::AutoDeliverDecision::Disabled
+            };
+            let did_auto_deliver = matches!(
+                auto_deliver_decision,
+                crate::collab::AutoDeliverDecision::Allowed
+            );
+            let hold_for_manual_deliver =
+                is_cross_user && final_status == "done" && !did_auto_deliver;
+            let effective_task_status = if hold_for_manual_deliver {
+                "pending"
+            } else {
+                final_status
+            };
+            let job_stage = if hold_for_manual_deliver {
+                "待人工确认交付"
+            } else {
+                final_status
+            };
+
             tx.execute(
                 "UPDATE node_jobs
                  SET status = ?2, lease_hash = NULL, lease_until = NULL,
                      submission_hash = ?3, stage = ?4, updated_at = ?5
                  WHERE task_id = ?1",
-                params![tid, job_status, submission_hash, final_status, now],
+                params![tid, job_status, submission_hash, job_stage, now],
             )?;
-            let (
-                title,
-                req_id,
-                task_thread_id,
-                on_complete,
-                cb_depth,
-                approval_footer,
-            ): (String, String, Option<String>, String, i64, Option<String>) = {
-                let (title, req_id, task_thread_id, on_complete, cb_depth): (
-                    String,
-                    String,
-                    Option<String>,
-                    String,
-                    i64,
-                ) = tx.query_row(
-                    "SELECT title, requester_id, thread_id, on_complete, callback_depth FROM tasks WHERE id = ?1",
-                    [&tid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )?;
-                let mut approval_footer = None;
-                if final_status == "failed" && !blocked_db.is_empty() && req_id == uid {
-                    let node_caps: Option<String> = tx
-                        .query_row(
-                            "SELECT capabilities FROM nodes WHERE user_id = ?1 AND id = ?2",
-                            params![uid, nid],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    let supports_elevated = node_caps.as_deref().is_some_and(|caps| {
-                        caps.split('|')
-                            .any(|seg| seg.trim().eq_ignore_ascii_case("elevated:1"))
-                    });
-                    if supports_elevated {
-                        let code = crate::auth::random_token()[..6].to_ascii_uppercase();
-                        let code_hash = crate::collab::approval_code_hash(&uid, &code);
-                        let expires_at = now + crate::collab::ELEVATE_APPROVAL_TTL_SECS;
-                        tx.execute(
-                            "INSERT INTO elevate_approvals(task_id, user_id, code_hash, expires_at, used_at, created_at)
-                             VALUES (?1, ?2, ?3, ?4, NULL, ?5)
-                             ON CONFLICT(task_id) DO UPDATE SET
-                               code_hash = excluded.code_hash,
-                               expires_at = excluded.expires_at,
-                               used_at = NULL,
-                               created_at = excluded.created_at",
-                            params![tid, uid, code_hash, expires_at, now],
-                        )?;
-                        approval_footer = Some(format!(
-                            "> 沙箱受阻（{blocked_db}）。如需仅本次放行重试，请回复 `/approve {code}`（10 分钟内有效）或在右侧抽屉长按「单次放行重试」。"
-                        ));
-                    }
-                }
-                (title, req_id, task_thread_id, on_complete, cb_depth, approval_footer)
-            };
             tx.execute(
                 "UPDATE tasks
                  SET status = ?2, result = ?3, blocked_reason = ?5, receipt_json = ?6,
-                     revision = revision + 1, updated_at = ?4
+                     revision = MIN(MAX(revision, 0), 9223372036854775806) + 1, updated_at = ?4
                  WHERE id = ?1",
-                params![tid, final_status, content_db, now, blocked_db, receipt_json_db],
+                params![
+                    tid,
+                    effective_task_status,
+                    content_db,
+                    now,
+                    blocked_db,
+                    receipt_json_db
+                ],
             )?;
-            let goal_transition = crate::goals::on_task_finished_in_tx(
-                &tx,
-                &uid,
-                &tid,
-                &title,
-                final_status,
-                parsed_receipt_db.as_ref(),
-                &content_db,
-                now,
-            )?;
+            let goal_transition = if hold_for_manual_deliver {
+                None
+            } else {
+                crate::goals::on_task_finished_in_tx(
+                    &tx,
+                    &uid,
+                    &tid,
+                    &title,
+                    final_status,
+                    parsed_receipt_db.as_ref(),
+                    &content_db,
+                    now,
+                )?
+            };
             let suppress_intermediate_chat = matches!(
                 goal_transition,
                 Some(crate::goals::GoalTaskTransition::WakeActive { .. })
             );
-            let mut approval_footer = approval_footer;
-            if let Some(ref rf) = receipt_footer_opt {
-                approval_footer = Some(match approval_footer {
-                    Some(existing) => format!("{rf}\n\n{existing}"),
-                    None => rf.clone(),
+            let push_footer = |dst: &mut Option<String>, note: String, prepend: bool| {
+                *dst = Some(match dst.take() {
+                    Some(existing) if prepend => format!("{note}\n\n{existing}"),
+                    Some(existing) => format!("{existing}\n\n{note}"),
+                    None => note,
                 });
+            };
+            if let Some(ref rf) = receipt_footer_opt {
+                push_footer(&mut approval_footer, rf.clone(), true);
+            }
+            if let crate::collab::AutoDeliverDecision::Downgraded { ref reason } =
+                auto_deliver_decision
+            {
+                push_footer(
+                    &mut approval_footer,
+                    format!("> 跨人自动交付已拦截并降级为人工确认（{reason}）。请在核对脱敏后于右侧抽屉点击「交付结果」。"),
+                    false,
+                );
+                record_audit(
+                    &tx,
+                    &uid,
+                    "auto_deliver_blocked",
+                    "downgraded",
+                    &title,
+                    &format!("task={tid} to={req_id} reason={reason}"),
+                )?;
+            } else if hold_for_manual_deliver {
+                push_footer(
+                    &mut approval_footer,
+                    "> 节点已执行完成，待人工确认后向同事交付（可在右侧抽屉点击「交付结果」）。".into(),
+                    false,
+                );
             }
             if let Some(crate::goals::GoalTaskTransition::Blocked {
                 ref goal_title,
@@ -2175,13 +2230,11 @@ pub async fn submit_result(
                 ..
             }) = goal_transition
             {
-                let note = format!(
-                    "> 目标「{goal_title}」已受阻熔断（{block_reason}），可在右侧抽屉查看客观回执并决定恢复或取消。"
+                push_footer(
+                    &mut approval_footer,
+                    format!("> 目标「{goal_title}」已受阻熔断（{block_reason}），可在右侧抽屉查看客观回执并决定恢复或取消。"),
+                    false,
                 );
-                approval_footer = Some(match approval_footer {
-                    Some(existing) => format!("{existing}\n\n{note}"),
-                    None => note,
-                });
             }
             let will_callback = !suppress_intermediate_chat
                 && cb_depth < crate::brain::MAX_CALLBACK_DEPTH
@@ -2253,13 +2306,27 @@ pub async fn submit_result(
                     ],
                 )?;
             }
-            // If cross-user task and owner opted into auto_deliver, share result to requester too.
-            if req_id != uid && perms.auto_deliver && final_status == "done" {
+            // Share result and evidence grants to requester ONLY when cross-user auto_deliver passed all boundary checks.
+            if did_auto_deliver {
+                for att_id in &submitted_att_ids {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO attachment_grants(attachment_id, user_id) VALUES (?1, ?2)",
+                        params![att_id, req_id],
+                    )?;
+                }
                 let peer_msg = format!("**[协作交付 · {title}]**\n\n{content_db}");
                 tx.execute(
                     "INSERT INTO messages(user_id, peer_id, role, content, status, created_at)
                      VALUES (?1, ?2, 'assistant', ?3, 'complete', ?4)",
                     params![req_id, uid, peer_msg, now],
+                )?;
+                record_audit(
+                    &tx,
+                    &uid,
+                    "auto_deliver",
+                    "ok",
+                    &title,
+                    &format!("task={tid} to={req_id}"),
                 )?;
             }
             let audit_summary = match submit_backend_db.as_deref() {
@@ -2275,27 +2342,29 @@ pub async fn submit_result(
                 &truncate_bytes(&content_db, 240),
             )?;
             tx.commit()?;
-            Ok((
+            Ok(SubmitTxOut {
                 title,
                 node_label,
-                req_id != uid,
-                perms.auto_deliver,
-                false,
+                is_cross_user,
+                did_auto_deliver,
+                effective_status: effective_task_status.to_owned(),
+                already_submitted: false,
                 task_thread_id,
                 on_complete,
                 cb_depth,
                 will_callback,
                 approval_footer,
                 goal_transition,
-            ))
+            })
         })
         .await?;
 
-    if !already_submitted {
+    let effective_task_status = out.effective_status.clone();
+    if !out.already_submitted {
         hub.node_waiters.notify(&user_id, &node_id);
         let mut task_event = json!({
             "task_id": task_id,
-            "status": final_status,
+            "status": effective_task_status,
             "result": content,
             "blocked_reason": blocked_reason,
         });
@@ -2308,7 +2377,7 @@ pub async fn submit_result(
         hub.events.emit(user_id.clone(), "task", task_event);
         let mut suppress_im = false;
         let mut goal_im_override: Option<(String, String)> = None;
-        if let Some(ref tr) = goal_transition {
+        if let Some(ref tr) = out.goal_transition {
             match tr {
                 crate::goals::GoalTaskTransition::WakeActive {
                     user_id: goal_uid,
@@ -2343,9 +2412,10 @@ pub async fn submit_result(
                         format!("{block_reason}\n\n{}", truncate_bytes(&content, 800)),
                     ));
                 }
+                crate::goals::GoalTaskTransition::Settled { .. } => {}
             }
         }
-        if will_callback {
+        if out.will_callback {
             hub.events.emit(
                 user_id.clone(),
                 "stage",
@@ -2355,7 +2425,12 @@ pub async fn submit_result(
             hub.events
                 .emit(user_id.clone(), "message", json!({"task_id": task_id}));
         }
-        if is_cross_user && auto_deliver && final_status == "done" {
+        if out.is_cross_user && out.did_auto_deliver {
+            hub.events.emit(
+                requester_id.clone(),
+                "task",
+                json!({"task_id": task_id, "status": "done"}),
+            );
             hub.events
                 .emit(requester_id.clone(), "message", json!({"task_id": task_id}));
         }
@@ -2363,29 +2438,36 @@ pub async fn submit_result(
         let h_bg = hub.clone();
         let tid_bg = task_id.clone();
         let uid_bg = user_id.clone();
-        let title_bg = title.clone();
         let content_bg = content.clone();
-        let status_bg = final_status.to_owned();
+        let status_bg = effective_task_status.clone();
         let blocked_bg = blocked_reason.clone();
+        let held_manual = out.is_cross_user && !out.did_auto_deliver && final_status == "done";
         tokio::spawn(async move {
-            crate::integrations::gitlab::maybe_reply_task(&h_bg, &tid_bg, &node_name, &content_bg)
+            if !held_manual {
+                crate::integrations::gitlab::maybe_reply_task(
+                    &h_bg,
+                    &tid_bg,
+                    &node_name,
+                    &content_bg,
+                )
                 .await;
+            }
             if suppress_im {
                 return;
             }
-            if will_callback {
+            if out.will_callback {
                 crate::brain::run_task_callback(
                     h_bg,
                     uid_bg,
                     tid_bg,
-                    title_bg,
-                    node_label,
+                    out.title,
+                    out.node_label,
                     status_bg,
                     content_bg,
-                    on_complete,
-                    task_thread_id,
-                    cb_depth,
-                    approval_footer,
+                    out.on_complete,
+                    out.task_thread_id,
+                    out.cb_depth,
+                    out.approval_footer,
                     parsed_receipt,
                 )
                 .await;
@@ -2395,16 +2477,19 @@ pub async fn submit_result(
                 )
                 .await;
             } else {
+                let title_bg = out.title;
                 let im_title = if status_bg == "failed" {
                     if !blocked_bg.is_empty() {
                         format!("任务受阻：{title_bg}")
                     } else {
                         format!("任务失败：{title_bg}")
                     }
+                } else if held_manual {
+                    format!("待确认交付：{title_bg}")
                 } else {
                     format!("任务完成：{title_bg}")
                 };
-                let im_body = match approval_footer {
+                let im_body = match out.approval_footer {
                     Some(ref footer) => format!("{content_bg}\n\n{footer}"),
                     None => content_bg,
                 };
@@ -2417,7 +2502,7 @@ pub async fn submit_result(
     }
 
     Ok(Json(
-        json!({"ok": true, "task_id": task_id, "status": final_status}),
+        json!({"ok": true, "task_id": task_id, "status": effective_task_status}),
     ))
 }
 

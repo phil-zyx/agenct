@@ -71,7 +71,9 @@ pub async fn bootstrap(State(hub): State<Hub>, AuthUser(user): AuthUser) -> Resu
                         t.result, t.blocked_reason, t.revision, t.updated_at,
                         j.node_id, j.status, j.stage, j.log_tail, j.role, j.agent, j.model, j.sandbox,
                         ou.display_name, t.goal_id,
-                        t.project_id, t.target_branch, t.receipt_json
+                        t.project_id, t.target_branch, t.receipt_json,
+                        EXISTS(SELECT 1 FROM goals g WHERE g.id = t.goal_id AND g.user_id = ?1),
+                        EXISTS(SELECT 1 FROM projects p WHERE p.id = t.project_id AND (p.owner_id = ?1 OR p.scope = 'group'))
                  FROM tasks t
                  LEFT JOIN node_jobs j ON j.task_id = t.id
                  LEFT JOIN users ou ON ou.id = t.owner_id
@@ -80,34 +82,50 @@ pub async fn bootstrap(State(hub): State<Hub>, AuthUser(user): AuthUser) -> Resu
             )?;
             let tasks: Vec<Value> = task_stmt
                 .query_map([&uid], |r| {
-                    let raw_receipt: String = r.get(23)?;
-                    let receipt_val = crate::receipt::parse_receipt_json(&raw_receipt)
-                        .and_then(|rec| serde_json::to_value(rec).ok())
-                        .unwrap_or(Value::Null);
+                    let (tid, owner_id, title, raw_status): (String, String, String, String) =
+                        (r.get(0)?, r.get(2)?, r.get(4)?, r.get(6)?);
+                    let is_owner = owner_id == uid;
+                    let peer_delivered = !is_owner
+                        && raw_status == "done"
+                        && crate::collab::has_peer_delivery_sync(conn, &owner_id, &uid, &tid, &title)
+                            .unwrap_or(false);
+                    let (goal_vis, proj_vis) = (r.get::<_, i64>(24)? != 0, r.get::<_, i64>(25)? != 0);
+                    let visible_status = if !is_owner && raw_status == "done" && !peer_delivered {
+                        "pending".to_owned()
+                    } else {
+                        raw_status
+                    };
+                    let receipt_val = if is_owner {
+                        crate::receipt::parse_receipt_json(&r.get::<_, String>(23)?)
+                            .and_then(|rec| serde_json::to_value(rec).ok())
+                            .unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    };
                     Ok(json!({
-                        "id": r.get::<_, String>(0)?,
+                        "id": tid,
                         "requester_id": r.get::<_, String>(1)?,
-                        "owner_id": r.get::<_, String>(2)?,
-                        "thread_id": r.get::<_, Option<String>>(3)?,
-                        "title": r.get::<_, String>(4)?,
+                        "owner_id": owner_id,
+                        "thread_id": if is_owner { r.get::<_, Option<String>>(3)? } else { None },
+                        "title": title,
                         "instruction": r.get::<_, String>(5)?,
-                        "status": r.get::<_, String>(6)?,
-                        "result": r.get::<_, Option<String>>(7)?,
-                        "blocked_reason": r.get::<_, String>(8)?,
+                        "status": visible_status,
+                        "result": if is_owner || peer_delivered { r.get::<_, Option<String>>(7)? } else { None },
+                        "blocked_reason": if is_owner { r.get::<_, String>(8)? } else { String::new() },
                         "revision": r.get::<_, i64>(9)?,
                         "updated_at": r.get::<_, i64>(10)?,
-                        "node_id": r.get::<_, Option<String>>(11)?,
-                        "job_status": r.get::<_, Option<String>>(12)?,
-                        "stage": r.get::<_, Option<String>>(13)?,
-                        "log_tail": r.get::<_, Option<String>>(14)?,
-                        "role": r.get::<_, Option<String>>(15)?,
-                        "agent": r.get::<_, Option<String>>(16)?,
-                        "model": r.get::<_, Option<String>>(17)?,
-                        "sandbox": r.get::<_, Option<String>>(18)?,
+                        "node_id": if is_owner { r.get::<_, Option<String>>(11)? } else { None },
+                        "job_status": if is_owner { r.get::<_, Option<String>>(12)? } else { None },
+                        "stage": if is_owner { r.get::<_, Option<String>>(13)? } else { None },
+                        "log_tail": if is_owner { r.get::<_, Option<String>>(14)? } else { None },
+                        "role": if is_owner { r.get::<_, Option<String>>(15)? } else { None },
+                        "agent": if is_owner { r.get::<_, Option<String>>(16)? } else { None },
+                        "model": if is_owner { r.get::<_, Option<String>>(17)? } else { None },
+                        "sandbox": if is_owner { r.get::<_, Option<String>>(18)? } else { None },
                         "owner_name": r.get::<_, Option<String>>(19)?,
-                        "goal_id": r.get::<_, Option<String>>(20)?,
-                        "project_id": r.get::<_, Option<String>>(21)?,
-                        "target_branch": r.get::<_, String>(22)?,
+                        "goal_id": if is_owner || goal_vis { r.get::<_, Option<String>>(20)? } else { None },
+                        "project_id": if is_owner || proj_vis { r.get::<_, Option<String>>(21)? } else { None },
+                        "target_branch": if is_owner || proj_vis { r.get::<_, String>(22)? } else { String::new() },
                         "receipt": receipt_val,
                     }))
                 })?
