@@ -154,6 +154,7 @@ pub struct ElevatedTaskOutcome {
     pub node_name: String,
     pub title: String,
     pub thread_id: Option<String>,
+    pub resumed_goal_id: Option<String>,
 }
 
 pub fn approval_code_hash(user_id: &str, code: &str) -> String {
@@ -395,7 +396,7 @@ fn elevate_task_in_tx(
         "UPDATE elevate_approvals SET used_at = ?2 WHERE task_id = ?1 AND used_at IS NULL",
         params![tid, now],
     )?;
-    let _ = crate::goals::mark_goal_waiting_for_task_in_tx(tx, uid, tid, now)?;
+    let resumed_goal_id = crate::goals::mark_goal_waiting_for_task_in_tx(tx, uid, tid, now)?;
     record_audit(
         tx,
         uid,
@@ -410,7 +411,18 @@ fn elevate_task_in_tx(
         node_name: resolved.node.name,
         title: row.title,
         thread_id: row.thread_id,
+        resumed_goal_id,
     })
+}
+
+fn emit_resumed_goal(hub: &Hub, user_id: &str, gid: Option<&str>) {
+    if let Some(gid) = gid {
+        hub.events.emit(
+            user_id,
+            "goal",
+            json!({"goal_id": gid, "status": "waiting", "action": "resumed_by_task"}),
+        );
+    }
 }
 
 pub async fn elevate_task_once(
@@ -427,7 +439,7 @@ pub async fn elevate_task_once(
     let outcome = hub
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let now = now_unix();
             let outcome = elevate_task_in_tx(&tx, &uid, &tid, wanted.as_deref(), &src, now)?;
             tx.commit()?;
@@ -435,6 +447,7 @@ pub async fn elevate_task_once(
         })
         .await?;
     hub.node_waiters.notify(user_id, &outcome.node_id);
+    emit_resumed_goal(hub, user_id, outcome.resumed_goal_id.as_deref());
     hub.events.emit(
         user_id,
         "task",
@@ -531,7 +544,7 @@ pub async fn consume_approval_code(
     let res = hub
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let now = now_unix();
             let tid: Option<String> = tx
                 .query_row(
@@ -565,6 +578,7 @@ pub async fn consume_approval_code(
     };
     hub.approval_limiter.reset(user_id);
     hub.node_waiters.notify(user_id, &outcome.node_id);
+    emit_resumed_goal(hub, user_id, outcome.resumed_goal_id.as_deref());
     hub.events.emit(
         user_id,
         "task",
@@ -607,7 +621,8 @@ pub async fn task_action(
             let (node_id, resumed_goal) = hub
                 .db
                 .write(move |conn| {
-                    let tx = conn.transaction()?;
+                    let tx =
+                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     struct AssignTaskRow {
                         status: String,
                         revision: i64,
@@ -708,13 +723,7 @@ pub async fn task_action(
                 })
                 .await?;
             hub.node_waiters.notify(&user.id, &node_id);
-            if let Some(ref gid) = resumed_goal {
-                hub.events.emit(
-                    user.id.clone(),
-                    "goal",
-                    json!({"goal_id": gid, "status": "waiting", "action": "resumed_by_task"}),
-                );
-            }
+            emit_resumed_goal(&hub, &user.id, resumed_goal.as_deref());
             hub.events.emit(
                 user.id,
                 "task",
@@ -744,10 +753,11 @@ pub async fn task_action(
                 .ok_or_else(|| invalid("delivery result cannot be empty"))?;
             let clean = truncate_bytes(body, 16_000);
             let clean_db = clean.clone();
-            let (requester_id, released_node_id) = hub
+            let (requester_id, released_node_id, goal_transition) = hub
                 .db
                 .write(move |conn| {
-                    let tx = conn.transaction()?;
+                    let tx =
+                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     let row: Option<(String, String, String)> = tx
                         .query_row(
                             "SELECT requester_id, title, status FROM tasks WHERE id = ?1 AND owner_id = ?2",
@@ -758,8 +768,8 @@ pub async fn task_action(
                     let Some((req_id, title, status)) = row else {
                         return Err(denied());
                     };
-                    if status == "canceled" {
-                        return Err(invalid("canceled task cannot be delivered"));
+                    if matches!(status.as_str(), "done" | "canceled") {
+                        return Err(invalid("completed or canceled task cannot be delivered"));
                     }
                     let released_node_id: Option<String> = tx
                         .query_row(
@@ -770,7 +780,7 @@ pub async fn task_action(
                         .optional()?;
                     let now = now_unix();
                     tx.execute(
-                        "UPDATE tasks SET status='done', result=?2, revision=revision+1, updated_at=?3
+                        "UPDATE tasks SET status='done', result=?2, blocked_reason='', revision=revision+1, updated_at=?3
                          WHERE id=?1",
                         params![tid, clean_db, now],
                     )?;
@@ -778,6 +788,20 @@ pub async fn task_action(
                         "UPDATE node_jobs SET status='failed', lease_hash=NULL, lease_until=NULL, updated_at=?2
                          WHERE task_id=?1 AND status IN ('queued','running')",
                         params![tid, now],
+                    )?;
+                    tx.execute(
+                        "UPDATE elevate_approvals SET used_at=?2 WHERE task_id=?1 AND used_at IS NULL",
+                        params![tid, now],
+                    )?;
+                    let goal_transition = crate::goals::on_task_finished_in_tx(
+                        &tx,
+                        &uid,
+                        &tid,
+                        &title,
+                        "done",
+                        None,
+                        &clean_db,
+                        now,
                     )?;
                     if req_id != uid {
                         let msg = format!("**[协作交付 · {title}]**\n\n{clean_db}");
@@ -789,22 +813,24 @@ pub async fn task_action(
                     }
                     record_audit(&tx, &uid, "task_deliver", "ok", &title, &truncate_bytes(&clean_db, 200))?;
                     tx.commit()?;
-                    Ok((req_id, released_node_id))
+                    Ok((req_id, released_node_id, goal_transition))
                 })
                 .await?;
             if let Some(nid) = released_node_id {
                 hub.node_waiters.notify(&user.id, &nid);
             }
+            let done_ev = json!({"task_id": task_id, "status": "done"});
             if requester_id != user.id {
                 attachments::grant_in_text(&hub, &user.id, &requester_id, &clean).await?;
                 hub.events
+                    .emit(requester_id.clone(), "task", done_ev.clone());
+                hub.events
                     .emit(requester_id, "message", json!({"task_id": task_id}));
             }
-            hub.events.emit(
-                user.id,
-                "task",
-                json!({"task_id": task_id, "status": "done"}),
-            );
+            hub.events.emit(user.id, "task", done_ev);
+            if let Some(tr) = goal_transition {
+                crate::goals::dispatch_goal_transition(&hub, tr);
+            }
             Ok(Json(
                 json!({"ok": true, "task_id": task_id, "status": "done"}),
             ))

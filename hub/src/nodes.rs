@@ -1040,60 +1040,73 @@ pub async fn update(
     .map(Json)
 }
 
+pub struct OrphanedTaskFailure {
+    pub owner_id: String,
+    pub requester_id: String,
+    pub task_id: String,
+    pub blocked_goal: Option<(String, String, String)>,
+}
+
 pub(crate) fn fail_orphaned_running_tasks_sync(
     conn: &Connection,
     user_id: Option<&str>,
     reason: &str,
     now: i64,
-) -> Result<Vec<(String, String, String)>> {
+) -> Result<Vec<OrphanedTaskFailure>> {
     let mut stmt = conn.prepare(
         "SELECT owner_id, requester_id, id
          FROM tasks
-         WHERE status = 'running'
+         WHERE (
+             status = 'running'
+             OR (
+                 status = 'pending'
+                 AND EXISTS (SELECT 1 FROM elevate_approvals ea WHERE ea.task_id = tasks.id)
+             )
+         )
            AND (?1 IS NULL OR owner_id = ?1)
            AND NOT EXISTS (
                SELECT 1 FROM node_jobs j
                WHERE j.task_id = tasks.id AND j.status IN ('queued', 'running')
            )",
     )?;
-    let rows = stmt
+    let rows: Vec<(String, String, String)> = stmt
         .query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::with_capacity(rows.len());
     if !rows.is_empty() {
         conn.execute_batch("SAVEPOINT fail_orphaned_tasks;")?;
         let step = (|| -> Result<()> {
-            conn.execute(
-                "UPDATE tasks
-                 SET status = 'failed',
-                     result = COALESCE(NULLIF(result, ''), ?2),
-                     revision = MIN(MAX(revision, 0), 9223372036854775806) + 1,
-                     updated_at = ?3
-                 WHERE status = 'running'
-                   AND (?1 IS NULL OR owner_id = ?1)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM node_jobs j
-                       WHERE j.task_id = tasks.id AND j.status IN ('queued', 'running')
-                   )",
-                params![user_id, reason, now],
-            )?;
-            conn.execute(
-                "UPDATE goals
-                 SET status = 'blocked',
-                     block_reason = ?2,
-                     waiting_reason = '',
-                     updated_at = ?3
-                 WHERE status IN ('active', 'waiting')
-                   AND (?1 IS NULL OR user_id = ?1)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM tasks t
-                       WHERE t.goal_id = goals.id AND t.status IN ('pending', 'running')
-                   )
-                   AND EXISTS (
-                       SELECT 1 FROM tasks t
-                       WHERE t.goal_id = goals.id AND t.status = 'failed'
-                   )",
-                params![user_id, truncate_bytes(reason, 240), now],
-            )?;
+            for (owner_id, requester_id, task_id) in rows {
+                let changed = conn.execute(
+                    "UPDATE tasks
+                     SET status = 'failed',
+                         result = COALESCE(NULLIF(result, ''), ?2),
+                         revision = MIN(MAX(revision, 0), 9223372036854775806) + 1,
+                         updated_at = ?3
+                     WHERE id = ?1
+                       AND status IN ('pending', 'running')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM node_jobs j
+                           WHERE j.task_id = tasks.id AND j.status IN ('queued', 'running')
+                       )",
+                    params![task_id, reason, now],
+                )?;
+                if changed == 0 {
+                    continue;
+                }
+                conn.execute(
+                    "UPDATE elevate_approvals SET used_at = ?2 WHERE task_id = ?1 AND used_at IS NULL",
+                    params![task_id, now],
+                )?;
+                let blocked_goal =
+                    crate::goals::on_task_interrupted_sync(conn, &task_id, reason, now)?;
+                out.push(OrphanedTaskFailure {
+                    owner_id,
+                    requester_id,
+                    task_id,
+                    blocked_goal,
+                });
+            }
             Ok(())
         })();
         match step {
@@ -1106,16 +1119,24 @@ pub(crate) fn fail_orphaned_running_tasks_sync(
             }
         }
     }
-    Ok(rows)
+    Ok(out)
 }
 
-pub(crate) fn emit_failed_tasks(hub: &Hub, failed: Vec<(String, String, String)>) {
-    for (owner_id, requester_id, task_id) in failed {
-        let payload = json!({"task_id": task_id, "status": "failed"});
-        if requester_id != owner_id {
-            hub.events.emit(requester_id, "task", payload.clone());
+pub(crate) fn emit_failed_tasks(hub: &Hub, failed: Vec<OrphanedTaskFailure>) {
+    let mut emitted_goals = std::collections::HashSet::new();
+    for item in failed {
+        let payload = json!({"task_id": item.task_id, "status": "failed"});
+        if item.requester_id != item.owner_id {
+            hub.events.emit(item.requester_id, "task", payload.clone());
         }
-        hub.events.emit(owner_id, "task", payload);
+        hub.events.emit(item.owner_id, "task", payload);
+        if let Some((g_uid, gid, reason)) = item
+            .blocked_goal
+            .filter(|(_, id, _)| emitted_goals.insert(id.clone()))
+        {
+            let ev = json!({"goal_id": gid, "status": "blocked", "reason": reason, "action": "task_interrupted"});
+            hub.events.emit(g_uid, "goal", ev);
+        }
     }
 }
 
@@ -1123,7 +1144,7 @@ pub(crate) fn reap_expired_leases_sync(
     conn: &Connection,
     scope: Option<(&str, Option<&str>)>,
     now: i64,
-) -> Result<Vec<(String, String, String)>> {
+) -> Result<Vec<OrphanedTaskFailure>> {
     match scope {
         Some((uid, Some(nid))) => {
             conn.execute(
@@ -2289,26 +2310,31 @@ pub async fn submit_result(
         let mut goal_im_override: Option<(String, String)> = None;
         if let Some(ref tr) = goal_transition {
             match tr {
-                crate::goals::GoalTaskTransition::WakeActive { goal_id, .. } => {
+                crate::goals::GoalTaskTransition::WakeActive {
+                    user_id: goal_uid,
+                    goal_id,
+                    ..
+                } => {
                     suppress_im = true;
                     hub.events.emit(
-                        user_id.clone(),
+                        goal_uid.clone(),
                         "goal",
                         json!({"goal_id": goal_id, "status": "active", "action": "wakeup"}),
                     );
                     crate::goals::spawn_goal_driver_from_task(
                         hub.clone(),
-                        user_id.clone(),
+                        goal_uid.clone(),
                         goal_id.clone(),
                     );
                 }
                 crate::goals::GoalTaskTransition::Blocked {
+                    user_id: goal_uid,
                     goal_id,
                     goal_title,
                     block_reason,
                 } => {
                     hub.events.emit(
-                        user_id.clone(),
+                        goal_uid.clone(),
                         "goal",
                         json!({"goal_id": goal_id, "status": "blocked", "reason": block_reason}),
                     );
@@ -2398,10 +2424,10 @@ pub async fn submit_result(
 pub async fn cancel_task(hub: &Hub, user: &User, task_id: &str) -> Result<Json<Value>> {
     let uid = user.id.clone();
     let tid = task_id.to_owned();
-    let (owner_id, requester_id, released_node_id, blocked_goal_id) = hub
+    let (owner_id, requester_id, released_node_id, blocked_goal) = hub
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = now_unix();
             let parties: Option<(String, String)> = tx
                 .query_row(
@@ -2431,23 +2457,27 @@ pub async fn cancel_task(hub: &Hub, user: &User, task_id: &str) -> Result<Json<V
                  WHERE task_id=?1 AND status IN ('queued','running')",
                 params![tid, now],
             )?;
-            let blocked_goal_id = crate::goals::block_goal_for_task_in_tx(
+            tx.execute(
+                "UPDATE elevate_approvals SET used_at=?2 WHERE task_id=?1 AND used_at IS NULL",
+                params![tid, now],
+            )?;
+            let blocked_goal = crate::goals::block_goal_for_task_in_tx(
                 &tx,
-                &owner_id,
+                &uid,
                 &tid,
                 "当前执行工单已手动取消",
                 now,
             )?;
             tx.commit()?;
-            Ok((owner_id, requester_id, released_node_id, blocked_goal_id))
+            Ok((owner_id, requester_id, released_node_id, blocked_goal))
         })
         .await?;
     if let Some(nid) = released_node_id {
         hub.node_waiters.notify(&owner_id, &nid);
     }
-    if let Some(gid) = blocked_goal_id {
+    if let Some((goal_uid, gid)) = blocked_goal {
         hub.events.emit(
-            &owner_id,
+            goal_uid,
             "goal",
             json!({"goal_id": gid, "status": "blocked", "action": "task_canceled"}),
         );
