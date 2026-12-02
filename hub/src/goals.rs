@@ -896,7 +896,8 @@ pub fn mark_goal_waiting_for_task_in_tx(
     let row: Option<(String, String, String, String, i64, i64)> = tx
         .query_row(
             "SELECT g.id, t.title, g.user_id, g.status, g.max_work_orders, g.work_orders_used
-             FROM tasks t JOIN goals g ON g.id = t.goal_id WHERE t.id = ?1 AND t.owner_id = ?2",
+             FROM tasks t JOIN goals g ON g.id = t.goal_id
+             WHERE t.id = ?1 AND t.owner_id = ?2 AND t.requester_id = ?2 AND g.user_id = ?2",
             params![task_id, user_id],
             |r| {
                 Ok((
@@ -1255,16 +1256,19 @@ pub fn on_task_finished_in_tx(
     )
 }
 
-/// Returns `Some((goal_status, needs_manual_convergence))` when `task_id` is bound to a Goal.
+/// Returns `Some((goal_status, needs_manual_convergence))` when `task_id` is bound to caller's Goal.
 pub fn goal_delivery_state_sync(
     conn: &Connection,
+    owner_id: &str,
     task_id: &str,
 ) -> Result<Option<(String, bool)>> {
-    let Some((gid, st)): Option<(String, String)> = conn
+    let Some((gid, st, wait_reason)): Option<(String, String, String)> = conn
         .query_row(
-            "SELECT g.id, g.status FROM tasks t JOIN goals g ON g.id = t.goal_id WHERE t.id = ?1",
-            [task_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            "SELECT g.id, g.status, g.waiting_reason
+             FROM tasks t JOIN goals g ON g.id = t.goal_id
+             WHERE t.id = ?1 AND t.owner_id = ?2 AND t.requester_id = ?2 AND g.user_id = ?2",
+            params![task_id, owner_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
     else {
@@ -1273,7 +1277,11 @@ pub fn goal_delivery_state_sync(
     if matches!(st.as_str(), "done" | "canceled") {
         return Ok(Some((st, false)));
     }
-    if st == "blocked" {
+    if st == "blocked"
+        || (st == "waiting"
+            && wait_reason.starts_with("等待节点")
+            && !has_in_flight_tasks_sync(conn, &gid, Some(task_id))?)
+    {
         return Ok(Some((st, true)));
     }
     let has_ok: bool = conn.query_row(
@@ -1299,7 +1307,7 @@ pub(crate) fn finish_goal_task_in_tx(
     let Some((goal_id, goal_uid)) = tx
         .query_row(
             "SELECT g.id, g.user_id FROM tasks t JOIN goals g ON g.id = t.goal_id
-             WHERE t.id = ?1 AND (t.owner_id = ?2 OR t.requester_id = ?2)",
+             WHERE t.id = ?1 AND t.owner_id = ?2 AND t.requester_id = ?2 AND g.user_id = ?2",
             params![task_id, user_id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
@@ -1311,12 +1319,12 @@ pub(crate) fn finish_goal_task_in_tx(
 
     if manual_deliver {
         tx.execute(
-            "UPDATE node_jobs SET status='failed', lease_hash=NULL, lease_until=NULL, stage='lease_expired', updated_at=?2 WHERE task_id IN (SELECT id FROM tasks WHERE goal_id=?1 AND id!=?3) AND status='running' AND (lease_until IS NULL OR lease_until<=?2)",
-            params![goal_id, now, task_id],
+            "UPDATE node_jobs SET status='failed', lease_hash=NULL, lease_until=NULL, stage='lease_expired', updated_at=?2 WHERE task_id IN (SELECT id FROM tasks WHERE goal_id=?1 AND owner_id=?4 AND id!=?3) AND status='running' AND (lease_until IS NULL OR lease_until<=?2)",
+            params![goal_id, now, task_id, user_id],
         )?;
         tx.execute(
-            "UPDATE tasks SET status='failed', result=COALESCE(NULLIF(result,''),'节点执行中断或租约已过期'), revision=MIN(MAX(revision,0),9223372036854775806)+1, updated_at=?2 WHERE goal_id=?1 AND id!=?3 AND status='running' AND EXISTS (SELECT 1 FROM node_jobs j WHERE j.task_id=tasks.id AND j.stage='lease_expired')",
-            params![goal_id, now, task_id],
+            "UPDATE tasks SET status='failed', result=COALESCE(NULLIF(result,''),'节点执行中断或租约已过期'), revision=MIN(MAX(revision,0),9223372036854775806)+1, updated_at=?2 WHERE goal_id=?1 AND owner_id=?4 AND id!=?3 AND status='running' AND NOT EXISTS (SELECT 1 FROM node_jobs j WHERE j.task_id=tasks.id AND (j.status='queued' OR (j.status='running' AND j.lease_until>?2)))",
+            params![goal_id, now, task_id, user_id],
         )?;
     }
 
@@ -1617,7 +1625,8 @@ fn abort_goal_task_sync(
         .query_row(
             "SELECT g.id, g.user_id, g.title, g.status, t.title
              FROM tasks t JOIN goals g ON g.id = t.goal_id
-             WHERE t.id = ?1 AND (?2 IS NULL OR t.owner_id = ?2 OR t.requester_id = ?2)",
+             WHERE t.id = ?1 AND t.owner_id = g.user_id AND t.requester_id = g.user_id
+               AND (?2 IS NULL OR g.user_id = ?2)",
             params![task_id, caller_user_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )

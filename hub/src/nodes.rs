@@ -438,7 +438,7 @@ pub fn extract_node_repos(capabilities: &str) -> Vec<&str> {
         .collect()
 }
 
-pub(crate) fn instruction_mentions_repo(hint_lower: &str, repo: &str) -> bool {
+fn instruction_mentions_repo(hint_lower: &str, repo: &str) -> bool {
     let needle = repo.to_ascii_lowercase();
     if needle.len() < 3 {
         return false;
@@ -1837,6 +1837,10 @@ pub async fn submit_result(
 
     // Pre-validate job revision, idempotent replay, and active lease BEFORE writing any evidence
     // attachments to disk/DB, preventing duplicate files on replay or orphaned files on 409.
+    enum PreSubmit {
+        Proceed(String),
+        Replay(String),
+    }
     let requester_id: String = {
         let tid = task_id.clone();
         let uid = user_id.clone();
@@ -1849,6 +1853,7 @@ pub async fn submit_result(
             .read(move |conn| {
                 struct PreCheckRow {
                     requester_id: String,
+                    task_status: String,
                     status: String,
                     lease_hash: Option<String>,
                     lease_until: Option<i64>,
@@ -1856,7 +1861,7 @@ pub async fn submit_result(
                 }
                 let row: Option<PreCheckRow> = conn
                     .query_row(
-                        "SELECT t.requester_id, j.status, j.lease_hash, j.lease_until, j.submission_hash
+                        "SELECT t.requester_id, t.status, j.status, j.lease_hash, j.lease_until, j.submission_hash
                          FROM tasks t
                          LEFT JOIN node_jobs j
                            ON j.task_id = t.id AND j.user_id = ?2 AND j.node_id = ?3 AND j.task_revision = ?4
@@ -1865,16 +1870,18 @@ pub async fn submit_result(
                         |r| {
                             Ok(PreCheckRow {
                                 requester_id: r.get(0)?,
-                                status: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                                lease_hash: r.get(2)?,
-                                lease_until: r.get(3)?,
-                                submission_hash: r.get(4)?,
+                                task_status: r.get(1)?,
+                                status: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                                lease_hash: r.get(3)?,
+                                lease_until: r.get(4)?,
+                                submission_hash: r.get(5)?,
                             })
                         },
                     )
                     .optional()?;
                 let Some(PreCheckRow {
                     requester_id: req_id,
+                    task_status,
                     status: cur_status,
                     lease_hash: stored_lease,
                     lease_until,
@@ -1890,7 +1897,7 @@ pub async fn submit_result(
                     ));
                 }
                 if stored_sub.as_deref() == Some(sub_hash.as_str()) {
-                    return Ok(None);
+                    return Ok(PreSubmit::Replay(task_status));
                 }
                 let now = now_unix();
                 if cur_status != "running"
@@ -1902,16 +1909,16 @@ pub async fn submit_result(
                         "node lease expired or superseded",
                     ));
                 }
-                Ok(Some(req_id))
+                Ok(PreSubmit::Proceed(req_id))
             })
             .await?;
         match pre {
-            None => {
+            PreSubmit::Replay(eff_status) => {
                 return Ok(Json(
-                    json!({"ok": true, "task_id": task_id, "status": final_status}),
+                    json!({"ok": true, "task_id": task_id, "status": eff_status}),
                 ));
             }
-            Some(req_id) => req_id,
+            PreSubmit::Proceed(req_id) => req_id,
         }
     };
 

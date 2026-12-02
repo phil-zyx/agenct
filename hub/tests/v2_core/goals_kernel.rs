@@ -2475,5 +2475,54 @@ async fn manual_deliver_recovers_abnormal_terminal_states_and_replays_idempotent
     assert_eq!(conv_view["status"], "done");
     assert_eq!(conv_view["result"], "P99 已回落至 42ms");
 
+    // Cross-user task anomalously carrying requester's `goal_id` MUST NEVER inject executor's receipts/notes into requester's Goal!
+    let iso_goal = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "跨人任务隔离护栏".into(),
+            objective: "他人执行的跨人任务不得污染发起人自主目标账本".into(),
+            auto_start: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let iso_gid = iso_goal.id.clone();
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO tasks(id, requester_id, owner_id, goal_id, title, instruction, status, revision, created_at, updated_at)
+                 VALUES ('tsk_cross_goal_spoof', 'u-alice', 'u-bob', ?1, '跨人伪造目标关联', 'noop', 'pending', 0, 6000, 6000)",
+                [&iso_gid],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (st_cg, _) = req_json(
+        &router,
+        "POST",
+        "/api/tasks/tsk_cross_goal_spoof/action",
+        Some(&bob_c),
+        Some(&bob_csrf),
+        Some(json!({"action": "deliver", "result": "bob-private-goal-fact-attempt"})),
+    )
+    .await;
+    assert_eq!(st_cg, StatusCode::OK);
+    let (_, alice_goals_iso) =
+        req_json(&router, "GET", "/api/goals", Some(&alice_c), None, None).await;
+    let iso_after = alice_goals_iso
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == iso_goal.id)
+        .unwrap();
+    assert_eq!(iso_after["status"], "waiting");
+    assert!(
+        iso_after["facts"].as_array().unwrap().is_empty(),
+        "cross-user task delivery must never write facts into requester's Goal"
+    );
+
     server.abort();
 }

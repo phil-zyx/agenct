@@ -71,9 +71,7 @@ pub async fn bootstrap(State(hub): State<Hub>, AuthUser(user): AuthUser) -> Resu
                         t.result, t.blocked_reason, t.revision, t.updated_at,
                         j.node_id, j.status, j.stage, j.log_tail, j.role, j.agent, j.model, j.sandbox,
                         ou.display_name, t.goal_id,
-                        t.project_id, t.target_branch, t.receipt_json,
-                        EXISTS(SELECT 1 FROM goals g WHERE g.id = t.goal_id AND g.user_id = ?1),
-                        EXISTS(SELECT 1 FROM projects p WHERE p.id = t.project_id AND (p.owner_id = ?1 OR p.scope = 'group'))
+                        t.project_id, t.target_branch, t.receipt_json
                  FROM tasks t
                  LEFT JOIN node_jobs j ON j.task_id = t.id
                  LEFT JOIN users ou ON ou.id = t.owner_id
@@ -89,7 +87,6 @@ pub async fn bootstrap(State(hub): State<Hub>, AuthUser(user): AuthUser) -> Resu
                         && raw_status == "done"
                         && crate::collab::has_peer_delivery_sync(conn, &owner_id, &uid, &tid, &title)
                             .unwrap_or(false);
-                    let (goal_vis, proj_vis) = (r.get::<_, i64>(24)? != 0, r.get::<_, i64>(25)? != 0);
                     let visible_status = if !is_owner && raw_status == "done" && !peer_delivered {
                         "pending".to_owned()
                     } else {
@@ -123,9 +120,9 @@ pub async fn bootstrap(State(hub): State<Hub>, AuthUser(user): AuthUser) -> Resu
                         "model": if is_owner { r.get::<_, Option<String>>(17)? } else { None },
                         "sandbox": if is_owner { r.get::<_, Option<String>>(18)? } else { None },
                         "owner_name": r.get::<_, Option<String>>(19)?,
-                        "goal_id": if is_owner || goal_vis { r.get::<_, Option<String>>(20)? } else { None },
-                        "project_id": if is_owner || proj_vis { r.get::<_, Option<String>>(21)? } else { None },
-                        "target_branch": if is_owner || proj_vis { r.get::<_, String>(22)? } else { String::new() },
+                        "goal_id": if is_owner { r.get::<_, Option<String>>(20)? } else { None },
+                        "project_id": if is_owner { r.get::<_, Option<String>>(21)? } else { None },
+                        "target_branch": if is_owner { r.get::<_, String>(22)? } else { String::new() },
                         "receipt": receipt_val,
                     }))
                 })?

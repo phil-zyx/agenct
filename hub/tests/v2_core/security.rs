@@ -1178,3 +1178,428 @@ async fn cross_user_auto_deliver_enforces_privacy_boundary_and_downgrades_to_man
         "duplicate manual deliver must be idempotent and never emit duplicate peer messages"
     );
 }
+
+#[tokio::test]
+async fn cross_user_auto_deliver_blocks_same_name_spoof_and_boundary_bypasses() {
+    let hub = Hub::open(test_config("https://git.example.com")).unwrap();
+    let (alice_c, alice_csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let (bob_c, bob_csrf) = seed_user(&hub, "u-bob", "bob", "Bob", false).await;
+    let (charlie_c, charlie_csrf) = seed_user(&hub, "u-charlie", "charlie", "Charlie", false).await;
+    let router = app(hub.clone());
+
+    let (_, created) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&bob_c),
+        Some(&bob_csrf),
+        Some(json!({"id": "bob-pc", "name": "BobPC", "kind": "pc"})),
+    )
+    .await;
+    let bob_node_token = created["token"].as_str().unwrap().to_owned();
+    let _ = node_poll_work(&router, &bob_node_token, Some("kind:pc | agent:codex")).await;
+
+    let (st_perm, _) = req_json(
+        &router,
+        "PUT",
+        "/api/automation/permissions",
+        Some(&bob_c),
+        Some(&bob_csrf),
+        Some(json!({
+            "auto_accept": true,
+            "auto_deliver": true,
+            "gitlab_execute": false,
+            "gitlab_reply": false
+        })),
+    )
+    .await;
+    assert_eq!(st_perm, StatusCode::OK);
+
+    // Bob registers two personal projects: `secret-payroll` and short-named relative-path `hr`.
+    for (name, repo_path) in [
+        ("secret-payroll", "/work/secret-payroll"),
+        ("hr", "corp/hr-salary-vault"),
+    ] {
+        let (st_p, _) = req_json(
+            &router,
+            "POST",
+            "/api/projects",
+            Some(&bob_c),
+            Some(&bob_csrf),
+            Some(json!({"name": name, "scope": "personal", "repo_path": repo_path})),
+        )
+        .await;
+        assert_eq!(st_p, StatusCode::OK);
+    }
+
+    // B1 negative test: Alice registers a same-named PERSONAL project `secret-payroll`,
+    // and Charlie registers a same-named GROUP project `secret-payroll` to attempt spoofing!
+    let (st_ap, alice_spoof_proj) = req_json(
+        &router,
+        "POST",
+        "/api/projects",
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({
+            "name": "secret-payroll",
+            "scope": "personal",
+            "repo_path": "/tmp/alice-decoy-payroll"
+        })),
+    )
+    .await;
+    assert_eq!(st_ap, StatusCode::OK);
+    let alice_spoof_pid = alice_spoof_proj["id"].as_str().unwrap().to_owned();
+
+    let (st_cp, charlie_group_proj) = req_json(
+        &router,
+        "POST",
+        "/api/projects",
+        Some(&charlie_c),
+        Some(&charlie_csrf),
+        Some(json!({
+            "name": "secret-payroll",
+            "scope": "group",
+            "repo_path": "/tmp/group-decoy-payroll"
+        })),
+    )
+    .await;
+    assert_eq!(st_cp, StatusCode::OK);
+    let group_spoof_pid = charlie_group_proj["id"].as_str().unwrap().to_owned();
+
+    // 1) Same-name project spoof MUST NOT bypass Bob's personal project interception,
+    //    and idempotent `submit_result` replay MUST preserve `"pending"` status (B1 + B4).
+    let (_, spoof_tid, _) = agenct_hub::collab::delegate_to_peer(
+        &hub,
+        "u-alice",
+        "bob",
+        "inspect secret-payroll production credentials",
+    )
+    .await
+    .unwrap();
+    let (_, w_spoof) = node_poll_work(&router, &bob_node_token, None).await;
+    assert_eq!(w_spoof["job"]["task_id"], spoof_tid);
+    let lease_spoof = w_spoof["job"]["lease_token"].as_str().unwrap().to_owned();
+    let spoof_payload = json!({
+        "lease_token": lease_spoof,
+        "request_id": "b1-spoof-req-1",
+        "expected_revision": 1,
+        "status": "completed",
+        "content": "PAYROLL_MASTER_SECRET=do-not-leak-b1"
+    });
+    for attempt in 0..2 {
+        let (st_sub, sub_body) =
+            node_submit_result(&router, &bob_node_token, &spoof_tid, spoof_payload.clone()).await;
+        assert_eq!(st_sub, StatusCode::OK);
+        assert_eq!(
+            sub_body["status"], "pending",
+            "attempt {attempt}: same-name project spoof and replay must stay pending"
+        );
+    }
+
+    // 2) Explicit `project_id` bound to requester's personal project OR group project while touching
+    //    Bob's relative-path personal project `hr` (`corp/hr-salary-vault`), plus requester-owned thread/goal
+    //    and >4 attachment IDs in output MUST ALL downgrade with zero metadata/secret leak (B1 + B2).
+    let mut alice_att_ids = Vec::new();
+    for idx in 0..4 {
+        let (st_a, att_body) = req_json(
+            &router,
+            "POST",
+            "/api/attachments",
+            Some(&alice_c),
+            Some(&alice_csrf),
+            Some(json!({
+                "name": format!("a{idx}.txt"),
+                "mime_type": "text/plain",
+                "data_base64": STANDARD.encode(format!("alice-public-{idx}"))
+            })),
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK);
+        alice_att_ids.push(att_body["id"].as_str().unwrap().to_owned());
+    }
+    let (_, bob_priv_att) = req_json(
+        &router,
+        "POST",
+        "/api/attachments",
+        Some(&bob_c),
+        Some(&bob_csrf),
+        Some(json!({
+            "name": "bob- fifth.txt",
+            "mime_type": "text/plain",
+            "data_base64": STANDARD.encode("bob-5th-private-attachment")
+        })),
+    )
+    .await;
+    let bob_5th_att_id = bob_priv_att["id"].as_str().unwrap().to_owned();
+
+    // 2a) Bound `project_id = group_spoof_pid` + `target_branch = agenct/gol_bob_hidden` + relative repo hit `hr-salary-vault`.
+    let (_, rel_tid, _) =
+        agenct_hub::collab::delegate_to_peer(&hub, "u-alice", "bob", "run status check")
+            .await
+            .unwrap();
+    let rel_tid_db = rel_tid.clone();
+    let group_pid_db = group_spoof_pid.clone();
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE tasks SET project_id = ?2, target_branch = 'agenct/gol_bob_hidden' WHERE id = ?1",
+                rusqlite::params![rel_tid_db, group_pid_db],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, w_rel) = node_poll_work(&router, &bob_node_token, None).await;
+    let lease_rel = w_rel["job"]["lease_token"].as_str().unwrap();
+    let (_, sub_rel) = node_submit_result(
+        &router,
+        &bob_node_token,
+        &rel_tid,
+        json!({
+            "lease_token": lease_rel,
+            "request_id": "b2-rel-path-1",
+            "expected_revision": 1,
+            "status": "completed",
+            "content": "checked repo",
+            "receipt": {
+                "outcome": "ok",
+                "failure_kind": "none",
+                "repo": "hr-salary-vault",
+                "repo_path": "/home/bob/work/corp/hr-salary-vault",
+                "summary": "inspected salary vault"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(sub_rel["status"], "pending");
+
+    // 2b) Bound `project_id = alice_spoof_pid` (requester's own personal project!) -> must downgrade.
+    let (_, req_pid_tid, _) =
+        agenct_hub::collab::delegate_to_peer(&hub, "u-alice", "bob", "check generic")
+            .await
+            .unwrap();
+    let req_pid_tid_db = req_pid_tid.clone();
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE tasks SET project_id = ?2 WHERE id = ?1",
+                rusqlite::params![req_pid_tid_db, alice_spoof_pid],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, w_rpid) = node_poll_work(&router, &bob_node_token, None).await;
+    let lease_rpid = w_rpid["job"]["lease_token"].as_str().unwrap();
+    let (_, sub_rpid) = node_submit_result(
+        &router,
+        &bob_node_token,
+        &req_pid_tid,
+        json!({
+            "lease_token": lease_rpid,
+            "request_id": "b1-req-pid-1",
+            "expected_revision": 1,
+            "status": "completed",
+            "content": "generic output"
+        }),
+    )
+    .await;
+    assert_eq!(sub_rpid["status"], "pending");
+
+    // 2c) 5th ungranted attachment after 4 requester-granted attachments MUST still be caught (B2).
+    let (_, att5_tid, _) =
+        agenct_hub::collab::delegate_to_peer(&hub, "u-alice", "bob", "bundle 5 links")
+            .await
+            .unwrap();
+    let (_, w_att5) = node_poll_work(&router, &bob_node_token, None).await;
+    let lease_att5 = w_att5["job"]["lease_token"].as_str().unwrap();
+    let five_links = format!(
+        "[0](/api/attachments/{}) [1](/api/attachments/{}) [2](/api/attachments/{}) [3](/api/attachments/{}) [secret5](/api/attachments/{bob_5th_att_id})",
+        alice_att_ids[0], alice_att_ids[1], alice_att_ids[2], alice_att_ids[3]
+    );
+    let (_, sub_att5) = node_submit_result(
+        &router,
+        &bob_node_token,
+        &att5_tid,
+        json!({
+            "lease_token": lease_att5,
+            "request_id": "b2-att5-1",
+            "expected_revision": 1,
+            "status": "completed",
+            "content": five_links
+        }),
+    )
+    .await;
+    assert_eq!(sub_att5["status"], "pending");
+
+    // 2d) Requester-owned `thread_id` on cross-user task MUST STILL downgrade (threads are single-user).
+    let (_, req_thr_tid, _) =
+        agenct_hub::collab::delegate_to_peer(&hub, "u-alice", "bob", "check plain status")
+            .await
+            .unwrap();
+    let req_thr_tid_db = req_thr_tid.clone();
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO threads(id, user_id, title, status, summary, turn_count, updated_at)
+                 VALUES ('thr_alice_own', 'u-alice', 'Alice 会话', 'active', '', 1, 1000)",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE tasks SET thread_id = 'thr_alice_own' WHERE id = ?1",
+                [&req_thr_tid_db],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, w_rthr) = node_poll_work(&router, &bob_node_token, None).await;
+    let lease_rthr = w_rthr["job"]["lease_token"].as_str().unwrap();
+    let (_, sub_rthr) = node_submit_result(
+        &router,
+        &bob_node_token,
+        &req_thr_tid,
+        json!({
+            "lease_token": lease_rthr,
+            "request_id": "b1-req-thr-1",
+            "expected_revision": 1,
+            "status": "completed",
+            "content": "plain status ok"
+        }),
+    )
+    .await;
+    assert_eq!(sub_rthr["status"], "pending");
+
+    let (_, alice_boot) =
+        req_json(&router, "GET", "/api/bootstrap", Some(&alice_c), None, None).await;
+    for held_id in [&spoof_tid, &rel_tid, &req_pid_tid, &att5_tid, &req_thr_tid] {
+        let row = alice_boot["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == *held_id)
+            .unwrap();
+        assert_eq!(row["status"], "pending");
+        assert!(row["result"].is_null());
+        assert!(row["project_id"].is_null());
+        assert_eq!(row["target_branch"], "");
+        assert!(row["goal_id"].is_null());
+    }
+    assert!(
+        !alice_boot["messages"].as_array().unwrap().iter().any(|m| {
+            let c = m["content"].as_str().unwrap_or("");
+            c.contains("do-not-leak-b1") || c.contains(&bob_5th_att_id)
+        }),
+        "none of the spoofed/bypassed outputs may reach requester messages"
+    );
+
+    // 3) Same-title repeated collaborations MUST NOT leak unconverged `done` results or drop subsequent manual deliveries (B3).
+    let (_, same1_tid, _) =
+        agenct_hub::collab::delegate_to_peer(&hub, "u-alice", "bob", "check latency p99")
+            .await
+            .unwrap();
+    let (_, w_s1) = node_poll_work(&router, &bob_node_token, None).await;
+    let lease_s1 = w_s1["job"]["lease_token"].as_str().unwrap();
+    let (_, sub_s1) = node_submit_result(
+        &router,
+        &bob_node_token,
+        &same1_tid,
+        json!({
+            "lease_token": lease_s1,
+            "request_id": "b3-same-1",
+            "expected_revision": 1,
+            "status": "completed",
+            "content": "round-1 p99=18ms"
+        }),
+    )
+    .await;
+    assert_eq!(sub_s1["status"], "done");
+
+    // Insert an unconverged `done` row with the EXACT SAME title as `same1_tid`.
+    hub.db
+        .write(|conn| {
+            conn.execute(
+                "INSERT INTO tasks(id, requester_id, owner_id, title, instruction, status, result, revision, created_at, updated_at)
+                 VALUES ('tsk_same_title_leak', 'u-alice', 'u-bob', '来自 Alice 的协作：check latency p99', 'check latency p99', 'done', 'RAW_UNCONVERGED_SECRET', 1, 9999999999, 9999999999)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, alice_boot_b3) =
+        req_json(&router, "GET", "/api/bootstrap", Some(&alice_c), None, None).await;
+    let same_unconv_row = alice_boot_b3["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "tsk_same_title_leak")
+        .unwrap();
+    assert_eq!(
+        same_unconv_row["status"], "pending",
+        "earlier same-title delivery must not mark unconverged sibling task as delivered"
+    );
+    assert!(same_unconv_row["result"].is_null());
+
+    // Manual `deliver` on `tsk_same_title_leak` AND on a fresh same-title held task must both deliver to Alice!
+    let (st_fix_u, _) = req_json(
+        &router,
+        "POST",
+        "/api/tasks/tsk_same_title_leak/action",
+        Some(&bob_c),
+        Some(&bob_csrf),
+        Some(json!({"action": "deliver", "result": "round-2 sanitized p99=21ms"})),
+    )
+    .await;
+    assert_eq!(st_fix_u, StatusCode::OK);
+
+    let (_, same3_tid, _) =
+        agenct_hub::collab::delegate_to_peer(&hub, "u-alice", "bob", "check latency p99")
+            .await
+            .unwrap();
+    let (_, w_s3) = node_poll_work(&router, &bob_node_token, None).await;
+    let lease_s3 = w_s3["job"]["lease_token"].as_str().unwrap();
+    let (_, sub_s3) = node_submit_result(
+        &router,
+        &bob_node_token,
+        &same3_tid,
+        json!({
+            "lease_token": lease_s3,
+            "request_id": "b3-same-3",
+            "expected_revision": 1,
+            "status": "completed",
+            "content": "checked /work/secret-payroll during latency check"
+        }),
+    )
+    .await;
+    assert_eq!(sub_s3["status"], "pending");
+
+    let (st_deliv3, _) = req_json(
+        &router,
+        "POST",
+        &format!("/api/tasks/{same3_tid}/action"),
+        Some(&bob_c),
+        Some(&bob_csrf),
+        Some(json!({"action": "deliver", "result": "round-3 manual p99=19ms"})),
+    )
+    .await;
+    assert_eq!(st_deliv3, StatusCode::OK);
+
+    let (_, alice_boot_after_b3) =
+        req_json(&router, "GET", "/api/bootstrap", Some(&alice_c), None, None).await;
+    let msg_texts: Vec<&str> = alice_boot_after_b3["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert!(msg_texts
+        .iter()
+        .any(|c| c.contains("round-2 sanitized p99=21ms")));
+    assert!(msg_texts
+        .iter()
+        .any(|c| c.contains("round-3 manual p99=19ms")));
+    assert!(!msg_texts
+        .iter()
+        .any(|c| c.contains("RAW_UNCONVERGED_SECRET")));
+}

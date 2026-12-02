@@ -601,6 +601,103 @@ pub(crate) enum AutoDeliverDecision {
     Downgraded { reason: String },
 }
 
+fn extract_all_attachment_ids(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut ids = Vec::new();
+    let mut i = 0;
+    while i + 36 <= bytes.len() {
+        if &bytes[i..i + 4] == b"att_" {
+            if let Some(cand) = text.get(i..i + 36) {
+                if attachments::valid_attachment_id(cand) && !ids.iter().any(|x| x == cand) {
+                    ids.push(cand.to_owned());
+                    i += 36;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    ids
+}
+
+fn mentions_boundary_token(hay_lower: &str, raw_token: &str, min_ascii_len: usize) -> bool {
+    let needle = raw_token.trim().to_lowercase();
+    if needle.is_empty() || (needle.is_ascii() && needle.len() < min_ascii_len) {
+        return false;
+    }
+    if !needle.is_ascii() {
+        return hay_lower.contains(&needle);
+    }
+    let hay = hay_lower.as_bytes();
+    let pat = needle.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = hay_lower[start..].find(&needle) {
+        let abs = start + pos;
+        let end = abs + pat.len();
+        let left_ok = abs == 0 || !hay[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end == hay.len() || !hay[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn path_matches_repo(candidate: &str, norm_proj_path: &str) -> bool {
+    let cand = candidate.trim().replace('\\', "/");
+    let c = cand.trim_end_matches('/');
+    let proj = norm_proj_path.trim().replace('\\', "/");
+    let p = proj.trim_end_matches('/');
+    if c.is_empty() || p.is_empty() {
+        return false;
+    }
+    if c == p || c.strip_prefix(p).is_some_and(|rest| rest.starts_with('/')) {
+        return true;
+    }
+    if !p.starts_with('/') {
+        let slash_p = format!("/{p}");
+        if c.ends_with(&slash_p) || c.contains(&format!("{slash_p}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn personal_project_touched(
+    p_name: &str,
+    p_path: &str,
+    text_lower: &str,
+    receipt: Option<&crate::receipt::TaskReceipt>,
+) -> bool {
+    let name_trim = p_name.trim();
+    let norm_path = p_path.trim().trim_end_matches(['/', '\\']);
+    let path_base = norm_path.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let valid_base = !path_base.is_empty() && path_base != "." && path_base != "..";
+    let has_sep = norm_path.contains('/') || norm_path.contains('\\');
+    if let Some(rec) = receipt {
+        let repo_hit = !rec.repo.is_empty()
+            && (rec.repo.eq_ignore_ascii_case(name_trim)
+                || (valid_base && rec.repo.eq_ignore_ascii_case(path_base)));
+        let path_hit = path_matches_repo(&rec.repo_path, norm_path);
+        let file_hit = rec.files_changed.iter().any(|f| {
+            path_matches_repo(f, norm_path)
+                || (!name_trim.is_empty() && path_matches_repo(f, name_trim))
+        });
+        let sum_lower = rec.summary.to_lowercase();
+        let sum_hit = mentions_boundary_token(&sum_lower, name_trim, 2)
+            || (has_sep && mentions_boundary_token(&sum_lower, norm_path, 2));
+        if repo_hit || path_hit || file_hit || sum_hit {
+            return true;
+        }
+    }
+    mentions_boundary_token(text_lower, name_trim, 2)
+        || (valid_base
+            && !path_base.eq_ignore_ascii_case(name_trim)
+            && mentions_boundary_token(text_lower, path_base, 3))
+        || (has_sep && mentions_boundary_token(text_lower, norm_path, 2))
+}
+
 /// Evaluates ownership, visibility, and recipient boundaries BEFORE cross-person `auto_deliver`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_auto_deliver_in_tx(
@@ -653,52 +750,35 @@ pub(crate) fn evaluate_auto_deliver_in_tx(
     if !on_cb.trim().is_empty() {
         return downgrade("任务挂载内部自动跟进回调，需人工确认后再对外交付");
     }
-    if let Some(tid) = thr_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let thr_owner: Option<String> = tx
-            .query_row("SELECT user_id FROM threads WHERE id=?1", [tid], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if thr_owner.as_deref() != Some(requester_id) {
-            return downgrade("任务绑定执行方私有话题会话，禁止自动外发");
-        }
+    if thr_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return downgrade("任务绑定执行方私有话题会话，禁止自动外发");
     }
-    if let Some(g) = gid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let g_owner: Option<String> = tx
-            .query_row("SELECT user_id FROM goals WHERE id=?1", [g], |r| r.get(0))
-            .optional()?;
-        if g_owner.as_deref() != Some(requester_id) {
-            return downgrade("任务关联执行方内部自主目标，禁止自动外发");
-        }
+    if gid.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return downgrade("任务关联执行方内部自主目标，禁止自动外发");
     }
     if let Some(p) = pid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if crate::projects::get_project_sync(tx, requester_id, p)?.is_none() {
-            return downgrade("任务关联发起人不可见的私有项目，禁止自动外发");
-        }
-    } else {
-        let hint_lower = format!("{title} {instr}").to_ascii_lowercase();
-        let mut stmt = tx.prepare(
-            "SELECT name, repo_path FROM projects WHERE owner_id=?1 AND scope='personal'",
-        )?;
-        let personal: Vec<(String, String)> = stmt
-            .query_map([owner_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        for (p_name, p_path) in personal {
-            let rec_hit = receipt.is_some_and(|rec| {
-                (!rec.repo.is_empty() && rec.repo.eq_ignore_ascii_case(&p_name))
-                    || (!rec.repo_path.is_empty() && rec.repo_path == p_path)
-            });
-            if (rec_hit || nodes::instruction_mentions_repo(&hint_lower, &p_name))
-                && crate::projects::resolve_project_sync(tx, requester_id, &p_name)?.is_none()
-            {
-                return downgrade(&format!(
-                    "任务涉及发起人不可见的私有项目「{p_name}」，需人工确认后交付"
-                ));
-            }
+        let Some(bound_proj) = crate::projects::get_project_sync(tx, owner_id, p)? else {
+            return downgrade("任务关联非群体共享的私有项目，禁止自动外发");
+        };
+        if bound_proj.scope != "group" {
+            return downgrade("任务关联执行方私有项目，禁止自动外发");
         }
     }
-    for att_id in attachments::extract_attachment_ids(raw_content) {
+    let text_lower = format!("{title}\n{instr}\n{raw_content}").to_lowercase();
+    let mut stmt =
+        tx.prepare("SELECT name, repo_path FROM projects WHERE owner_id=?1 AND scope='personal'")?;
+    let personal: Vec<(String, String)> = stmt
+        .query_map([owner_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for (p_name, p_path) in personal {
+        if personal_project_touched(&p_name, &p_path, &text_lower, receipt) {
+            return downgrade(&format!(
+                "任务涉及执行方私有项目「{p_name}」，需人工确认后交付"
+            ));
+        }
+    }
+    for att_id in extract_all_attachment_ids(raw_content) {
         let granted: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM attachment_grants WHERE attachment_id=?1 AND user_id=?2)",
             params![att_id, requester_id],
@@ -718,11 +798,57 @@ pub(crate) fn has_peer_delivery_sync(
     task_id: &str,
     title: &str,
 ) -> Result<bool> {
-    let header = format!("**[协作交付 · {title}]**");
+    let exact_tag = format!("task={task_id}");
+    let prefix_tag = format!("task={task_id} ");
+    let prefix_chars = prefix_tag.chars().count() as i64;
+    let by_audit: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM audit_logs
+             WHERE user_id = ?1
+               AND action IN ('task_deliver', 'auto_deliver')
+               AND status = 'ok'
+               AND (detail = ?2 OR substr(detail, 1, ?3) = ?4)
+         )",
+        params![owner_id, exact_tag, prefix_chars, prefix_tag],
+        |r| r.get(0),
+    )?;
+    if by_audit {
+        return Ok(true);
+    }
+    let task_row: Option<(String, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT status, result, created_at FROM tasks WHERE id=?1 AND owner_id=?2 AND requester_id=?3",
+            params![task_id, owner_id, requester_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((st, Some(res), created_at)) = task_row else {
+        return Ok(false);
+    };
+    if st != "done" || res.trim().is_empty() {
+        return Ok(false);
+    }
+    let was_blocked: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM audit_logs
+             WHERE user_id = ?1
+               AND action = 'auto_deliver_blocked'
+               AND (detail = ?2 OR substr(detail, 1, ?3) = ?4)
+         )",
+        params![owner_id, exact_tag, prefix_chars, prefix_tag],
+        |r| r.get(0),
+    )?;
+    if was_blocked {
+        return Ok(false);
+    }
+    let exact_msg = format!("**[协作交付 · {title}]**\n\n{res}");
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM audit_logs WHERE user_id=?1 AND action IN ('task_deliver','auto_deliver') AND status='ok' AND instr(detail,?2)>0)
-             OR EXISTS(SELECT 1 FROM messages WHERE user_id=?3 AND peer_id=?1 AND role='assistant' AND substr(content,1,?4)=?5)",
-        params![owner_id, task_id, requester_id, header.chars().count() as i64, header],
+        "SELECT EXISTS(
+             SELECT 1 FROM messages
+             WHERE user_id = ?1 AND peer_id = ?2 AND role = 'assistant'
+               AND created_at >= ?3 AND content = ?4
+         )",
+        params![requester_id, owner_id, created_at, exact_msg],
         |r| r.get(0),
     )?)
 }
@@ -902,9 +1028,10 @@ pub async fn task_action(
                     else {
                         return Err(denied());
                     };
-                    let parent_goal = crate::goals::goal_delivery_state_sync(&tx, &tid)?;
-                    let peer_done =
-                        req_id == uid || has_peer_delivery_sync(&tx, &uid, &req_id, &tid, &title)?;
+                    let parent_goal = crate::goals::goal_delivery_state_sync(&tx, &uid, &tid)?;
+                    let peer_done = req_id == uid
+                        || (status == "done"
+                            && has_peer_delivery_sync(&tx, &uid, &req_id, &tid, &title)?);
                     let goal_unconverged = parent_goal.as_ref().is_some_and(|(_, unc)| *unc);
                     if status == "done" && peer_done && !goal_unconverged {
                         if existing_res.as_deref().map(str::trim) == Some(clean_db.as_str()) {
@@ -975,6 +1102,19 @@ pub async fn task_action(
                     };
                     let send_peer = req_id != uid && !peer_done;
                     if send_peer {
+                        for att_id in extract_all_attachment_ids(&clean_db).into_iter().take(16) {
+                            let owned: bool = tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM attachments WHERE id=?1 AND owner_id=?2)",
+                                params![att_id, uid],
+                                |r| r.get(0),
+                            )?;
+                            if owned {
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO attachment_grants(attachment_id, user_id) VALUES (?1, ?2)",
+                                    params![att_id, req_id],
+                                )?;
+                            }
+                        }
                         let msg = format!("**[协作交付 · {title}]**\n\n{clean_db}");
                         tx.execute(
                             "INSERT INTO messages(user_id, peer_id, role, content, status, created_at)
@@ -1005,7 +1145,6 @@ pub async fn task_action(
             }
             let done_ev = json!({"task_id": task_id, "status": "done"});
             if send_peer_msg {
-                attachments::grant_in_text(&hub, &user.id, &requester_id, &clean).await?;
                 hub.events
                     .emit(requester_id.clone(), "task", done_ev.clone());
                 hub.events
