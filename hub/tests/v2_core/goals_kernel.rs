@@ -3415,3 +3415,621 @@ async fn goal_task_terminal_edge_cases_cross_user_isolation_and_sibling_reap() {
         "canceling task at i64::MAX revision must saturate without overflow"
     );
 }
+
+#[tokio::test]
+async fn same_tx_reap_on_dispatch_and_manual_retry_preserves_accurate_work_orders_used() {
+    let hub = Hub::open(test_config("https://git.example.com")).unwrap();
+    let (cookie, csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let router = app(hub.clone());
+
+    let (_, node_body) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"id": "atomic-box", "name": "AtomicBox", "kind": "pc"})),
+    )
+    .await;
+    let node_token = node_body["token"].as_str().unwrap().to_owned();
+    let _ = node_poll_work(
+        &router,
+        &node_token,
+        Some("kind:pc | agent:codex | elevated:1"),
+    )
+    .await;
+
+    // --- (a.1) Same-transaction dispatch (`bind_work_order_in_tx`):
+    //     1 completed task (1 slot) + 1 expired running task (1 slot, `work_orders_used = 2`)
+    //     + rolled-back mid-tx failed dispatch attempt -> subsequent dispatch reaps expired slot
+    //     first (`2 -> 1`) and atomically reserves `+1` (`1 -> 2`), never overwriting with stale `3`!
+    let disp_goal = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "同事务派发回收防覆盖".into(),
+            objective: "验证 bind_work_order_in_tx 先退费再原子+1，绝不写回陈旧快照".into(),
+            max_work_orders: Some(3),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let disp_gid = disp_goal.id.clone();
+    let used_after_same_tx_disp: i64 = hub
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let b1 = agenct_hub::goals::bind_work_order_in_tx(
+                &tx,
+                "u-alice",
+                &disp_gid,
+                "tsk_disp_done1",
+                "已完成前置单",
+                1000,
+            )?;
+            assert!(matches!(
+                b1,
+                agenct_hub::goals::GoalBindOutcome::Bound { .. }
+            ));
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_disp_done1",
+                "u-alice",
+                "u-alice",
+                "atomic-box",
+                "已完成前置单",
+                "echo ok",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&disp_gid),
+                    ..Default::default()
+                },
+                1000,
+            )?;
+            tx.execute(
+                "UPDATE tasks SET status = 'done' WHERE id = 'tsk_disp_done1'",
+                [],
+            )?;
+            let _ = agenct_hub::goals::on_task_finished_in_tx(
+                &tx,
+                "u-alice",
+                "tsk_disp_done1",
+                "已完成前置单",
+                "done",
+                None,
+                "ok",
+                1001,
+            )?;
+
+            let b2 = agenct_hub::goals::bind_work_order_in_tx(
+                &tx,
+                "u-alice",
+                &disp_gid,
+                "tsk_disp_exp2",
+                "同事务待回收过期单",
+                1002,
+            )?;
+            assert!(matches!(
+                b2,
+                agenct_hub::goals::GoalBindOutcome::Bound { .. }
+            ));
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_disp_exp2",
+                "u-alice",
+                "u-alice",
+                "atomic-box",
+                "同事务待回收过期单",
+                "sleep 999",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&disp_gid),
+                    ..Default::default()
+                },
+                1002,
+            )?;
+            // Simulate expired lease while Goal is `active` for next dispatch (before 30s background reap).
+            tx.execute(
+                "UPDATE node_jobs SET status = 'running', lease_hash = 'exp', lease_until = 1 WHERE task_id = 'tsk_disp_exp2'",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE goals SET status = 'active', waiting_reason = '' WHERE id = ?1",
+                [&disp_gid],
+            )?;
+
+            // Mid-tx failed dispatch inside a nested savepoint rolls back cleanly; next bind in the
+            // same transaction reaps `tsk_disp_exp2` (`2 -> 1`) and reserves `tsk_disp_ok3` (`1 -> 2`).
+            tx.execute_batch("SAVEPOINT aborted_dispatch;")?;
+            let b_abort = agenct_hub::goals::bind_work_order_in_tx(
+                &tx,
+                "u-alice",
+                &disp_gid,
+                "tsk_disp_aborted",
+                "中途失败回滚单",
+                1003,
+            )?;
+            assert!(matches!(
+                b_abort,
+                agenct_hub::goals::GoalBindOutcome::Bound { .. }
+            ));
+            tx.execute_batch(
+                "ROLLBACK TO SAVEPOINT aborted_dispatch; RELEASE SAVEPOINT aborted_dispatch;",
+            )?;
+
+            let b3 = agenct_hub::goals::bind_work_order_in_tx(
+                &tx,
+                "u-alice",
+                &disp_gid,
+                "tsk_disp_ok3",
+                "新派发有效单",
+                1004,
+            )?;
+            assert!(matches!(
+                b3,
+                agenct_hub::goals::GoalBindOutcome::Bound { .. }
+            ));
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_disp_ok3",
+                "u-alice",
+                "u-alice",
+                "atomic-box",
+                "新派发有效单",
+                "cargo check",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&disp_gid),
+                    ..Default::default()
+                },
+                1004,
+            )?;
+            let used: i64 = tx.query_row(
+                "SELECT work_orders_used FROM goals WHERE id = ?1",
+                [&disp_gid],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            Ok(used)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        used_after_same_tx_disp, 2,
+        "same-tx expired reap + dispatch must leave work_orders_used = 2 (not stale 3)"
+    );
+
+    // --- (c) Tight `max_work_orders = 1`: expired task refunded in-tx NEVER misjudges `BudgetExhausted`
+    //     on either `bind_work_order_in_tx` (dispatch) OR `assign_node` / `retry_elevated` (manual retry)!
+    let tight_goal = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "单额度退费再派发与重试".into(),
+            objective: "退费后计数为0，紧接着派单与重试均不得误判预算耗尽".into(),
+            max_work_orders: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let tight_gid = tight_goal.id.clone();
+    hub.db
+        .write(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let b1 = agenct_hub::goals::bind_work_order_in_tx(
+                &tx,
+                "u-alice",
+                &tight_gid,
+                "tsk_tight_exp1",
+                "首单过期",
+                2000,
+            )?;
+            assert!(matches!(
+                b1,
+                agenct_hub::goals::GoalBindOutcome::Bound { .. }
+            ));
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_tight_exp1",
+                "u-alice",
+                "u-alice",
+                "atomic-box",
+                "首单过期",
+                "run 1",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&tight_gid),
+                    ..Default::default()
+                },
+                2000,
+            )?;
+            tx.execute(
+                "UPDATE node_jobs SET status = 'running', lease_hash = 'exp1', lease_until = 1 WHERE task_id = 'tsk_tight_exp1'",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE goals SET status = 'active', waiting_reason = '' WHERE id = ?1",
+                [&tight_gid],
+            )?;
+            // Without pre-reaping, dispatching #2 inside the same tx must reap #1 (`1 -> 0`) and bind #2 (`0 -> 1`)!
+            let b2 = agenct_hub::goals::bind_work_order_in_tx(
+                &tx,
+                "u-alice",
+                &tight_gid,
+                "tsk_tight_ok2",
+                "退费后紧接再派单",
+                2001,
+            )?;
+            assert!(
+                matches!(b2, agenct_hub::goals::GoalBindOutcome::Bound { .. }),
+                "refunded tight budget must NOT misjudge BudgetExhausted on re-dispatch"
+            );
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_tight_ok2",
+                "u-alice",
+                "u-alice",
+                "atomic-box",
+                "退费后紧接再派单",
+                "run 2",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&tight_gid),
+                    ..Default::default()
+                },
+                2001,
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let tight_view = wait_for_goal_status(&router, &cookie, &tight_goal.id, "waiting").await;
+    assert_eq!(tight_view["work_orders_used"], 1);
+
+    // --- (a.2) Manual retry (`assign_node` & `retry_elevated` -> `mark_goal_waiting_for_task_in_tx`):
+    //     1) When `tsk_tight_ok2` is expired (`lease_until = 1`, `work_orders_used = 1` on `max_work_orders = 1`)
+    //        and user retries previously refunded `tsk_tight_exp1` (`!holds_slot && was_refunded`),
+    //        `mark_goal_waiting_for_task_in_tx` reaps `tsk_tight_ok2` (`1 -> 0`) FIRST and reserves `0 -> 1`!
+    hub.db
+        .write(|conn| {
+            conn.execute(
+                "UPDATE node_jobs SET status = 'running', lease_hash = 'exp2', lease_until = 1 WHERE task_id = 'tsk_tight_ok2'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (st_retry_tight, retry_tight_body) = req_json(
+        &router,
+        "POST",
+        "/api/tasks/tsk_tight_exp1/action",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"action": "assign_node", "node_id": "atomic-box"})),
+    )
+    .await;
+    assert_eq!(
+        st_retry_tight,
+        StatusCode::OK,
+        "manual retry after sibling expiry must not fail with stale budget exhaustion: {retry_tight_body}"
+    );
+    let after_tight_retry = wait_for_goal_status(&router, &cookie, &tight_goal.id, "waiting").await;
+    assert_eq!(after_tight_retry["work_orders_used"], 1);
+
+    //     2) When retrying a task that STILL holds its slot (`holds_slot == true`, `slot_delta == 0`)
+    //        while an expired sibling task is reaped in the same tx (`2 -> 1`), `work_orders_used`
+    //        must stay `1` (never overwritten back to stale `2` via `assign_node` or `retry_elevated`)!
+    let retry_hold_goal = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "重试保位工单防覆盖退费".into(),
+            objective: "holds_slot=true 重试同事务回收过期兄弟单后计数必须为1而非陈旧2".into(),
+            max_work_orders: Some(3),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let rh_gid = retry_hold_goal.id.clone();
+    hub.db
+        .write(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let _ = agenct_hub::goals::bind_work_order_in_tx(
+                &tx,
+                "u-alice",
+                &rh_gid,
+                "tsk_rh_main",
+                "待提权重试主单",
+                3000,
+            )?;
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_rh_main",
+                "u-alice",
+                "u-alice",
+                "atomic-box",
+                "待提权重试主单",
+                "ssh box",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&rh_gid),
+                    ..Default::default()
+                },
+                3000,
+            )?;
+            tx.execute(
+                "UPDATE tasks SET status = 'failed' WHERE id = 'tsk_rh_main'",
+                [],
+            )?;
+            agenct_hub::goals::append_fact_in_tx(
+                &tx,
+                &rh_gid,
+                "receipt",
+                "tsk_rh_main",
+                "待提权重试主单",
+                &json!({"outcome": "failed", "failure_kind": "sandbox", "summary": "denied"}),
+                3001,
+            )?;
+            // Seed a parallel expired sibling holding a 2nd slot (`work_orders_used = 2`).
+            agenct_hub::goals::append_fact_in_tx(
+                &tx,
+                &rh_gid,
+                "work_order",
+                "tsk_rh_exp_sib",
+                "过期兄弟单",
+                &json!({"task_id": "tsk_rh_exp_sib"}),
+                3002,
+            )?;
+            tx.execute(
+                "UPDATE goals SET status = 'blocked', work_orders_used = 2 WHERE id = ?1",
+                [&rh_gid],
+            )?;
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_rh_exp_sib",
+                "u-alice",
+                "u-alice",
+                "atomic-box",
+                "过期兄弟单",
+                "hang",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&rh_gid),
+                    ..Default::default()
+                },
+                3002,
+            )?;
+            tx.execute(
+                "UPDATE node_jobs SET status = 'running', lease_hash = 'exp_sib', lease_until = 1 WHERE task_id = 'tsk_rh_exp_sib'",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let (st_elev_rh, _) = req_json(
+        &router,
+        "POST",
+        "/api/tasks/tsk_rh_main/action",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"action": "retry_elevated", "node_id": "atomic-box"})),
+    )
+    .await;
+    assert_eq!(st_elev_rh, StatusCode::OK);
+    let rh_after = wait_for_goal_status(&router, &cookie, &retry_hold_goal.id, "waiting").await;
+    assert_eq!(
+        rh_after["work_orders_used"], 1,
+        "retry_elevated must preserve sibling refund (2 -> 1) instead of overwriting with stale 2"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_and_repeated_reap_never_underflows_or_loses_work_order_updates() {
+    let hub = Hub::open(test_config("https://git.example.com")).unwrap();
+    let (cookie, csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let router = app(hub.clone());
+
+    let (_, node_body) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"id": "race-box", "name": "RaceBox", "kind": "pc"})),
+    )
+    .await;
+    let node_token = node_body["token"].as_str().unwrap().to_owned();
+    let _ = node_poll_work(&router, &node_token, Some("kind:pc | agent:codex")).await;
+
+    let goal = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "并发与重复回收防丢更新防负值".into(),
+            objective: "验证并发/重复过期回收只退费一次且绝不把计数减成负数".into(),
+            max_work_orders: Some(4),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let gid = goal.id.clone();
+    hub.db
+        .write(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let _ = agenct_hub::goals::bind_work_order_in_tx(
+                &tx,
+                "u-alice",
+                &gid,
+                "tsk_race_done",
+                "已完成占槽单",
+                1000,
+            )?;
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_race_done",
+                "u-alice",
+                "u-alice",
+                "race-box",
+                "已完成占槽单",
+                "echo done",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&gid),
+                    ..Default::default()
+                },
+                1000,
+            )?;
+            tx.execute(
+                "UPDATE tasks SET status = 'done' WHERE id = 'tsk_race_done'",
+                [],
+            )?;
+            let _ = agenct_hub::goals::on_task_finished_in_tx(
+                &tx,
+                "u-alice",
+                "tsk_race_done",
+                "已完成占槽单",
+                "done",
+                None,
+                "ok",
+                1001,
+            )?;
+
+            let _ = agenct_hub::goals::bind_work_order_in_tx(
+                &tx,
+                "u-alice",
+                &gid,
+                "tsk_race_exp",
+                "并发回收目标单",
+                1002,
+            )?;
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_race_exp",
+                "u-alice",
+                "u-alice",
+                "race-box",
+                "并发回收目标单",
+                "sleep 999",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&gid),
+                    ..Default::default()
+                },
+                1002,
+            )?;
+            tx.execute(
+                "UPDATE node_jobs SET status = 'running', lease_hash = 'race', lease_until = 1 WHERE task_id = 'tsk_race_exp'",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Fire 6 concurrent `reap_expired_leases` tasks racing against direct repeated `on_task_interrupted_sync`.
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let h = hub.clone();
+        handles.push(tokio::spawn(async move {
+            agenct_hub::nodes::reap_expired_leases(&h).await;
+        }));
+    }
+    for idx in 0..2 {
+        let h = hub.clone();
+        handles.push(tokio::spawn(async move {
+            h.db.write(move |conn| {
+                agenct_hub::goals::on_task_interrupted_sync(
+                    conn,
+                    "tsk_race_exp",
+                    "重复回收幂等校验",
+                    2000 + idx,
+                )
+            })
+            .await
+            .unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    let blocked = wait_for_goal_status(&router, &cookie, &goal.id, "blocked").await;
+    assert_eq!(
+        blocked["work_orders_used"], 1,
+        "tsk_race_done slot (1) must be preserved while tsk_race_exp is refunded exactly once: {blocked}"
+    );
+    let refunded_receipt_cnt = blocked["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| {
+            f["kind"] == "receipt"
+                && f["source_id"] == "tsk_race_exp"
+                && f["payload"]["budget_refunded"] == true
+        })
+        .count();
+    assert_eq!(
+        refunded_receipt_cnt, 1,
+        "concurrent/repeated reap must emit exactly one budget_refunded receipt"
+    );
+
+    // Force `work_orders_used = 0` with another refundable task and run repeated reaps: must clamp at 0 (>= 0).
+    let gid_zero = goal.id.clone();
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE goals SET status = 'waiting', work_orders_used = 0 WHERE id = ?1",
+                [&gid_zero],
+            )?;
+            agenct_hub::goals::append_fact_in_tx(
+                conn,
+                &gid_zero,
+                "work_order",
+                "tsk_zero_clamp",
+                "零基线防下溢单",
+                &json!({"task_id": "tsk_zero_clamp"}),
+                3000,
+            )?;
+            conn.execute(
+                "INSERT INTO tasks(id, requester_id, owner_id, goal_id, title, instruction, status, revision, created_at, updated_at)
+                 VALUES ('tsk_zero_clamp', 'u-alice', 'u-alice', ?1, '零基线防下溢单', 'noop', 'running', 1, 3000, 3000)",
+                [&gid_zero],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    agenct_hub::nodes::reap_expired_leases(&hub).await;
+    let gid_zero_chk = goal.id.clone();
+    let clamped_zero: i64 = hub
+        .db
+        .write(move |conn| {
+            let _ = agenct_hub::goals::on_task_interrupted_sync(
+                conn,
+                "tsk_zero_clamp",
+                "二次调用防负值",
+                3002,
+            )?;
+            Ok(conn.query_row(
+                "SELECT work_orders_used FROM goals WHERE id = ?1",
+                [&gid_zero_chk],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        clamped_zero, 0,
+        "work_orders_used must never underflow below 0"
+    );
+}

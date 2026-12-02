@@ -825,6 +825,76 @@ pub enum GoalBindOutcome {
     },
 }
 
+struct PreparedWorkOrderGoal {
+    goal_id: String,
+    project_id: Option<String>,
+    artifact_branch: String,
+    thread_id: Option<String>,
+    max_iterations: i64,
+    iterations_used: i64,
+    max_work_orders: i64,
+    work_orders_used: i64,
+}
+
+/// Shared single-track preflight for work-order dispatch and manual task retry/elevation:
+/// reaps expired/orphaned sibling tasks FIRST (atomically refunding `work_orders_used` via
+/// `MAX(work_orders_used - 1, 0)`) and only then reads fresh Goal counters inside the same tx.
+fn prepare_goal_work_order_slot_in_tx(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    goal_id: &str,
+    task_id: &str,
+    terminal_err_msg: &'static str,
+    require_active: bool,
+    now: i64,
+) -> Result<PreparedWorkOrderGoal> {
+    let pre_status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM goals WHERE id = ?1 AND user_id = ?2",
+            params![goal_id, user_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(st0) = pre_status else {
+        return Err(denied());
+    };
+    if matches!(st0.as_str(), "done" | "canceled") {
+        return Err(invalid(terminal_err_msg));
+    }
+    if require_active && st0 != "active" {
+        return Err(invalid(
+            "goal must be active before dispatching a work order",
+        ));
+    }
+
+    let _ =
+        crate::nodes::reap_expired_goal_tasks_sync(tx, user_id, goal_id, Some(task_id), true, now)?;
+    if has_in_flight_tasks_sync(tx, goal_id, Some(task_id))? {
+        return Err(invalid("goal already has an in-flight work order"));
+    }
+
+    tx.query_row(
+        "SELECT project_id, artifact_branch, thread_id,
+                max_iterations, iterations_used, max_work_orders, work_orders_used
+         FROM goals WHERE id = ?1 AND user_id = ?2",
+        params![goal_id, user_id],
+        |r| {
+            Ok(PreparedWorkOrderGoal {
+                goal_id: goal_id.to_owned(),
+                project_id: r.get(0)?,
+                artifact_branch: r.get(1)?,
+                thread_id: r.get(2)?,
+                max_iterations: r.get(3)?,
+                iterations_used: r.get(4)?,
+                max_work_orders: r.get(5)?,
+                work_orders_used: r.get(6)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(denied)
+}
+
 /// Validates and reserves 1 work-order slot on a Goal before dispatching a node task,
 /// returning the Goal's bound `(project_id, artifact_branch, thread_id)` or transitioning
 /// the Goal to `blocked` (without rolling back) if the work-order budget is exhausted.
@@ -845,53 +915,15 @@ pub fn bind_work_order_in_tx(
         MAX_GOAL_TITLE_BYTES,
         "task title must be 1..160 safe bytes",
     )?;
-    struct GoalBindRow {
-        status: String,
-        project_id: Option<String>,
-        artifact_branch: String,
-        thread_id: Option<String>,
-        max_iterations: i64,
-        iterations_used: i64,
-        max_work_orders: i64,
-        work_orders_used: i64,
-    }
-    let row: Option<GoalBindRow> = tx
-        .query_row(
-            "SELECT status, project_id, artifact_branch, thread_id,
-                    max_iterations, iterations_used, max_work_orders, work_orders_used
-             FROM goals WHERE id = ?1 AND user_id = ?2",
-            params![gid, uid],
-            |r| {
-                Ok(GoalBindRow {
-                    status: r.get(0)?,
-                    project_id: r.get(1)?,
-                    artifact_branch: r.get(2)?,
-                    thread_id: r.get(3)?,
-                    max_iterations: r.get(4)?,
-                    iterations_used: r.get(5)?,
-                    max_work_orders: r.get(6)?,
-                    work_orders_used: r.get(7)?,
-                })
-            },
-        )
-        .optional()?;
-    let Some(g) = row else {
-        return Err(denied());
-    };
-    if matches!(g.status.as_str(), "done" | "canceled") {
-        return Err(invalid(
-            "cannot dispatch work on a completed or canceled goal",
-        ));
-    }
-    if g.status != "active" {
-        return Err(invalid(
-            "goal must be active before dispatching a work order",
-        ));
-    }
-    let _ = crate::nodes::reap_expired_goal_tasks_sync(tx, uid, gid, Some(tid), true, now)?;
-    if has_in_flight_tasks_sync(tx, gid, Some(tid))? {
-        return Err(invalid("goal already has an in-flight work order"));
-    }
+    let g = prepare_goal_work_order_slot_in_tx(
+        tx,
+        uid,
+        gid,
+        tid,
+        "cannot dispatch work on a completed or canceled goal",
+        true,
+        now,
+    )?;
     if g.iterations_used > g.max_iterations {
         let reason = format!("已超出最大自主迭代预算（{} 轮）", g.max_iterations);
         tx.execute(
@@ -910,7 +942,7 @@ pub fn bind_work_order_in_tx(
         )?;
         return Ok(GoalBindOutcome::BudgetExhausted { reason });
     }
-    if g.work_orders_used >= g.max_work_orders {
+    if g.work_orders_used.max(0) >= g.max_work_orders {
         let reason = format!("已达最大工单预算上限（{} 单）", g.max_work_orders);
         tx.execute(
             "UPDATE goals
@@ -928,15 +960,14 @@ pub fn bind_work_order_in_tx(
         )?;
         return Ok(GoalBindOutcome::BudgetExhausted { reason });
     }
-    let next_work_orders = g.work_orders_used.max(0).saturating_add(1);
     let wait_reason = format!("等待节点执行：{}", truncate_bytes(&clean_task_title, 120));
     let changed = tx.execute(
         "UPDATE goals
          SET status = 'waiting', waiting_reason = ?3, block_reason = '',
-             work_orders_used = ?4, updated_at = ?5
+             work_orders_used = MAX(work_orders_used, 0) + 1, updated_at = ?4
          WHERE id = ?1 AND user_id = ?2 AND status = 'active'
-           AND work_orders_used < max_work_orders",
-        params![gid, uid, wait_reason, next_work_orders, now],
+           AND MAX(work_orders_used, 0) < max_work_orders",
+        params![gid, uid, wait_reason, now],
     )?;
     if changed != 1 {
         return Err(invalid("goal state changed concurrently"));
@@ -965,71 +996,56 @@ pub fn mark_goal_waiting_for_task_in_tx(
     task_id: &str,
     now: i64,
 ) -> Result<Option<String>> {
-    let row: Option<(String, String, String, String, i64, i64)> = tx
+    let row: Option<(String, String, String)> = tx
         .query_row(
-            "SELECT g.id, t.title, g.user_id, g.status, g.max_work_orders, g.work_orders_used
+            "SELECT g.id, t.title, g.user_id
              FROM tasks t JOIN goals g ON g.id = t.goal_id
              WHERE t.id = ?1 AND t.owner_id = ?2 AND t.requester_id = ?2 AND g.user_id = ?2",
             params![task_id, user_id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((goal_id, task_title, goal_uid, goal_status, max_wo, used_wo)) = row else {
+    let Some((goal_id, task_title, goal_uid)) = row else {
         return Ok(None);
     };
-    if matches!(goal_status.as_str(), "done" | "canceled") {
-        return Err(invalid(
-            "cannot retry or elevate a work order on a completed or canceled goal",
-        ));
-    }
-    let _ = crate::nodes::reap_expired_goal_tasks_sync(
+    let g = prepare_goal_work_order_slot_in_tx(
         tx,
         &goal_uid,
         &goal_id,
-        Some(task_id),
-        true,
+        task_id,
+        "cannot retry or elevate a work order on a completed or canceled goal",
+        false,
         now,
     )?;
-    if has_in_flight_tasks_sync(tx, &goal_id, Some(task_id))? {
-        return Err(invalid("goal already has an in-flight work order"));
+    let (holds_slot, was_refunded) = task_budget_state_sync(tx, &g.goal_id, task_id)?;
+    let slot_delta = i64::from(!holds_slot && was_refunded);
+    if slot_delta > 0 && g.work_orders_used.max(0) >= g.max_work_orders {
+        return Err(invalid(
+            "已达最大工单预算上限，请先恢复或扩容目标预算后再重试工单",
+        ));
     }
-    let (holds_slot, was_refunded) = task_budget_state_sync(tx, &goal_id, task_id)?;
-    let next_work_orders = if !holds_slot && was_refunded {
-        if used_wo >= max_wo {
-            return Err(invalid(
-                "已达最大工单预算上限，请先恢复或扩容目标预算后再重试工单",
-            ));
-        }
+    let changed = tx.execute(
+        "UPDATE goals
+         SET status = 'waiting', waiting_reason = '等待节点重试完成', block_reason = '',
+             work_orders_used = MAX(work_orders_used, 0) + ?3, updated_at = ?4
+         WHERE id = ?1 AND user_id = ?2
+           AND status IN ('blocked', 'waiting', 'active')
+           AND (?3 = 0 OR MAX(work_orders_used, 0) < max_work_orders)",
+        params![g.goal_id, goal_uid, slot_delta, now],
+    )?;
+    if changed == 1 && slot_delta > 0 {
         let payload = json!({"task_id": task_id, "retried": true});
         append_fact_in_tx(
             tx,
-            &goal_id,
+            &g.goal_id,
             "work_order",
             task_id,
             &task_title,
             &payload,
             now,
         )?;
-        used_wo.max(0).saturating_add(1)
-    } else {
-        used_wo
-    };
-    let changed = tx.execute(
-        "UPDATE goals SET status = 'waiting', waiting_reason = '等待节点重试完成', block_reason = '',
-             work_orders_used = ?3, updated_at = ?4
-         WHERE id = ?1 AND user_id = ?2 AND status IN ('blocked', 'waiting', 'active')",
-        params![goal_id, goal_uid, next_work_orders, now],
-    )?;
-    Ok((changed > 0).then_some(goal_id))
+    }
+    Ok((changed > 0).then_some(g.goal_id))
 }
 
 /// Creates a new Goal in the 4-state Kernel.
@@ -1445,17 +1461,16 @@ pub(crate) fn finish_goal_task_in_tx(
     if manual_deliver {
         let (holds_slot, was_refunded) = task_budget_state_sync(tx, &goal_id, task_id)?;
         if !holds_slot && was_refunded {
-            let next_used = goal.work_orders_used.max(0).saturating_add(1);
-            if next_used <= MAX_ALLOWED_WORK_ORDERS {
-                let next_max_wo = goal
-                    .max_work_orders
-                    .max(next_used)
-                    .min(MAX_ALLOWED_WORK_ORDERS);
-                tx.execute(
-                    "UPDATE goals SET work_orders_used = ?3, max_work_orders = ?4, updated_at = ?5
-                     WHERE id = ?1 AND user_id = ?2",
-                    params![goal_id, user_id, next_used, next_max_wo, now],
-                )?;
+            let changed = tx.execute(
+                "UPDATE goals
+                 SET work_orders_used = MAX(work_orders_used, 0) + 1,
+                     max_work_orders = MIN(MAX(max_work_orders, MAX(work_orders_used, 0) + 1), ?3),
+                     updated_at = ?4
+                 WHERE id = ?1 AND user_id = ?2
+                   AND MAX(work_orders_used, 0) < ?3",
+                params![goal_id, user_id, MAX_ALLOWED_WORK_ORDERS, now],
+            )?;
+            if changed == 1 {
                 append_fact_in_tx(
                     tx,
                     &goal_id,
@@ -1732,7 +1747,20 @@ pub(crate) fn abort_goal_task_with_mode_sync(
     }
     let clean_reason = truncate_bytes(reason.trim(), 240);
     let (holds_slot, was_refunded) = task_budget_state_sync(conn, &goal_id, task_id)?;
-    if !was_refunded {
+    let already_aborted: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM goal_facts
+             WHERE goal_id = ?1 AND source_id = ?2 AND kind = 'receipt'
+               AND (instr(payload_json, '\"interrupted\":true') > 0 OR instr(payload_json, '\"canceled\":true') > 0)
+               AND id > COALESCE(
+                   (SELECT MAX(id) FROM goal_facts WHERE goal_id = ?1 AND source_id = ?2 AND kind = 'work_order'),
+                   0
+               )
+         )",
+        params![goal_id, task_id],
+        |r| r.get(0),
+    )?;
+    if !was_refunded && !already_aborted {
         if holds_slot {
             conn.execute(
                 "UPDATE goals SET work_orders_used = MAX(work_orders_used - 1, 0), updated_at = ?2 WHERE id = ?1",
