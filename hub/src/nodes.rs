@@ -1047,10 +1047,13 @@ pub struct OrphanedTaskFailure {
     pub blocked_goal: Option<(String, String, String)>,
 }
 
-pub(crate) fn fail_orphaned_running_tasks_sync(
+fn fail_orphaned_tasks_inner_sync(
     conn: &Connection,
     user_id: Option<&str>,
+    goal_id: Option<&str>,
+    exclude_task_id: Option<&str>,
     reason: &str,
+    transition_goal: bool,
     now: i64,
 ) -> Result<Vec<OrphanedTaskFailure>> {
     let mut stmt = conn.prepare(
@@ -1064,14 +1067,21 @@ pub(crate) fn fail_orphaned_running_tasks_sync(
              )
          )
            AND (?1 IS NULL OR owner_id = ?1)
+           AND (?2 IS NULL OR (goal_id = ?2 AND requester_id = owner_id))
+           AND (?3 IS NULL OR id != ?3)
            AND NOT EXISTS (
                SELECT 1 FROM node_jobs j
-               WHERE j.task_id = tasks.id AND j.status IN ('queued', 'running')
+               WHERE j.task_id = tasks.id
+                 AND j.status IN ('queued', 'running')
+                 AND j.task_revision = tasks.revision
            )",
     )?;
     let rows: Vec<(String, String, String)> = stmt
-        .query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map(params![user_id, goal_id, exclude_task_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
     let mut out = Vec::with_capacity(rows.len());
     if !rows.is_empty() {
         conn.execute_batch("SAVEPOINT fail_orphaned_tasks;")?;
@@ -1087,7 +1097,9 @@ pub(crate) fn fail_orphaned_running_tasks_sync(
                        AND status IN ('pending', 'running')
                        AND NOT EXISTS (
                            SELECT 1 FROM node_jobs j
-                           WHERE j.task_id = tasks.id AND j.status IN ('queued', 'running')
+                           WHERE j.task_id = tasks.id
+                             AND j.status IN ('queued', 'running')
+                             AND j.task_revision = tasks.revision
                        )",
                     params![task_id, reason, now],
                 )?;
@@ -1095,11 +1107,26 @@ pub(crate) fn fail_orphaned_running_tasks_sync(
                     continue;
                 }
                 conn.execute(
+                    "UPDATE node_jobs
+                     SET status = 'failed', lease_hash = NULL, lease_until = NULL,
+                         stage = CASE WHEN stage = 'lease_expired' THEN stage ELSE 'superseded' END,
+                         updated_at = ?2
+                     WHERE task_id = ?1 AND status IN ('queued', 'running')",
+                    params![task_id, now],
+                )?;
+                conn.execute(
                     "UPDATE elevate_approvals SET used_at = ?2 WHERE task_id = ?1 AND used_at IS NULL",
                     params![task_id, now],
                 )?;
-                let blocked_goal =
-                    crate::goals::on_task_interrupted_sync(conn, &task_id, reason, now)?;
+                let blocked_goal = crate::goals::abort_goal_task_with_mode_sync(
+                    conn,
+                    user_id,
+                    &task_id,
+                    "timeout",
+                    reason,
+                    transition_goal,
+                    now,
+                )?;
                 out.push(OrphanedTaskFailure {
                     owner_id,
                     requester_id,
@@ -1120,6 +1147,15 @@ pub(crate) fn fail_orphaned_running_tasks_sync(
         }
     }
     Ok(out)
+}
+
+pub(crate) fn fail_orphaned_running_tasks_sync(
+    conn: &Connection,
+    user_id: Option<&str>,
+    reason: &str,
+    now: i64,
+) -> Result<Vec<OrphanedTaskFailure>> {
+    fail_orphaned_tasks_inner_sync(conn, user_id, None, None, reason, true, now)
 }
 
 pub(crate) fn emit_failed_tasks(hub: &Hub, failed: Vec<OrphanedTaskFailure>) {
@@ -1178,6 +1214,38 @@ pub(crate) fn reap_expired_leases_sync(
         conn,
         scope.map(|(uid, _)| uid),
         "节点执行中断或租约已过期",
+        now,
+    )
+}
+
+pub(crate) fn reap_expired_goal_tasks_sync(
+    conn: &Connection,
+    user_id: &str,
+    goal_id: &str,
+    exclude_task_id: Option<&str>,
+    skip_goal_block: bool,
+    now: i64,
+) -> Result<Vec<OrphanedTaskFailure>> {
+    conn.execute(
+        "UPDATE node_jobs
+         SET status = 'failed', lease_hash = NULL, lease_until = NULL, stage = 'lease_expired', updated_at = ?3
+         WHERE user_id = ?1
+           AND status = 'running'
+           AND (lease_until IS NULL OR lease_until <= ?3)
+           AND task_id IN (
+               SELECT id FROM tasks
+               WHERE goal_id = ?2 AND owner_id = ?1 AND requester_id = ?1
+                 AND (?4 IS NULL OR id != ?4)
+           )",
+        params![user_id, goal_id, now, exclude_task_id],
+    )?;
+    fail_orphaned_tasks_inner_sync(
+        conn,
+        Some(user_id),
+        Some(goal_id),
+        exclude_task_id,
+        "节点执行中断或租约已过期",
+        !skip_goal_block,
         now,
     )
 }
@@ -2093,6 +2161,10 @@ pub async fn submit_result(
                 [&tid],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )?;
+            tx.execute(
+                "UPDATE elevate_approvals SET used_at = ?2 WHERE task_id = ?1 AND used_at IS NULL",
+                params![tid, now],
+            )?;
             let mut approval_footer = None;
             if final_status == "failed" && !blocked_db.is_empty() && req_id == uid {
                 let node_caps: Option<String> = tx
@@ -2540,13 +2612,18 @@ pub async fn cancel_task(hub: &Hub, user: &User, task_id: &str) -> Result<Json<V
                 )
                 .optional()?;
             tx.execute(
-                "UPDATE tasks SET status='canceled', revision=revision+1, updated_at=?2
-                 WHERE id=?1",
+                "UPDATE tasks
+                 SET status = 'canceled',
+                     result = COALESCE(NULLIF(result, ''), '任务已手动取消'),
+                     revision = MIN(MAX(revision, 0), 9223372036854775806) + 1,
+                     updated_at = ?2
+                 WHERE id = ?1",
                 params![tid, now],
             )?;
             tx.execute(
-                "UPDATE node_jobs SET status='failed', lease_hash=NULL, lease_until=NULL, updated_at=?2
-                 WHERE task_id=?1 AND status IN ('queued','running')",
+                "UPDATE node_jobs
+                 SET status = 'failed', lease_hash = NULL, lease_until = NULL, stage = 'canceled', updated_at = ?2
+                 WHERE task_id = ?1 AND status IN ('queued','running')",
                 params![tid, now],
             )?;
             tx.execute(

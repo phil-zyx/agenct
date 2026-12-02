@@ -349,22 +349,33 @@ fn has_in_flight_tasks_sync(
     let exists: bool = match exclude_task_id {
         Some(tid) => conn.query_row(
             "SELECT EXISTS(
-                 SELECT 1 FROM tasks
-                 WHERE goal_id = ?1 AND id != ?2 AND status IN ('pending', 'running')
+                 SELECT 1 FROM tasks t
+                 JOIN goals g ON g.id = t.goal_id
+                 WHERE t.goal_id = ?1 AND t.id != ?2
+                   AND t.owner_id = g.user_id AND t.requester_id = g.user_id
+                   AND t.status IN ('pending', 'running')
              )",
             params![goal_id, tid],
             |r| r.get(0),
         )?,
         None => conn.query_row(
             "SELECT EXISTS(
-                 SELECT 1 FROM tasks
-                 WHERE goal_id = ?1 AND status IN ('pending', 'running')
+                 SELECT 1 FROM tasks t
+                 JOIN goals g ON g.id = t.goal_id
+                 WHERE t.goal_id = ?1
+                   AND t.owner_id = g.user_id AND t.requester_id = g.user_id
+                   AND t.status IN ('pending', 'running')
              )",
             params![goal_id],
             |r| r.get(0),
         )?,
     };
     Ok(exists)
+}
+
+fn is_waiting_on_node_reason(reason: &str) -> bool {
+    let r = reason.trim();
+    r.starts_with("等待节点") || r == "人工已交付受阻工单，等待其余并行工单完成"
 }
 
 fn is_generic_parked_reply(s: &str) -> bool {
@@ -416,6 +427,7 @@ fn summarize_recent_goal_context(facts: &[GoalFactView]) -> String {
 fn derive_pending_decision(
     hdr: &GoalHeaderRow,
     facts: &[GoalFactView],
+    has_in_flight: bool,
 ) -> Option<GoalDecisionPrompt> {
     if hdr.status == "blocked" {
         return Some(GoalDecisionPrompt {
@@ -432,10 +444,18 @@ fn derive_pending_decision(
     if hdr.status != "waiting" {
         return None;
     }
-    // Waiting on an in-flight node task is NOT a human decision point.
-    if hdr.waiting_reason.starts_with("等待节点执行") || hdr.waiting_reason == "等待节点重试完成"
-    {
-        return None;
+    // Waiting on an active in-flight node task is NOT a human decision point; if no in-flight
+    // task remains, surface a recovery prompt so the Goal never hangs without action buttons.
+    if is_waiting_on_node_reason(&hdr.waiting_reason) {
+        if has_in_flight {
+            return None;
+        }
+        return Some(GoalDecisionPrompt {
+            kind: "blocked".into(),
+            prompt: "关联执行工单已中断或结束，请查看最新事实后恢复推进".into(),
+            context: summarize_recent_goal_context(facts),
+            options: Vec::new(),
+        });
     }
 
     // Look for the latest structured decision/signoff fact emitted AFTER the last human/work_order turn.
@@ -510,8 +530,8 @@ fn derive_pending_decision(
     })
 }
 
-fn build_goal_view(hdr: GoalHeaderRow, facts: Vec<GoalFactView>) -> GoalView {
-    let pending_decision = derive_pending_decision(&hdr, &facts);
+fn build_goal_view(hdr: GoalHeaderRow, facts: Vec<GoalFactView>, has_in_flight: bool) -> GoalView {
+    let pending_decision = derive_pending_decision(&hdr, &facts, has_in_flight);
     GoalView {
         id: hdr.id,
         thread_id: hdr.thread_id,
@@ -581,7 +601,8 @@ pub fn get_goal_sync(conn: &Connection, user_id: &str, goal_id: &str) -> Result<
         return Ok(None);
     };
     let facts = load_goal_facts_sync(conn, &hdr.id)?;
-    Ok(Some(build_goal_view(hdr, facts)))
+    let has_in_flight = has_in_flight_tasks_sync(conn, &hdr.id, None)?;
+    Ok(Some(build_goal_view(hdr, facts, has_in_flight)))
 }
 
 pub fn list_goals_sync(conn: &Connection, user_id: &str, limit: usize) -> Result<Vec<GoalView>> {
@@ -609,7 +630,8 @@ pub fn list_goals_sync(conn: &Connection, user_id: &str, limit: usize) -> Result
     let mut out = Vec::with_capacity(headers.len());
     for hdr in headers {
         let facts = load_goal_facts_sync(conn, &hdr.id)?;
-        out.push(build_goal_view(hdr, facts));
+        let has_in_flight = has_in_flight_tasks_sync(conn, &hdr.id, None)?;
+        out.push(build_goal_view(hdr, facts, has_in_flight));
     }
     Ok(out)
 }
@@ -682,6 +704,52 @@ fn emit_canceled_goal_tasks(
     }
 }
 
+fn invalidate_goal_task_approvals_sync(
+    conn: &Connection,
+    goal_id: &str,
+    user_id: &str,
+    now: i64,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE elevate_approvals
+         SET used_at = ?3
+         WHERE used_at IS NULL
+           AND task_id IN (
+               SELECT id FROM tasks
+               WHERE goal_id = ?1 AND owner_id = ?2 AND requester_id = ?2
+           )",
+        params![goal_id, user_id, now],
+    )?;
+    Ok(())
+}
+
+async fn reap_goal_tasks_before_action(hub: &Hub, user_id: &str, goal_id: &str) -> Result<()> {
+    let uid = user_id.to_owned();
+    let gid = goal_id.to_owned();
+    let reaped = hub
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            let out = crate::nodes::reap_expired_goal_tasks_sync(
+                &tx,
+                &uid,
+                &gid,
+                None,
+                false,
+                now_unix(),
+            )?;
+            if !out.is_empty() {
+                tx.commit()?;
+            }
+            Ok(out)
+        })
+        .await?;
+    if !reaped.is_empty() {
+        crate::nodes::emit_failed_tasks(hub, reaped);
+    }
+    Ok(())
+}
+
 fn cancel_goal_inflight_tasks_in_tx(
     tx: &Transaction<'_>,
     goal_id: &str,
@@ -691,8 +759,11 @@ fn cancel_goal_inflight_tasks_in_tx(
     let mut stmt = tx.prepare(
         "SELECT t.id, t.title, j.node_id
          FROM tasks t
+         JOIN goals g ON g.id = t.goal_id
          LEFT JOIN node_jobs j ON j.task_id = t.id
-         WHERE t.goal_id = ?1 AND t.status IN ('pending', 'running')",
+         WHERE t.goal_id = ?1
+           AND t.owner_id = g.user_id AND t.requester_id = g.user_id
+           AND t.status IN ('pending', 'running')",
     )?;
     let rows: Vec<(String, String, Option<String>)> = stmt
         .query_map([goal_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -817,6 +888,7 @@ pub fn bind_work_order_in_tx(
             "goal must be active before dispatching a work order",
         ));
     }
+    let _ = crate::nodes::reap_expired_goal_tasks_sync(tx, uid, gid, Some(tid), true, now)?;
     if has_in_flight_tasks_sync(tx, gid, Some(tid))? {
         return Err(invalid("goal already has an in-flight work order"));
     }
@@ -919,6 +991,14 @@ pub fn mark_goal_waiting_for_task_in_tx(
             "cannot retry or elevate a work order on a completed or canceled goal",
         ));
     }
+    let _ = crate::nodes::reap_expired_goal_tasks_sync(
+        tx,
+        &goal_uid,
+        &goal_id,
+        Some(task_id),
+        true,
+        now,
+    )?;
     if has_in_flight_tasks_sync(tx, &goal_id, Some(task_id))? {
         return Err(invalid("goal already has an in-flight work order"));
     }
@@ -1279,7 +1359,7 @@ pub fn goal_delivery_state_sync(
     }
     if st == "blocked"
         || (st == "waiting"
-            && wait_reason.starts_with("等待节点")
+            && is_waiting_on_node_reason(&wait_reason)
             && !has_in_flight_tasks_sync(conn, &gid, Some(task_id))?)
     {
         return Ok(Some((st, true)));
@@ -1317,16 +1397,14 @@ pub(crate) fn finish_goal_task_in_tx(
     };
     let user_id = goal_uid.as_str();
 
-    if manual_deliver {
-        tx.execute(
-            "UPDATE node_jobs SET status='failed', lease_hash=NULL, lease_until=NULL, stage='lease_expired', updated_at=?2 WHERE task_id IN (SELECT id FROM tasks WHERE goal_id=?1 AND owner_id=?4 AND id!=?3) AND status='running' AND (lease_until IS NULL OR lease_until<=?2)",
-            params![goal_id, now, task_id, user_id],
-        )?;
-        tx.execute(
-            "UPDATE tasks SET status='failed', result=COALESCE(NULLIF(result,''),'节点执行中断或租约已过期'), revision=MIN(MAX(revision,0),9223372036854775806)+1, updated_at=?2 WHERE goal_id=?1 AND owner_id=?4 AND id!=?3 AND status='running' AND NOT EXISTS (SELECT 1 FROM node_jobs j WHERE j.task_id=tasks.id AND (j.status='queued' OR (j.status='running' AND j.lease_until>?2)))",
-            params![goal_id, now, task_id, user_id],
-        )?;
-    }
+    let reaped_siblings = crate::nodes::reap_expired_goal_tasks_sync(
+        tx,
+        user_id,
+        &goal_id,
+        Some(task_id),
+        manual_deliver,
+        now,
+    )?;
 
     struct GoalStateRow {
         title: String,
@@ -1470,6 +1548,17 @@ pub(crate) fn finish_goal_task_in_tx(
             "UPDATE goals SET updated_at = ?3 WHERE id = ?1 AND user_id = ?2 AND status = 'blocked'",
             params![goal_id, user_id, now],
         )?;
+        if let Some((_, _, blk_reason)) = reaped_siblings
+            .into_iter()
+            .find_map(|item| item.blocked_goal)
+        {
+            return Ok(Some(GoalTaskTransition::Blocked {
+                user_id: goal_uid,
+                goal_id,
+                goal_title: goal.title,
+                block_reason: blk_reason,
+            }));
+        }
         return Ok(None);
     }
 
@@ -1549,6 +1638,9 @@ pub(crate) fn finish_goal_task_in_tx(
             "UPDATE goals SET status=?3, waiting_reason=?4, block_reason='', updated_at=?5 WHERE id=?1 AND user_id=?2",
             params![goal_id, user_id, st, wait_msg, now],
         )?;
+        if st == "done" {
+            invalidate_goal_task_approvals_sync(tx, &goal_id, user_id, now)?;
+        }
         let msg = if is_t2 {
             format!(
                 "**[目标待最终确认 · {}]**\n\n{sum}\n\n> {wait_msg}。",
@@ -1613,12 +1705,13 @@ pub(crate) fn finish_goal_task_in_tx(
     }))
 }
 
-fn abort_goal_task_sync(
+pub(crate) fn abort_goal_task_with_mode_sync(
     conn: &Connection,
     caller_user_id: Option<&str>,
     task_id: &str,
     failure_kind: &str,
     reason: &str,
+    transition_goal: bool,
     now: i64,
 ) -> Result<Option<(String, String, String)>> {
     let row: Option<(String, String, String, String, String)> = conn
@@ -1638,24 +1731,33 @@ fn abort_goal_task_sync(
         return Ok(None);
     }
     let clean_reason = truncate_bytes(reason.trim(), 240);
-    let (holds_slot, _) = task_budget_state_sync(conn, &goal_id, task_id)?;
-    if holds_slot {
-        conn.execute(
-            "UPDATE goals SET work_orders_used = MAX(work_orders_used - 1, 0), updated_at = ?2 WHERE id = ?1",
-            params![goal_id, now],
+    let (holds_slot, was_refunded) = task_budget_state_sync(conn, &goal_id, task_id)?;
+    if !was_refunded {
+        if holds_slot {
+            conn.execute(
+                "UPDATE goals SET work_orders_used = MAX(work_orders_used - 1, 0), updated_at = ?2 WHERE id = ?1",
+                params![goal_id, now],
+            )?;
+        }
+        let payload = json!({
+            "outcome": "failed",
+            "failure_kind": failure_kind,
+            "canceled": failure_kind == "canceled",
+            "interrupted": failure_kind != "canceled",
+            "budget_refunded": holds_slot,
+            "summary": clean_reason,
+        });
+        append_fact_in_tx(
+            conn,
+            &goal_id,
+            "receipt",
+            task_id,
+            &task_title,
+            &payload,
+            now,
         )?;
     }
-    let payload = json!({"outcome": "failed", "failure_kind": failure_kind, "canceled": failure_kind == "canceled", "interrupted": failure_kind != "canceled", "budget_refunded": holds_slot, "summary": clean_reason});
-    append_fact_in_tx(
-        conn,
-        &goal_id,
-        "receipt",
-        task_id,
-        &task_title,
-        &payload,
-        now,
-    )?;
-    if has_in_flight_tasks_sync(conn, &goal_id, Some(task_id))? {
+    if !transition_goal || has_in_flight_tasks_sync(conn, &goal_id, Some(task_id))? {
         return Ok(None);
     }
     let changed = conn.execute(
@@ -1676,6 +1778,153 @@ fn abort_goal_task_sync(
         &detail,
     )?;
     Ok(Some((goal_uid, goal_id, clean_reason)))
+}
+
+fn abort_goal_task_sync(
+    conn: &Connection,
+    caller_user_id: Option<&str>,
+    task_id: &str,
+    failure_kind: &str,
+    reason: &str,
+    now: i64,
+) -> Result<Option<(String, String, String)>> {
+    abort_goal_task_with_mode_sync(
+        conn,
+        caller_user_id,
+        task_id,
+        failure_kind,
+        reason,
+        true,
+        now,
+    )
+}
+
+/// Converges Goal headers and work-order budget ledgers at Hub startup after expired leases are reaped.
+pub(crate) fn reconcile_startup_goals_sync(conn: &Connection, now: i64) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT id, user_id, title, status, waiting_reason
+         FROM goals
+         WHERE status IN ('active', 'waiting', 'blocked')",
+    )?;
+    let goals: Vec<(String, String, String, String, String)> = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    for (gid, uid, title, status, waiting_reason) in goals {
+        let mut wo_stmt = conn.prepare(
+            "SELECT source_id, MAX(title)
+             FROM goal_facts
+             WHERE goal_id = ?1 AND kind = 'work_order' AND source_id != ''
+             GROUP BY source_id",
+        )?;
+        let wo_candidates: Vec<(String, String)> = wo_stmt
+            .query_map([&gid], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(wo_stmt);
+
+        for (tid, wo_title) in wo_candidates {
+            let (holds_slot, _) = task_budget_state_sync(conn, &gid, &tid)?;
+            if !holds_slot {
+                continue;
+            }
+            let task_row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT status, title FROM tasks
+                     WHERE id = ?1 AND goal_id = ?2 AND owner_id = ?3 AND requester_id = ?3",
+                    params![tid, gid, uid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let should_refund = match task_row.as_ref() {
+                None => Some(("timeout", false, "关联工单已缺失或解绑，启动恢复退回预算")),
+                Some((st, _)) if st == "canceled" => {
+                    Some(("canceled", true, "关联工单已取消，启动恢复退回预算"))
+                }
+                Some((st, _)) if st == "failed" => {
+                    let has_receipt: bool = conn.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM goal_facts
+                             WHERE goal_id = ?1 AND source_id = ?2 AND kind = 'receipt'
+                         )",
+                        params![gid, tid],
+                        |r| r.get(0),
+                    )?;
+                    (!has_receipt).then_some(("timeout", false, "节点执行中断或租约已过期"))
+                }
+                _ => None,
+            };
+            if let Some((fk, is_canceled, reason)) = should_refund {
+                let fact_title = task_row
+                    .as_ref()
+                    .map(|(_, t)| t.as_str())
+                    .unwrap_or(wo_title.as_str());
+                conn.execute(
+                    "UPDATE goals SET work_orders_used = MAX(work_orders_used - 1, 0), updated_at = ?2
+                     WHERE id = ?1",
+                    params![gid, now],
+                )?;
+                let payload = json!({
+                    "outcome": "failed",
+                    "failure_kind": fk,
+                    "canceled": is_canceled,
+                    "interrupted": !is_canceled,
+                    "budget_refunded": true,
+                    "summary": reason,
+                });
+                append_fact_in_tx(conn, &gid, "receipt", &tid, fact_title, &payload, now)?;
+            }
+        }
+
+        let in_flight = has_in_flight_tasks_sync(conn, &gid, None)?;
+        if status == "active" && in_flight {
+            conn.execute(
+                "UPDATE goals
+                 SET status = 'waiting', waiting_reason = '等待节点执行完成', block_reason = '', updated_at = ?2
+                 WHERE id = ?1 AND user_id = ?3 AND status = 'active'",
+                params![gid, now, uid],
+            )?;
+        } else if status == "active" && !in_flight {
+            let reason = "服务重启中断了目标自主调度，请确认后恢复推进";
+            let changed = conn.execute(
+                "UPDATE goals
+                 SET status = 'blocked', block_reason = ?2, waiting_reason = '', updated_at = ?3
+                 WHERE id = ?1 AND user_id = ?4 AND status = 'active'",
+                params![gid, reason, now, uid],
+            )?;
+            if changed == 1 {
+                record_audit(
+                    conn,
+                    &uid,
+                    "goal_blocked",
+                    "blocked",
+                    &title,
+                    &format!("goal={gid} reason=startup_interrupted"),
+                )?;
+            }
+        } else if status == "waiting" && is_waiting_on_node_reason(&waiting_reason) && !in_flight {
+            let reason = "关联执行工单已中断或结束，请确认后恢复推进";
+            let changed = conn.execute(
+                "UPDATE goals
+                 SET status = 'blocked', block_reason = ?2, waiting_reason = '', updated_at = ?3
+                 WHERE id = ?1 AND user_id = ?4 AND status = 'waiting'",
+                params![gid, reason, now, uid],
+            )?;
+            if changed == 1 {
+                record_audit(
+                    conn,
+                    &uid,
+                    "goal_blocked",
+                    "blocked",
+                    &title,
+                    &format!("goal={gid} reason=orphaned_node_wait"),
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Blocks a Goal and refunds unexecuted budget when its child task is manually canceled.
@@ -1719,11 +1968,13 @@ pub async fn complete_goal_service(
         MAX_GOAL_SUMMARY_BYTES,
         "goal summary must be <=2000 safe bytes",
     )?;
+    reap_goal_tasks_before_action(hub, &uid, &gid).await?;
     let (view, marked_done, notify_msg) = hub
         .db
         .write(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = now_unix();
+            let _ = crate::nodes::reap_expired_goal_tasks_sync(&tx, &uid, &gid, None, false, now)?;
             let Some(goal) = get_goal_sync(&tx, &uid, &gid)? else {
                 return Err(denied());
             };
@@ -1853,6 +2104,7 @@ pub async fn complete_goal_service(
             if changed != 1 {
                 return Err(invalid("goal state changed concurrently"));
             }
+            invalidate_goal_task_approvals_sync(&tx, &gid, &uid, now)?;
             let delivery_body = format!(
                 "**[目标已完成 · {}]**\n\n{}",
                 goal.title,
@@ -1989,10 +2241,18 @@ pub async fn pause_or_block_goal_with_options_service(
         .take(4)
         .collect();
     let st = target_status.to_owned();
+    if st == "waiting" {
+        reap_goal_tasks_before_action(hub, &uid, &gid).await?;
+    }
     let (view, notify_nodes, affected_tasks) = hub
         .db
         .write(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = now_unix();
+            if st == "waiting" {
+                let _ =
+                    crate::nodes::reap_expired_goal_tasks_sync(&tx, &uid, &gid, None, false, now)?;
+            }
             let Some(goal) = get_goal_sync(&tx, &uid, &gid)? else {
                 return Err(denied());
             };
@@ -2011,7 +2271,6 @@ pub async fn pause_or_block_goal_with_options_service(
                     ));
                 }
             }
-            let now = now_unix();
             let (notify_nodes, affected_tasks) = if st == "blocked" {
                 cancel_goal_inflight_tasks_in_tx(&tx, &gid, &clean_reason, now)?
             } else {
@@ -2138,6 +2397,9 @@ pub async fn apply_goal_action_service(
         _ => return Err(invalid("unsupported goal action")),
     }
 
+    if matches!(act.as_str(), "approve" | "resume") {
+        reap_goal_tasks_before_action(hub, &uid, &gid).await?;
+    }
     let uid_db = uid.clone();
     let gid_db = gid.clone();
     let act_db = act.clone();
@@ -2147,6 +2409,11 @@ pub async fn apply_goal_action_service(
         .write(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = now_unix();
+            if matches!(act_db.as_str(), "approve" | "resume") {
+                let _ = crate::nodes::reap_expired_goal_tasks_sync(
+                    &tx, &uid_db, &gid_db, None, false, now,
+                )?;
+            }
             let Some(goal) = get_goal_sync(&tx, &uid_db, &gid_db)? else {
                 return Err(denied());
             };
@@ -2193,7 +2460,10 @@ pub async fn apply_goal_action_service(
                         if goal.work_orders_used >= MAX_ALLOWED_WORK_ORDERS {
                             return Err(invalid("goal has reached maximum allowed work orders (20)"));
                         }
-                        goal.work_orders_used.max(0).saturating_add(2).min(MAX_ALLOWED_WORK_ORDERS)
+                        goal.work_orders_used
+                            .max(0)
+                            .saturating_add(2)
+                            .min(MAX_ALLOWED_WORK_ORDERS)
                     } else if goal.work_orders_used > MAX_ALLOWED_WORK_ORDERS {
                         return Err(invalid("goal has reached maximum allowed work orders (20)"));
                     } else {
@@ -2270,6 +2540,7 @@ pub async fn apply_goal_action_service(
                     if changed != 1 {
                         return Err(invalid("goal state changed concurrently"));
                     }
+                    invalidate_goal_task_approvals_sync(&tx, &gid_db, &uid_db, now)?;
                     record_audit(&tx, &uid_db, "goal_cancel", "canceled", &goal.title, &gid_db)?;
                 }
                 _ => unreachable!(),
@@ -2415,6 +2686,7 @@ async fn drive_goal_turn_inner(hub: Hub, user_id: String, goal_id: String, from_
         let gate = hub.user_gate(&uid_clean);
         let _user_guard = gate.lock_owned().await;
 
+        let _ = reap_goal_tasks_before_action(&hub, &uid_clean, &gid_clean).await;
         let uid_claim = uid_clean.clone();
         let gid_claim = gid_clean.clone();
         let claimed = hub

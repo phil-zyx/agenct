@@ -864,61 +864,31 @@ impl Db {
              PRAGMA foreign_keys = ON;",
         )?;
         migrate(&mut writer)?;
-        // On startup, mark any orphaned running node jobs without a valid future lease as failed
-        // and transition their parent running tasks so stale red badges cannot survive restarts.
+        // On startup, atomically reap expired node leases, converge orphaned tasks/goals through
+        // the canonical ledger path, fail interrupted chat turns, and bound cron restart retries.
         let now = crate::config::now_unix();
-        writer.execute(
-            "UPDATE node_jobs
-             SET status='failed', lease_hash=NULL, lease_until=NULL, stage='lease_expired', updated_at=?1
-             WHERE status='running' AND (lease_until IS NULL OR lease_until <= ?1)",
-            [now],
-        )?;
-        writer.execute(
-            "UPDATE tasks
-             SET status = 'failed',
-                 result = COALESCE(NULLIF(result, ''), '节点执行中断或租约已过期'),
-                 revision = revision + 1,
-                 updated_at = ?1
-             WHERE status = 'running'
-               AND NOT EXISTS (
-                   SELECT 1 FROM node_jobs j
-                   WHERE j.task_id = tasks.id AND j.status IN ('queued', 'running')
-               )",
-            [now],
-        )?;
-        writer.execute(
-            "UPDATE goals
-             SET status = 'blocked',
-                 block_reason = CASE
-                     WHEN block_reason = '' THEN '节点执行中断或租约已过期'
-                     ELSE block_reason
-                 END,
-                 waiting_reason = '',
-                 updated_at = ?1
-             WHERE status IN ('active', 'waiting')
-               AND NOT EXISTS (
-                   SELECT 1 FROM tasks t
-                   WHERE t.goal_id = goals.id AND t.status = 'running'
-               )
-               AND EXISTS (
-                   SELECT 1 FROM tasks t
-                   WHERE t.goal_id = goals.id AND t.status = 'failed'
-               )",
-            [now],
-        )?;
-        // A chat turn still `pending` at startup was interrupted by a crash/restart: mark it failed
-        // so the client can retry with the same request_id instead of hanging forever.
-        writer.execute(
-            "UPDATE messages SET status='failed' WHERE status='pending'",
-            [],
-        )?;
-        // Cron runs interrupted by a restart are failed and retried right away.
-        writer.execute(
-            "UPDATE cron_jobs SET last_status='failed', last_error='interrupted by restart',
-                    fail_count=fail_count+1, next_retry_at=?1
-             WHERE last_status='running'",
-            [now],
-        )?;
+        {
+            let tx = writer.transaction()?;
+            crate::nodes::reap_expired_leases_sync(&tx, None, now).map_err(|e| e.1)?;
+            crate::goals::reconcile_startup_goals_sync(&tx, now).map_err(|e| e.1)?;
+            tx.execute(
+                "UPDATE messages SET status='failed' WHERE status='pending'",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE cron_jobs
+                 SET last_status = 'failed',
+                     last_error = 'interrupted by restart',
+                     fail_count = fail_count + 1,
+                     next_retry_at = CASE
+                         WHEN fail_count + 1 <= ?2 THEN ?1
+                         ELSE NULL
+                     END
+                 WHERE last_status = 'running'",
+                [now, crate::automation::CRON_MAX_RETRIES],
+            )?;
+            tx.commit()?;
+        }
 
         let reader = if !is_memory {
             let conn = Connection::open_with_flags(

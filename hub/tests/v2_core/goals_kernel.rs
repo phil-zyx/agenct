@@ -2526,3 +2526,892 @@ async fn manual_deliver_recovers_abnormal_terminal_states_and_replays_idempotent
 
     server.abort();
 }
+
+#[tokio::test]
+async fn startup_recovery_reaps_leases_refunds_budget_and_preserves_bystander_goals() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "agenct-r6-startup-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("agenct.sqlite3");
+
+    let mut cfg1 = test_config("https://git.example.com");
+    cfg1.data_dir = tmp_dir.clone();
+    cfg1.database_path = db_path.clone();
+
+    let (
+        cookie,
+        csrf,
+        node_token,
+        live_lease,
+        exp_goal_id,
+        live_goal_id,
+        bystander_id,
+        active_goal_id,
+        orphan_wait_id,
+    ) = {
+        let hub1 = Hub::open(cfg1).unwrap();
+        let (cookie, csrf) = seed_user(&hub1, "u-alice", "alice", "Alice", true).await;
+        let _ = seed_user(&hub1, "u-bob", "bob", "Bob", false).await;
+        let router1 = app(hub1.clone());
+
+        let (_, node_body) = req_json(
+            &router1,
+            "POST",
+            "/api/nodes",
+            Some(&cookie),
+            Some(&csrf),
+            Some(json!({"id": "node-exp", "name": "NodeExp", "kind": "pc"})),
+        )
+        .await;
+        let exp_node_token = node_body["token"].as_str().unwrap().to_owned();
+        let _ = node_poll_work(
+            &router1,
+            &exp_node_token,
+            Some("kind:pc | agent:codex | elevated:1"),
+        )
+        .await;
+
+        let (_, live_node_body) = req_json(
+            &router1,
+            "POST",
+            "/api/nodes",
+            Some(&cookie),
+            Some(&csrf),
+            Some(json!({"id": "node-live", "name": "NodeLive", "kind": "pc"})),
+        )
+        .await;
+        let live_node_token = live_node_body["token"].as_str().unwrap().to_owned();
+        let _ = node_poll_work(&router1, &live_node_token, Some("kind:pc | agent:codex")).await;
+
+        // 1) Goal with running task whose lease expires across restart (`max_work_orders = 1`) + unused approval code.
+        let exp_goal = agenct_hub::goals::create_goal_service(
+            &hub1,
+            "u-alice",
+            agenct_hub::goals::CreateGoalInput {
+                title: "重启过期租约目标".into(),
+                objective: "启动恢复须退回工单预算并写入中断回执".into(),
+                max_work_orders: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let exp_gid = exp_goal.id.clone();
+
+        // 2) Goal with running task holding a valid unexpired future lease across restart.
+        let live_goal = agenct_hub::goals::create_goal_service(
+            &hub1,
+            "u-alice",
+            agenct_hub::goals::CreateGoalInput {
+                title: "重启存活租约目标".into(),
+                objective: "未过期租约在快速重启后必须继续有效".into(),
+                max_work_orders: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let live_gid = live_goal.id.clone();
+
+        // 3) Bystander `wait_human` Goal owning an old historical `failed` task + cross-user failed task.
+        let bystander = agenct_hub::goals::create_goal_service(
+            &hub1,
+            "u-alice",
+            agenct_hub::goals::CreateGoalInput {
+                title: "重启旁路待拍板目标".into(),
+                objective: "历史失败单不得在重启时把待人工拍板目标误伤为 blocked".into(),
+                auto_start: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let bystander = agenct_hub::goals::pause_or_block_goal_with_options_service(
+            &hub1,
+            "u-alice",
+            &bystander.id,
+            "waiting",
+            "请确认部署窗口",
+            &["今晚发布".into(), "明早发布".into()],
+        )
+        .await
+        .unwrap();
+        let bys_gid = bystander.id.clone();
+
+        // 4) Active Goal whose in-memory orchestration turn is interrupted by Hub restart.
+        let active_goal = agenct_hub::goals::create_goal_service(
+            &hub1,
+            "u-alice",
+            agenct_hub::goals::CreateGoalInput {
+                title: "重启中断调度回合目标".into(),
+                objective: "无在途工单的 active 目标在重启后应收口为可恢复的 blocked".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 5) Node-waiting Goal whose child task already terminated without a `receipt` fact (orphaned budget slot).
+        let orphan_wait = agenct_hub::goals::create_goal_service(
+            &hub1,
+            "u-alice",
+            agenct_hub::goals::CreateGoalInput {
+                title: "遗留孤儿等待节点目标".into(),
+                objective: "启动时收敛无在途工单的等待态并退回未平账工单额度".into(),
+                max_work_orders: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let orp_gid = orphan_wait.id.clone();
+
+        let exp_gid_db = exp_gid.clone();
+        let live_gid_db = live_gid.clone();
+        let bys_gid_db = bys_gid.clone();
+        let orp_gid_db = orp_gid.clone();
+        hub1.db
+            .write(move |conn| {
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let b1 = agenct_hub::goals::bind_work_order_in_tx(
+                    &tx,
+                    "u-alice",
+                    &exp_gid_db,
+                    "tsk_r6_exp",
+                    "跨重启过期工单",
+                    1500,
+                )?;
+                assert!(matches!(
+                    b1,
+                    agenct_hub::goals::GoalBindOutcome::Bound { .. }
+                ));
+                agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                    &tx,
+                    "tsk_r6_exp",
+                    "u-alice",
+                    "u-alice",
+                    "node-exp",
+                    "跨重启过期工单",
+                    "cargo check",
+                    "manual",
+                    agenct_hub::nodes::EnqueueOptions {
+                        goal_id: Some(&exp_gid_db),
+                        ..Default::default()
+                    },
+                    1500,
+                )?;
+
+                let b2 = agenct_hub::goals::bind_work_order_in_tx(
+                    &tx,
+                    "u-alice",
+                    &live_gid_db,
+                    "tsk_r6_live",
+                    "跨重启存活工单",
+                    1500,
+                )?;
+                assert!(matches!(
+                    b2,
+                    agenct_hub::goals::GoalBindOutcome::Bound { .. }
+                ));
+                agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                    &tx,
+                    "tsk_r6_live",
+                    "u-alice",
+                    "u-alice",
+                    "node-live",
+                    "跨重启存活工单",
+                    "cargo test",
+                    "manual",
+                    agenct_hub::nodes::EnqueueOptions {
+                        goal_id: Some(&live_gid_db),
+                        ..Default::default()
+                    },
+                    1500,
+                )?;
+
+                let b5 = agenct_hub::goals::bind_work_order_in_tx(
+                    &tx,
+                    "u-alice",
+                    &orp_gid_db,
+                    "tsk_r6_raw_fail",
+                    "未写回执的历史异常失败单",
+                    1500,
+                )?;
+                assert!(matches!(
+                    b5,
+                    agenct_hub::goals::GoalBindOutcome::Bound { .. }
+                ));
+                tx.execute(
+                    "INSERT INTO tasks(id, requester_id, owner_id, goal_id, title, instruction, status, revision, created_at, updated_at)
+                     VALUES ('tsk_r6_raw_fail', 'u-alice', 'u-alice', ?1, '未写回执的历史异常失败单', 'noop', 'failed', 1, 1500, 1500)",
+                    [&orp_gid_db],
+                )?;
+
+                tx.execute(
+                    "INSERT INTO tasks(id, requester_id, owner_id, goal_id, title, instruction, status, revision, created_at, updated_at)
+                     VALUES ('tsk_r6_bys_hist', 'u-alice', 'u-alice', ?1, '历史失败单', 'noop', 'failed', 1, 1200, 1200)",
+                    [&bys_gid_db],
+                )?;
+                tx.execute(
+                    "INSERT INTO tasks(id, requester_id, owner_id, goal_id, title, instruction, status, revision, created_at, updated_at)
+                     VALUES ('tsk_r6_bys_cross', 'u-alice', 'u-bob', ?1, '跨人失败单', 'noop', 'failed', 1, 1200, 1200)",
+                    [&bys_gid_db],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (_, w_exp) = node_poll_work(&router1, &exp_node_token, None).await;
+        assert_eq!(w_exp["job"]["task_id"], "tsk_r6_exp");
+        let (_, w_live) = node_poll_work(&router1, &live_node_token, None).await;
+        assert_eq!(w_live["job"]["task_id"], "tsk_r6_live");
+        let live_lease = w_live["job"]["lease_token"].as_str().unwrap().to_owned();
+
+        let code_hash = agenct_hub::collab::approval_code_hash("u-alice", "R6EX01");
+        hub1.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE node_jobs SET lease_until = 1 WHERE task_id = 'tsk_r6_exp'",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO elevate_approvals(task_id, user_id, code_hash, expires_at, used_at, created_at)
+                     VALUES ('tsk_r6_exp', 'u-alice', ?1, 9999999999, NULL, 1500)",
+                    [&code_hash],
+                )?;
+                conn.execute(
+                    "INSERT INTO cron_jobs(id, user_id, interval_minutes, instruction, last_status, fail_count, created_at)
+                     VALUES ('crn_r6_ok', 'u-alice', 60, 'digest', 'running', 0, 1000),
+                            ('crn_r6_cap', 'u-alice', 60, 'exhausted', 'running', ?1, 1000)",
+                    [agenct_hub::automation::CRON_MAX_RETRIES],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        drop(router1);
+        drop(hub1);
+        (
+            cookie,
+            csrf,
+            live_node_token,
+            live_lease,
+            exp_gid,
+            live_gid,
+            bys_gid,
+            active_goal.id,
+            orp_gid,
+        )
+    };
+
+    // Reopen Hub on the SAME file-backed SQLite store (exercising WAL writer + reader connections).
+    let mut cfg2 = test_config("https://git.example.com");
+    cfg2.data_dir = tmp_dir.clone();
+    cfg2.database_path = db_path.clone();
+    let hub2 = Hub::open(cfg2).unwrap();
+    let router2 = app(hub2.clone());
+
+    let (st_g, goals_val) =
+        req_json(&router2, "GET", "/api/goals", Some(&cookie), None, None).await;
+    assert_eq!(st_g, StatusCode::OK);
+    let goals_arr = goals_val.as_array().unwrap();
+    let find_goal = |id: &str| goals_arr.iter().find(|g| g["id"] == id).unwrap();
+
+    // 1) Expired-lease Goal: blocked, `work_orders_used` refunded to 0, `timeout` receipt recorded, approval invalidated.
+    let g_exp = find_goal(&exp_goal_id);
+    assert_eq!(g_exp["status"], "blocked");
+    assert_eq!(
+        g_exp["work_orders_used"], 0,
+        "startup lease expiry must refund work_orders_used: {g_exp}"
+    );
+    assert!(
+        g_exp["facts"].as_array().unwrap().iter().any(|f| {
+            f["kind"] == "receipt"
+                && f["source_id"] == "tsk_r6_exp"
+                && f["payload"]["failure_kind"] == "timeout"
+                && f["payload"]["budget_refunded"] == true
+        }),
+        "startup lease expiry must append structured refunded receipt fact: {g_exp}"
+    );
+    assert!(
+        agenct_hub::collab::consume_approval_code(&hub2, "u-alice", "R6EX01")
+            .await
+            .is_err(),
+        "startup orphan recovery must invalidate dangling elevate_approvals"
+    );
+
+    // Retrying `tsk_r6_exp` after restart cleanly re-reserves 1 slot within `max_work_orders = 1`!
+    let (st_retry, _) = req_json(
+        &router2,
+        "POST",
+        "/api/tasks/tsk_r6_exp/action",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"action": "assign_node", "node_id": "node-exp"})),
+    )
+    .await;
+    assert_eq!(st_retry, StatusCode::OK);
+    let after_retry = wait_for_goal_status(&router2, &cookie, &exp_goal_id, "waiting").await;
+    assert_eq!(after_retry["work_orders_used"], 1);
+
+    // 2) Unexpired live-lease Goal: stays `waiting`, task stays `running`, and node submits cleanly after restart.
+    let g_live = find_goal(&live_goal_id);
+    assert_eq!(g_live["status"], "waiting");
+    assert_eq!(g_live["work_orders_used"], 1);
+    let (st_live_sub, _) = node_submit_result(
+        &router2,
+        &node_token,
+        "tsk_r6_live",
+        json!({
+            "lease_token": live_lease,
+            "request_id": "live-after-restart",
+            "expected_revision": 1,
+            "status": "completed",
+            "content": "survived hub restart cleanly"
+        }),
+    )
+    .await;
+    assert_eq!(st_live_sub, StatusCode::OK);
+
+    // 3) Bystander `wait_human` Goal with historical failed tasks: MUST stay `waiting` with options intact!
+    let g_bys = find_goal(&bystander_id);
+    assert_eq!(
+        g_bys["status"], "waiting",
+        "bystander wait_human goal must not be clobbered on restart: {g_bys}"
+    );
+    assert_eq!(g_bys["pending_decision"]["kind"], "decision");
+    assert_eq!(
+        g_bys["pending_decision"]["options"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 4) Interrupted `active` Goal: converged to `blocked` and recoverable via `resume`.
+    let g_act = find_goal(&active_goal_id);
+    assert_eq!(g_act["status"], "blocked");
+    assert_eq!(g_act["pending_decision"]["kind"], "blocked");
+    let (st_res_act, _) = req_json(
+        &router2,
+        "POST",
+        &format!("/api/goals/{active_goal_id}/action"),
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({"action": "resume", "note": "重启后恢复调度"})),
+    )
+    .await;
+    assert_eq!(st_res_act, StatusCode::OK);
+
+    // 5) Orphaned node-waiting Goal with unclosed failed task: converged to `blocked` and budget refunded to 0.
+    let g_orp = find_goal(&orphan_wait_id);
+    assert_eq!(g_orp["status"], "blocked");
+    assert_eq!(g_orp["work_orders_used"], 0);
+
+    // 6) Cron restart retry respects `CRON_MAX_RETRIES`.
+    let (retry_ok, retry_cap): (Option<i64>, Option<i64>) = hub2
+        .db
+        .read(|conn| {
+            let r1: Option<i64> = conn.query_row(
+                "SELECT next_retry_at FROM cron_jobs WHERE id = 'crn_r6_ok'",
+                [],
+                |r| r.get(0),
+            )?;
+            let r2: Option<i64> = conn.query_row(
+                "SELECT next_retry_at FROM cron_jobs WHERE id = 'crn_r6_cap'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((r1, r2))
+        })
+        .await
+        .unwrap();
+    assert!(retry_ok.is_some());
+    assert!(
+        retry_cap.is_none(),
+        "cron exceeding CRON_MAX_RETRIES on restart must clear next_retry_at"
+    );
+
+    drop(router2);
+    drop(hub2);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn goal_task_terminal_edge_cases_cross_user_isolation_and_sibling_reap() {
+    let hub = Hub::open(test_config("https://git.example.com")).unwrap();
+    let (alice_c, alice_csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let (bob_c, bob_csrf) = seed_user(&hub, "u-bob", "bob", "Bob", false).await;
+    let router = app(hub.clone());
+
+    let (_, alice_node) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({"id": "alice-box", "name": "AliceBox", "kind": "pc"})),
+    )
+    .await;
+    let alice_tok = alice_node["token"].as_str().unwrap().to_owned();
+    let _ = node_poll_work(
+        &router,
+        &alice_tok,
+        Some("kind:pc | agent:codex | elevated:1"),
+    )
+    .await;
+
+    let (_, bob_node) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&bob_c),
+        Some(&bob_csrf),
+        Some(json!({"id": "bob-box", "name": "BobBox", "kind": "pc"})),
+    )
+    .await;
+    let bob_tok = bob_node["token"].as_str().unwrap().to_owned();
+    let _ = node_poll_work(&router, &bob_tok, Some("kind:pc | agent:codex")).await;
+
+    // 1) Cross-user running task anomalously referencing Alice's `goal_id`:
+    //    - MUST NOT block Alice from `wait_human`, `complete`, or `pause`/`cancel`!
+    //    - Alice pausing/canceling her Goal MUST NOT cancel Bob's task or revoke Bob's lease!
+    let iso_goal = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "跨人异常挂载隔离目标".into(),
+            objective: "跨人 running 工单绝不可死锁目标或被目标暂停误取消".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let iso_gid = iso_goal.id.clone();
+    hub.db
+        .write(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_bob_spoof_run",
+                "u-alice",
+                "u-bob",
+                "bob-box",
+                "Bob执行的协作单",
+                "check metrics",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&iso_gid),
+                    ..Default::default()
+                },
+                2000,
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, bob_claimed) = node_poll_work(&router, &bob_tok, None).await;
+    assert_eq!(bob_claimed["job"]["task_id"], "tsk_bob_spoof_run");
+    let bob_lease = bob_claimed["job"]["lease_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Alice can pause and complete her Goal despite Bob's running task; Bob's lease stays valid!
+    let paused_iso = agenct_hub::goals::pause_or_block_goal_service(
+        &hub,
+        "u-alice",
+        &iso_goal.id,
+        "waiting",
+        "等待人工确认",
+    )
+    .await
+    .unwrap();
+    assert_eq!(paused_iso.status, "waiting");
+    let (st_p_iso, _) = req_json(
+        &router,
+        "POST",
+        &format!("/api/goals/{}/action", iso_goal.id),
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({"action": "pause", "note": "暂停自身目标"})),
+    )
+    .await;
+    assert_eq!(st_p_iso, StatusCode::OK);
+    let (st_bob_renew, _) = node_renew_lease(
+        &router,
+        &bob_tok,
+        "tsk_bob_spoof_run",
+        json!({"lease_token": bob_lease, "expected_revision": 1, "stage": "still running"}),
+    )
+    .await;
+    assert_eq!(
+        st_bob_renew,
+        StatusCode::OK,
+        "pausing Alice's goal must never revoke Bob's cross-user task lease"
+    );
+    let (st_c_iso, _) = req_json(
+        &router,
+        "POST",
+        &format!("/api/goals/{}/action", iso_goal.id),
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({"action": "complete", "note": "人工直接结项"})),
+    )
+    .await;
+    assert_eq!(st_c_iso, StatusCode::OK);
+
+    // 2) Parallel sibling tasks: `tsk_sib_exp` lease expires while `tsk_sib_ok` is manually delivered:
+    //    `tsk_sib_exp`'s budget slot is refunded (`2 -> 1`) with a `timeout` receipt, and parallel-wait
+    //    `pending_decision` is suppressed while a live sibling runs, then surfaces recovery if none remain!
+    let sib_goal = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "并行子单过期与手动交付收口".into(),
+            objective: "手动交付须回收过期兄弟工单预算并保持账本一致".into(),
+            max_iterations: Some(12),
+            max_work_orders: Some(2),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let sib_gid = sib_goal.id.clone();
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE goals SET iterations_used = 12 WHERE id = ?1",
+                [&sib_gid],
+            )?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let b1 = agenct_hub::goals::bind_work_order_in_tx(
+                &tx,
+                "u-alice",
+                &sib_gid,
+                "tsk_sib_exp",
+                "过期兄弟单",
+                3000,
+            )?;
+            assert!(matches!(
+                b1,
+                agenct_hub::goals::GoalBindOutcome::Bound { .. }
+            ));
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_sib_exp",
+                "u-alice",
+                "u-alice",
+                "alice-box",
+                "过期兄弟单",
+                "run a",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&sib_gid),
+                    ..Default::default()
+                },
+                3000,
+            )?;
+            tx.execute(
+                "UPDATE node_jobs SET status = 'running', lease_hash = 'dead', lease_until = 1 WHERE task_id = 'tsk_sib_exp'",
+                [],
+            )?;
+            agenct_hub::goals::append_fact_in_tx(
+                &tx,
+                &sib_gid,
+                "work_order",
+                "tsk_sib_manual",
+                "手动交付兄弟单",
+                &json!({"task_id": "tsk_sib_manual"}),
+                3001,
+            )?;
+            tx.execute(
+                "UPDATE goals SET work_orders_used = 2 WHERE id = ?1",
+                [&sib_gid],
+            )?;
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_sib_manual",
+                "u-alice",
+                "u-alice",
+                "alice-box",
+                "手动交付兄弟单",
+                "run b",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&sib_gid),
+                    ..Default::default()
+                },
+                3001,
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let (st_sib_deliv, _) = req_json(
+        &router,
+        "POST",
+        "/api/tasks/tsk_sib_manual/action",
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({"action": "deliver", "result": "手动交付主单并自动回收过期兄弟单"})),
+    )
+    .await;
+    assert_eq!(st_sib_deliv, StatusCode::OK);
+    let sib_done = wait_for_goal_status(&router, &alice_c, &sib_goal.id, "done").await;
+    assert_eq!(
+        sib_done["work_orders_used"], 1,
+        "expired sibling slot must be refunded during manual_deliver: {sib_done}"
+    );
+    assert!(
+        sib_done["facts"].as_array().unwrap().iter().any(|f| {
+            f["kind"] == "receipt"
+                && f["source_id"] == "tsk_sib_exp"
+                && f["payload"]["budget_refunded"] == true
+        }),
+        "expired sibling must leave structured refunded receipt fact"
+    );
+
+    // Verify `derive_pending_decision` suppresses human prompt while a parallel sibling is live,
+    // and surfaces a `blocked` recovery prompt if node-waiting has zero in-flight tasks left.
+    let pw_goal = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "节点等待态决策提示核验".into(),
+            objective: "核验并行等待与空转等待态的决策提示".into(),
+            auto_start: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let pw_gid = pw_goal.id.clone();
+    let (pd_while_running, pd_when_stranded) = hub
+        .db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE goals SET status = 'waiting', waiting_reason = '人工已交付受阻工单，等待其余并行工单完成' WHERE id = ?1",
+                [&pw_gid],
+            )?;
+            conn.execute(
+                "INSERT INTO tasks(id, requester_id, owner_id, goal_id, title, instruction, status, revision, created_at, updated_at)
+                 VALUES ('tsk_pw_live', 'u-alice', 'u-alice', ?1, '并行运行单', 'noop', 'running', 1, 3500, 3500)",
+                [&pw_gid],
+            )?;
+            let v1 = agenct_hub::goals::get_goal_sync(conn, "u-alice", &pw_gid)?.unwrap();
+            conn.execute("UPDATE tasks SET status = 'failed' WHERE id = 'tsk_pw_live'", [])?;
+            let v2 = agenct_hub::goals::get_goal_sync(conn, "u-alice", &pw_gid)?.unwrap();
+            Ok((v1.pending_decision, v2.pending_decision))
+        })
+        .await
+        .unwrap();
+    assert!(
+        pd_while_running.is_none(),
+        "parallel sibling wait must not emit false paused prompt while sibling runs"
+    );
+    assert_eq!(
+        pd_when_stranded.as_ref().map(|d| d.kind.as_str()),
+        Some("blocked"),
+        "stranded node-wait with zero in-flight tasks must expose recovery prompt"
+    );
+
+    // 3) Auto-reaping expired lease on `resume`, stale `elevate_approvals` invalidation on normal retry
+    //    completion & terminal Goal actions, and `i64::MAX` revision saturation on `cancel_task`!
+    let edge_goal = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "直接恢复过期单与审批码清理".into(),
+            objective: "无需等后台定时器即可直接恢复过期租约目标并清理悬挂审批码".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let edge_gid = edge_goal.id.clone();
+    hub.db
+        .write(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let _ = agenct_hub::goals::bind_work_order_in_tx(
+                &tx,
+                "u-alice",
+                &edge_gid,
+                "tsk_edge_1",
+                "待验证工单",
+                4000,
+            )?;
+            agenct_hub::nodes::create_task_and_enqueue_in_tx(
+                &tx,
+                "tsk_edge_1",
+                "u-alice",
+                "u-alice",
+                "alice-box",
+                "待验证工单",
+                "ssh restricted",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    goal_id: Some(&edge_gid),
+                    ..Default::default()
+                },
+                4000,
+            )?;
+            tx.execute(
+                "UPDATE node_jobs SET status = 'running', lease_hash = 'exp', lease_until = 1 WHERE task_id = 'tsk_edge_1'",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Without calling `reap_expired_leases`, user clicks `resume` directly: auto-reaps `tsk_edge_1` and succeeds!
+    let (st_res_exp, res_exp_body) = req_json(
+        &router,
+        "POST",
+        &format!("/api/goals/{}/action", edge_goal.id),
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({"action": "resume", "note": "无需等30s定时器直接恢复"})),
+    )
+    .await;
+    assert_eq!(st_res_exp, StatusCode::OK, "{res_exp_body}");
+    assert_eq!(res_exp_body["work_orders_used"], 0);
+
+    // Retry `tsk_edge_1`, fail with `blocked_reason` (issues `/approve <code>`), then retry normally & complete:
+    // the old `/approve` row MUST be marked `used_at IS NOT NULL` upon normal completion!
+    let (st_re1, _) = req_json(
+        &router,
+        "POST",
+        "/api/tasks/tsk_edge_1/action",
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({"action": "assign_node", "node_id": "alice-box"})),
+    )
+    .await;
+    assert_eq!(st_re1, StatusCode::OK);
+    let (_, w_e1) = node_poll_work(&router, &alice_tok, None).await;
+    let l_e1 = w_e1["job"]["lease_token"].as_str().unwrap().to_owned();
+    let r_e1 = w_e1["job"]["task_revision"].as_i64().unwrap();
+    let (st_fb, _) = node_submit_result(
+        &router,
+        &alice_tok,
+        "tsk_edge_1",
+        json!({
+            "lease_token": l_e1,
+            "request_id": "edge-sb-1",
+            "expected_revision": r_e1,
+            "status": "failed",
+            "blocked_reason": "sandbox blocked",
+            "content": "denied"
+        }),
+    )
+    .await;
+    assert_eq!(st_fb, StatusCode::OK);
+
+    let (st_re2, _) = req_json(
+        &router,
+        "POST",
+        "/api/tasks/tsk_edge_1/action",
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({"action": "assign_node", "node_id": "alice-box"})),
+    )
+    .await;
+    assert_eq!(st_re2, StatusCode::OK);
+    let (_, w_e2) = node_poll_work(&router, &alice_tok, None).await;
+    let l_e2 = w_e2["job"]["lease_token"].as_str().unwrap().to_owned();
+    let r_e2 = w_e2["job"]["task_revision"].as_i64().unwrap();
+    let (st_ok2, _) = node_submit_result(
+        &router,
+        &alice_tok,
+        "tsk_edge_1",
+        json!({
+            "lease_token": l_e2,
+            "request_id": "edge-ok-2",
+            "expected_revision": r_e2,
+            "status": "completed",
+            "content": "completed without elevation"
+        }),
+    )
+    .await;
+    assert_eq!(st_ok2, StatusCode::OK);
+    let unused_after_ok: i64 = hub
+        .db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM elevate_approvals WHERE task_id = 'tsk_edge_1' AND used_at IS NULL",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        unused_after_ok, 0,
+        "normal task completion must invalidate prior unused elevate_approvals"
+    );
+
+    // Goal cancel invalidates unused `elevate_approvals` even on already-failed tasks, and `cancel`
+    // on a task with `revision = i64::MAX` saturates cleanly without overflow!
+    let edge_gid2 = edge_goal.id.clone();
+    let c2_hash = agenct_hub::collab::approval_code_hash("u-alice", "R6CN02");
+    hub.db
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO tasks(id, requester_id, owner_id, goal_id, title, instruction, status, revision, created_at, updated_at)
+                 VALUES ('tsk_failed_with_code', 'u-alice', 'u-alice', ?1, '失败残留审批单', 'noop', 'failed', 1, 5000, 5000),
+                        ('tsk_cancel_max_rev', 'u-alice', 'u-alice', NULL, '极大修订号取消单', 'noop', 'running', ?2, 5000, 5000)",
+                rusqlite::params![edge_gid2, i64::MAX],
+            )?;
+            conn.execute(
+                "INSERT INTO elevate_approvals(task_id, user_id, code_hash, expires_at, used_at, created_at)
+                 VALUES ('tsk_failed_with_code', 'u-alice', ?1, 9999999999, NULL, 5000)",
+                [&c2_hash],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (st_can_goal, _) = req_json(
+        &router,
+        "POST",
+        &format!("/api/goals/{}/action", edge_goal.id),
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({"action": "cancel"})),
+    )
+    .await;
+    assert_eq!(st_can_goal, StatusCode::OK);
+    assert!(
+        agenct_hub::collab::consume_approval_code(&hub, "u-alice", "R6CN02")
+            .await
+            .is_err(),
+        "canceling Goal must invalidate unused elevate_approvals on failed child tasks"
+    );
+
+    let (st_max_can, _) = req_json(
+        &router,
+        "POST",
+        "/api/tasks/tsk_cancel_max_rev/action",
+        Some(&alice_c),
+        Some(&alice_csrf),
+        Some(json!({"action": "cancel"})),
+    )
+    .await;
+    assert_eq!(
+        st_max_can,
+        StatusCode::OK,
+        "canceling task at i64::MAX revision must saturate without overflow"
+    );
+}
