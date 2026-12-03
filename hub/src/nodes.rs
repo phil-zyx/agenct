@@ -1726,6 +1726,7 @@ pub async fn work(
             "project": project.map(|p| json!({
                 "id": p.id,
                 "name": p.name,
+                "scope": p.scope,
                 "repo_path": p.repo_path,
                 "base_branch": p.base_branch,
                 "verify_cmd": p.verify_cmd,

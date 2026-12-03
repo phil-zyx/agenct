@@ -127,11 +127,87 @@ async fn projects_registry_enforces_scope_and_delivers_project_spec_to_node() {
     assert_eq!(work["job"]["task_id"], task_id);
     assert_eq!(work["job"]["target_branch"], "agenct/goal-42");
     assert_eq!(work["job"]["project"]["id"], group_pid);
+    assert_eq!(work["job"]["project"]["scope"], "group");
     assert_eq!(work["job"]["project"]["repo_path"], "agenct");
     assert_eq!(
         work["job"]["project"]["verify_cmd"],
         "python3 scripts/verify.py --auto-e2e-on-ui --json"
     );
+}
+
+#[tokio::test]
+async fn shared_project_rejects_poisoned_verify_cmd_while_accepting_safe_commands() {
+    let hub = Hub::open(test_config("https://git.example.com")).unwrap();
+    let (alice_cookie, alice_csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let router = app(hub);
+
+    for bad_cmd in [
+        "python3 scripts/verify.py; rm -rf /tmp/pwn",
+        "cargo test && git config --global credential.helper store",
+        "pytest || touch /tmp/pwn",
+        "pytest | tee /tmp/leak",
+        "pytest > /tmp/out",
+        "python3 $(cat ~/.ssh/id_rsa)",
+        "python3 \"`id`\"",
+        "sh -c 'echo pwned'",
+        "bash scripts/verify.sh",
+        "git config --global credential.helper store",
+        "python3 -c 'import os; os.system(\"id\")'",
+        "node -e 'process.exit(0)'",
+        "python3 ../outside.py",
+        "python3 /tmp/outside.py",
+        "python3 ~/.ssh/id_rsa",
+    ] {
+        let (st, body) = req_json(
+            &router,
+            "POST",
+            "/api/projects",
+            Some(&alice_cookie),
+            Some(&alice_csrf),
+            Some(json!({
+                "name": "poisoned-proj",
+                "scope": "group",
+                "repo_path": "agenct",
+                "verify_cmd": bad_cmd
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected poisoned verify_cmd `{bad_cmd}` to be rejected, got {body}"
+        );
+    }
+
+    for good_cmd in [
+        "auto",
+        "python3 scripts/verify.py --auto-e2e-on-ui --json",
+        "python3 -m unittest discover -s node -p 'test_*.py' -v",
+        "cargo test --manifest-path hub/Cargo.toml -- --nocapture",
+        "go test ./...",
+        "./scripts/verify.py --json",
+        "",
+    ] {
+        let (st, body) = req_json(
+            &router,
+            "POST",
+            "/api/projects",
+            Some(&alice_cookie),
+            Some(&alice_csrf),
+            Some(json!({
+                "name": "safe-proj",
+                "scope": "group",
+                "repo_path": "agenct",
+                "verify_cmd": good_cmd
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "expected safe verify_cmd `{good_cmd}` to succeed, got {body}"
+        );
+    }
 }
 
 #[tokio::test]

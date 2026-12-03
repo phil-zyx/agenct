@@ -79,10 +79,161 @@ fn normalize_repo_path(raw: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-fn normalize_verify_cmd(raw: Option<&str>) -> Result<String> {
+fn is_forbidden_verify_bin(name: &str) -> bool {
+    matches!(
+        name.trim_end_matches(".exe"),
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "fish"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "env"
+            | "eval"
+            | "exec"
+            | "sudo"
+            | "su"
+            | "nohup"
+            | "ssh"
+            | "scp"
+            | "sftp"
+            | "curl"
+            | "wget"
+            | "nc"
+            | "ncat"
+            | "socat"
+            | "git"
+    )
+}
+
+fn is_unsafe_rel_or_abs_arg(s: &str) -> bool {
+    let b = s.as_bytes();
+    s.starts_with('~')
+        || s.starts_with('/')
+        || s.starts_with('\\')
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || s.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn parse_safe_verify_argv(raw: &str) -> Result<Vec<String>> {
+    let (mut argv, mut cur, mut in_tok, mut quote) = (Vec::new(), String::new(), false, '\0');
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            '\0' => match ch {
+                c if c.is_ascii_whitespace() => {
+                    if in_tok {
+                        argv.push(std::mem::take(&mut cur));
+                        in_tok = false;
+                    }
+                }
+                '\'' | '"' => {
+                    quote = ch;
+                    in_tok = true;
+                }
+                '\\' => {
+                    cur.push(
+                        chars
+                            .next()
+                            .ok_or_else(|| invalid("verify_cmd trailing escape"))?,
+                    );
+                    in_tok = true;
+                }
+                ';' | '|' | '&' | '>' | '<' | '`' | '$' | '(' | ')' | '{' | '}' => {
+                    return Err(invalid(
+                        "verify_cmd must not contain shell operators, redirection, or subshells",
+                    ));
+                }
+                c => {
+                    cur.push(c);
+                    in_tok = true;
+                }
+            },
+            '\'' => {
+                if ch == '\'' {
+                    quote = '\0';
+                } else {
+                    cur.push(ch);
+                }
+            }
+            _ => match ch {
+                '"' => quote = '\0',
+                '`' | '$' => return Err(invalid("verify_cmd must not contain command expansion")),
+                '\\' => {
+                    let nx = chars
+                        .next()
+                        .ok_or_else(|| invalid("verify_cmd trailing escape"))?;
+                    if matches!(nx, '`' | '$') {
+                        return Err(invalid("verify_cmd must not contain command expansion"));
+                    }
+                    if !matches!(nx, '"' | '\\') {
+                        cur.push('\\');
+                    }
+                    cur.push(nx);
+                }
+                c => cur.push(c),
+            },
+        }
+    }
+    if quote != '\0' {
+        return Err(invalid("verify_cmd has unclosed quote"));
+    }
+    if in_tok {
+        argv.push(cur);
+    }
+    if argv.is_empty() {
+        return Err(invalid("verify_cmd must not be empty"));
+    }
+    Ok(argv)
+}
+
+pub fn normalize_verify_cmd(raw: Option<&str>) -> Result<String> {
     let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
     if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
         return Err(invalid("verify_cmd must be <=512 non-control characters"));
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok("auto".to_owned());
+    }
+    let argv = parse_safe_verify_argv(trimmed)?;
+    let exe = argv[0].trim();
+    if exe.is_empty() || exe.starts_with('-') || is_unsafe_rel_or_abs_arg(exe) {
+        return Err(invalid(
+            "verify_cmd executable must be a safe workspace-scoped command",
+        ));
+    }
+    let exe_base = exe
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+    if is_forbidden_verify_bin(&exe_base) {
+        return Err(invalid(
+            "verify_cmd cannot invoke shell wrappers, git, or remote tools",
+        ));
+    }
+    for arg in &argv[1..] {
+        if matches!(arg.as_str(), "-c" | "-e" | "--eval" | "--input-type")
+            || arg.starts_with("--eval=")
+            || arg.starts_with("--input-type=")
+        {
+            return Err(invalid(
+                "verify_cmd cannot use inline code evaluation flags",
+            ));
+        }
+        let rhs = arg.split_once('=').map_or("", |(_, v)| v);
+        if is_unsafe_rel_or_abs_arg(arg) || (!rhs.is_empty() && is_unsafe_rel_or_abs_arg(rhs)) {
+            return Err(invalid(
+                "verify_cmd arguments must stay within workspace-relative paths",
+            ));
+        }
     }
     Ok(trimmed.to_owned())
 }

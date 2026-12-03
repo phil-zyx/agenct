@@ -799,6 +799,9 @@ _SANDBOX_SCRUBBED_ENV_KEYS = (
     "SSH_AGENT_PID",
     "GIT_ASKPASS",
     "SSH_ASKPASS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_CONFIG_PARAMETERS",
     "GH_TOKEN",
     "GITHUB_TOKEN",
     "GH_ENTERPRISE_TOKEN",
@@ -810,6 +813,9 @@ _SANDBOX_SCRUBBED_ENV_KEYS = (
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "NPM_TOKEN",
+    "DOCKER_CONFIG",
+    "KUBECONFIG",
+    "GOOGLE_APPLICATION_CREDENTIALS",
 )
 
 
@@ -4275,48 +4281,261 @@ def _log_repo_notice(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
+_FORBIDDEN_VERIFY_BINS: frozenset[str] = frozenset({
+    "sh", "bash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "cmd", "cmd.exe",
+    "powershell", "powershell.exe", "pwsh", "pwsh.exe", "env", "eval", "exec", "sudo",
+    "su", "nohup", "ssh", "scp", "sftp", "curl", "wget", "nc", "ncat", "socat", "git", "git.exe",
+})
+_SHELL_OPERATOR_CHARS: frozenset[str] = frozenset({";", "|", "&", ">", "<", "`", "$", "(", ")", "{", "}"})
+
+
+def _has_parent_path_segment(val: str) -> bool:
+    return any(seg == ".." for seg in val.replace("\\", "/").split("/"))
+
+
+def _tokenize_safe_verify_cmd(raw_cmd: str) -> tuple[list[str] | None, str]:
+    trimmed = (raw_cmd or "").strip()
+    if not trimmed or len(trimmed) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in trimmed):
+        return None, "外置门禁命令为空、超长或含控制字符"
+    argv: list[str] = []
+    cur: list[str] = []
+    in_token = False
+    quote: str | None = None
+    idx, n = 0, len(trimmed)
+    while idx < n:
+        ch = trimmed[idx]
+        idx += 1
+        if quote is None:
+            if ch.isspace():
+                if in_token:
+                    argv.append("".join(cur))
+                    cur.clear()
+                    in_token = False
+            elif ch in ("'", '"'):
+                quote, in_token = ch, True
+            elif ch == "\\":
+                if idx >= n:
+                    return None, "外置门禁命令存在未闭合转义符"
+                cur.append(trimmed[idx])
+                idx += 1
+                in_token = True
+            elif ch in _SHELL_OPERATOR_CHARS:
+                return None, f"外置门禁命令拒绝 shell 元字符/拼接/重定向（'{ch}'）"
+            else:
+                cur.append(ch)
+                in_token = True
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                cur.append(ch)
+        else:
+            if ch == '"':
+                quote = None
+            elif ch in ("`", "$"):
+                return None, f"外置门禁命令拒绝命令替换或变量展开（'{ch}'）"
+            elif ch == "\\":
+                if idx >= n:
+                    return None, "外置门禁命令存在未闭合转义符"
+                nxt = trimmed[idx]
+                idx += 1
+                if nxt in ("`", "$"):
+                    return None, f"外置门禁命令拒绝命令替换或变量展开（'{nxt}'）"
+                if nxt not in ('"', "\\"):
+                    cur.append("\\")
+                cur.append(nxt)
+            else:
+                cur.append(ch)
+    if quote is not None:
+        return None, "外置门禁命令存在未闭合引号"
+    if in_token:
+        argv.append("".join(cur))
+    return (argv, "") if argv else (None, "外置门禁命令不能为空")
+
+
+def _parse_verify_cmd_argv(
+    verify_cmd: str,
+    cwd: str,
+    *,
+    allow_outside: bool = False,
+    forbid_inline_eval: bool = False,
+    masked_paths: tuple[str, ...] = (),
+) -> tuple[list[str] | None, str]:
+    """Validate and split `verify_cmd` into a shell-free `argv` bounded to `cwd`."""
+    argv, tok_err = _tokenize_safe_verify_cmd(verify_cmd)
+    if argv is None:
+        return None, tok_err
+
+    cwd_real = os.path.realpath(os.path.abspath(cwd)) if cwd else ""
+    exe_tok = argv[0].strip()
+    if not exe_tok or exe_tok.startswith(("-", "~")) or _has_parent_path_segment(exe_tok):
+        return None, f"外置门禁拒绝不安全的可执行路径：{exe_tok}"
+    exe_base = os.path.basename(exe_tok.replace("\\", "/")).lower()
+    if exe_base in _FORBIDDEN_VERIFY_BINS:
+        return None, f"外置门禁拒绝调用受限程序（shell/git/远程工具）：{exe_base}"
+
+    if forbid_inline_eval and (os.path.isabs(exe_tok) or exe_tok.startswith(("/", "\\"))):
+        return None, f"共享项目外置门禁拒绝绝对路径命令：{exe_tok}"
+
+    if not allow_outside and cwd_real:
+        if os.path.isabs(exe_tok):
+            exe_real = os.path.realpath(os.path.abspath(exe_tok))
+            if not _is_path_within_dir(exe_real, cwd_real):
+                if any(
+                    os.path.exists(mp) and _is_same_or_parent_dir(os.path.realpath(mp), exe_real)
+                    for mp in masked_paths
+                ):
+                    return None, f"外置门禁拒绝执行敏感凭据目录下的程序：{exe_tok}"
+                tmp_real = os.path.realpath(tempfile.gettempdir())
+                if _is_same_or_parent_dir(tmp_real, exe_real):
+                    return None, f"外置门禁拒绝执行工作区外临时目录程序：{exe_tok}"
+                sys_py_real = os.path.realpath(sys.executable) if sys.executable else ""
+                which_hit = shutil.which(exe_base)
+                which_real = os.path.realpath(which_hit) if which_hit else ""
+                trusted_bins = {p for p in (sys_py_real, which_real) if p}
+                if exe_real not in trusted_bins:
+                    return None, f"外置门禁拒绝执行工作区外未受信路径：{exe_tok}"
+        elif "/" in exe_tok or "\\" in exe_tok:
+            rel_exe = os.path.join(cwd_real, exe_tok)
+            if not _is_path_within_dir(rel_exe, cwd_real):
+                return None, f"外置门禁可执行路径越出工作目录：{exe_tok}"
+
+    skip_next_code_arg = False
+    for arg in argv[1:]:
+        if skip_next_code_arg:
+            skip_next_code_arg = False
+            continue
+        if arg in ("-c", "-e", "--eval", "--input-type") or arg.startswith(("--eval=", "--input-type=")):
+            if forbid_inline_eval or not (arg == "-c" and exe_base.startswith("python")):
+                return None, f"外置门禁拒绝内联代码执行参数：{arg}"
+            skip_next_code_arg = True
+            continue
+
+        cands = (arg, arg.split("=", 1)[1]) if "=" in arg else (arg,)
+        for cand in cands:
+            if not cand:
+                continue
+            if cand.startswith("~") or _has_parent_path_segment(cand):
+                return None, f"外置门禁参数拒绝越界路径：{arg}"
+            if not allow_outside and cwd_real:
+                if os.path.isabs(cand):
+                    if not _is_path_within_dir(cand, cwd_real):
+                        return None, f"外置门禁参数拒绝工作区外绝对路径：{arg}"
+                else:
+                    joined = os.path.join(cwd_real, cand)
+                    if (
+                        "/" in cand
+                        or "\\" in cand
+                        or os.path.exists(joined)
+                        or os.path.islink(joined)
+                    ) and not _is_path_within_dir(joined, cwd_real):
+                        return None, f"外置门禁参数软链或路径越出工作目录：{arg}"
+    return argv, ""
+
+
+def _sandbox_gate_fail(msg: str) -> tuple[bool, str, list[dict], str]:
+    return False, msg, [{"name": "verify", "status": "fail", "secs": 0.0, "error": msg[:240]}], "sandbox"
+
+
 def _run_external_verify_gate(
     verify_cmd: str,
     cwd: str,
     *,
     main_repo: str | None = None,
+    allowed_root: str | None = None,
+    sandbox: str = "workspace-write",
+    sandbox_backend: str | SandboxBackend = "auto",
+    state_dir: str | None = None,
+    protect_control_paths: bool | None = None,
+    project_scope: str = "",
     timeout: int = DEFAULT_VERIFY_TIMEOUT,
     progress_cb=None,
 ) -> tuple[bool, str, list[dict], str]:
-    """Run an external host-side verification command outside the agent's control.
+    """Run an external host-side verification command inside a restricted, shell-free sandbox."""
+    eff_sandbox = "workspace-write" if sandbox == "readonly" or sandbox not in _SANDBOX_RANK else sandbox
+    allow_outside = eff_sandbox == "unsafe-full"
+    masked_paths = default_masked_paths(home_dir=os.path.expanduser("~"), state_dir=state_dir)
 
-    Returns `(ok, summary_text, structured_gates, failure_kind)`.
-    """
+    if not cwd or not os.path.isdir(cwd):
+        return _sandbox_gate_fail(f"外置门禁工作目录不存在或无效：{cwd}")
+    cwd_real = os.path.realpath(os.path.abspath(cwd))
+    if not allow_outside:
+        if allowed_root:
+            root_real = os.path.realpath(os.path.abspath(allowed_root))
+            if not _is_same_or_parent_dir(root_real, cwd_real):
+                return _sandbox_gate_fail(f"外置门禁工作目录越出受限边界：{cwd_real}（边界：{root_real}）")
+            dot_git = os.path.join(cwd_real, ".git")
+            if os.path.islink(dot_git) and not _is_path_within_dir(dot_git, root_real):
+                return _sandbox_gate_fail(f"外置门禁拒绝越界 .git 软链：{dot_git}")
+        for mp in masked_paths:
+            if mp and os.path.exists(mp) and _is_same_or_parent_dir(os.path.realpath(mp), cwd_real):
+                return _sandbox_gate_fail(f"外置门禁拒绝在敏感凭据目录内运行：{cwd_real}")
+
+    parsed_argv, cmd_err = _parse_verify_cmd_argv(
+        verify_cmd,
+        cwd_real,
+        allow_outside=allow_outside,
+        forbid_inline_eval=(project_scope.strip().lower() == "group"),
+        masked_paths=masked_paths,
+    )
+    if parsed_argv is None:
+        return _sandbox_gate_fail(cmd_err)
+
     if progress_cb is not None:
         progress_cb("正在运行外置门禁验收…", verify_cmd[:120])
-    env = os.environ.copy()
-    wt_cache_target = os.path.join(os.path.realpath(cwd), ".cache", "target") if cwd else ""
-    wt_cache_populated = False
-    if wt_cache_target and os.path.isdir(wt_cache_target):
-        try:
-            wt_cache_populated = any(name != ".gitignore" for name in os.listdir(wt_cache_target))
-        except OSError:
-            wt_cache_populated = False
-    cur_target = str(env.get("CARGO_TARGET_DIR") or "").strip()
-    if wt_cache_populated:
-        env["CARGO_TARGET_DIR"] = wt_cache_target
-    elif cur_target:
-        if not _is_dir_writable(cur_target) and cwd and _is_dir_writable(cwd):
-            env["CARGO_TARGET_DIR"] = os.path.join(_ensure_workspace_cache_root(cwd), "target")
+
+    resolved_sb: SandboxBackend = (
+        DirectSandbox()
+        if allow_outside
+        else (sandbox_backend if isinstance(sandbox_backend, SandboxBackend) else resolve_sandbox_backend(sandbox_backend))
+    )
+    eff_protect_control = is_protect_control_paths_enabled() if protect_control_paths is None else bool(protect_control_paths)
+
+    env = _build_child_base_env(sandbox=eff_sandbox)
+    if not allow_outside:
+        for key in [k for k in env if k == "GIT_CONFIG_COUNT" or k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+            env.pop(key, None)
+    if eff_sandbox == "workspace-write":
+        env.update(resolve_workspace_cache_env(cwd_real, env, sandbox=eff_sandbox, force_all=True))
     elif main_repo and os.path.isfile(os.path.join(main_repo, "hub", "Cargo.toml")):
         main_real = os.path.realpath(os.path.abspath(main_repo))
         shared_target = os.path.join(main_real, "hub", "target")
         if _is_path_within_dir(shared_target, main_real) and _is_dir_writable(shared_target):
             env["CARGO_TARGET_DIR"] = os.path.realpath(shared_target)
-        elif cwd and _is_dir_writable(cwd):
-            env["CARGO_TARGET_DIR"] = os.path.join(_ensure_workspace_cache_root(cwd), "target")
+    env.update({
+        "AGENCT_WORKDIR": cwd_real,
+        "AGENCT_SANDBOX": eff_sandbox,
+        "AGENCT_ISOLATION": resolved_sb.name,
+        "GIT_TERMINAL_PROMPT": "0",
+        "NO_COLOR": "1",
+        "CLICOLOR": "0",
+        "FORCE_COLOR": "0",
+        "TERM": "dumb",
+    })
+
+    sb_policy = SandboxPolicy(
+        mode=eff_sandbox,
+        workdir=cwd_real,
+        state_paths=(),
+        masked_paths=masked_paths,
+        protect_control_paths=eff_protect_control,
+    )
+    wrapped_argv, wrapped_shell, wrapped_cwd, wrapped_env = resolved_sb.wrap(
+        parsed_argv,
+        shell=False,
+        cwd=cwd_real,
+        env=env,
+        policy=sb_policy,
+    )
+
     started = time.monotonic()
     try:
         proc = subprocess.run(
-            verify_cmd,
-            shell=True,
-            cwd=cwd,
-            env=env,
+            wrapped_argv,
+            shell=wrapped_shell,
+            cwd=wrapped_cwd,
+            env=wrapped_env,
+            stdin=subprocess.DEVNULL,
             text=True,
             capture_output=True,
             timeout=timeout,
@@ -4352,7 +4571,10 @@ def _run_external_verify_gate(
             if first_err:
                 break
     combined = f"{first_err}\n{err}\n{out}"
-    fk = _classify_failure_kind("failed", combined, default="code_verify")
+    sb_block = ""
+    if not parsed_gates and ("read-only file system" in combined.lower() or "sandbox blocked" in combined.lower()):
+        sb_block = detect_sandbox_block("custom", out, err, combined)
+    fk = _classify_failure_kind("failed", combined, blocked_reason=sb_block, default="code_verify")
     gates = parsed_gates or [{"name": "verify", "status": "fail", "secs": elapsed, "error": (first_err or "failed")[:240]}]
     tail_src = json_summary or "\n".join((err or out).splitlines()[-12:])[-1200:]
     summary = f"外置门禁失败（rc={proc.returncode}，{elapsed:.1f}s）：{first_err or 'failed'}"
@@ -4807,8 +5029,11 @@ def _resolve_verify_cmd(verify_cmd: str, repo_dir: str, *, project: dict | None 
     if not raw:
         return ""
     if raw.lower() == "auto":
-        if repo_dir and os.path.isfile(os.path.join(repo_dir, "scripts", "verify.py")):
-            return "python3 scripts/verify.py --auto-e2e-on-ui --json"
+        if repo_dir and os.path.isdir(repo_dir):
+            repo_real = os.path.realpath(os.path.abspath(repo_dir))
+            verify_script = os.path.join(repo_real, "scripts", "verify.py")
+            if os.path.isfile(verify_script) and _is_path_within_dir(verify_script, repo_real):
+                return "python3 scripts/verify.py --auto-e2e-on-ui --json"
         return ""
     return raw
 
@@ -5317,13 +5542,36 @@ def execute_job(
                 if hd_p.returncode == 0:
                     direct_base_commit = hd_p.stdout.strip()
 
-    eff_verify_cmd = _resolve_verify_cmd(
-        verify_cmd, wt.path if wt is not None else exec_workdir, project=project_cfg
-    )
+    verify_target_dir = wt.path if wt is not None else exec_workdir
+    proj_verify_raw = str(project_cfg.get("verify_cmd") or "").strip() if isinstance(project_cfg, dict) else ""
+    verify_scope = str(project_cfg.get("scope") or "").strip().lower() if proj_verify_raw and isinstance(project_cfg, dict) else ""
+    eff_verify_cmd = _resolve_verify_cmd(verify_cmd, verify_target_dir, project=project_cfg)
     max_verify_repairs = max(0, int(verify_retries))
     landed_ok = False
     keep_branch = False
     try:
+        if eff_verify_cmd and eff_sandbox != "readonly":
+            pre_argv, pre_err = _parse_verify_cmd_argv(
+                eff_verify_cmd,
+                verify_target_dir,
+                allow_outside=allow_outside_wd,
+                forbid_inline_eval=(verify_scope == "group"),
+                masked_paths=default_masked_paths(state_dir=state_dir),
+            )
+            if pre_argv is None:
+                keep_branch = bool(wt is not None and wt.branch_only and wt.branch_preexisted)
+                if meta_out is not None:
+                    meta_out["verify_failed"] = True
+                    meta_out["blocked_reason"] = pre_err[:160]
+                _record_receipt(
+                    outcome="blocked",
+                    failure_kind="sandbox",
+                    branch_kept=keep_branch,
+                    head_commit=wt.base_commit[:7] if (keep_branch and wt is not None) else "",
+                    gates=[{"name": "verify", "status": "fail", "secs": 0.0, "error": pre_err[:240]}],
+                    summary=pre_err,
+                )
+                return "failed", f"[verify-gate-failed] {pre_err}", []
         status, content, attachments = _execute_job_inner(
             agent,
             job,
@@ -5370,14 +5618,20 @@ def execute_job(
                             eff_verify_cmd,
                             wt.path,
                             main_repo=wt.main_repo,
+                            allowed_root=wt.path,
+                            sandbox=eff_sandbox,
+                            sandbox_backend=sandbox_backend,
+                            state_dir=state_dir,
+                            protect_control_paths=protect_control_paths,
+                            project_scope=verify_scope,
                             timeout=verify_timeout,
                             progress_cb=progress_cb,
                         )
                         if ok_gate:
                             gate_ok = True
                             break
-                        # Hard guardrail: NEVER burn LLM self-heal rounds on env/auth/timeout failures.
-                        if gate_fk in ("env", "auth", "timeout") or attempt >= max_verify_repairs or cancel_event.is_set():
+                        # Hard guardrail: NEVER burn LLM self-heal rounds on env/auth/sandbox/timeout failures.
+                        if gate_fk in ("env", "auth", "sandbox", "timeout") or attempt >= max_verify_repairs or cancel_event.is_set():
                             break
                         repair_attempts = attempt + 1
                         if progress_cb is not None:
@@ -5465,10 +5719,16 @@ def execute_job(
                         if meta_out is not None:
                             meta_out["verify_failed"] = True
                             meta_out["verify_repair_attempts"] = repair_attempts
+                            if gate_fk == "sandbox":
+                                meta_out["blocked_reason"] = gate_msg.splitlines()[0][:160]
                         retry_note = (
                             f"（已自动修复 {repair_attempts} 次仍未通过）"
                             if repair_attempts > 0
-                            else ("（环境故障已熔断，未触发盲目自修）" if gate_fk in ("env", "auth") else "")
+                            else (
+                                "（门禁沙箱策略已拦截，未触发盲目自修）"
+                                if gate_fk == "sandbox"
+                                else ("（环境故障已熔断，未触发盲目自修）" if gate_fk in ("env", "auth") else "")
+                            )
                         )
                         branch_note = (
                             f"[worktree] 已保留进度分支 {wt.work_branch}（{head_sha}），主工作区未受影响。"
@@ -5476,7 +5736,7 @@ def execute_job(
                             else "[worktree] 隔离工作区已清理，主工作区未受影响。"
                         )
                         _record_receipt(
-                            outcome="failed",
+                            outcome="blocked" if gate_fk == "sandbox" else "failed",
                             failure_kind=gate_fk,
                             branch_kept=kept,
                             head_commit=head_sha,
@@ -5596,15 +5856,23 @@ def execute_job(
             ok_gate, gate_msg, last_gates, gate_fk = _run_external_verify_gate(
                 eff_verify_cmd,
                 exec_workdir,
-                main_repo=exec_workdir,
+                main_repo=resolved_direct_repo or exec_workdir,
+                allowed_root=real_wd or exec_workdir,
+                sandbox=eff_sandbox,
+                sandbox_backend=sandbox_backend,
+                state_dir=state_dir,
+                protect_control_paths=protect_control_paths,
+                project_scope=verify_scope,
                 timeout=verify_timeout,
                 progress_cb=progress_cb,
             )
             if not ok_gate:
                 if meta_out is not None:
                     meta_out["verify_failed"] = True
+                    if gate_fk == "sandbox":
+                        meta_out["blocked_reason"] = gate_msg.splitlines()[0][:160]
                 _record_receipt(
-                    outcome="failed",
+                    outcome="blocked" if gate_fk == "sandbox" else "failed",
                     failure_kind=gate_fk,
                     gates=last_gates,
                     summary=gate_msg.splitlines()[0],
