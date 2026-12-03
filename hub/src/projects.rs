@@ -86,6 +86,14 @@ fn normalize_repo_path(raw: &str) -> Result<String> {
 
 const SHELL_META_OR_GLOB: &str = ";|&><`$(){}*?[]";
 
+fn ensure_valid(ok: bool, msg: &'static str) -> Result<()> {
+    ok.then_some(()).ok_or_else(|| invalid(msg))
+}
+
+fn ensure_perm(ok: bool, msg: &'static str) -> Result<()> {
+    ok.then_some(()).ok_or(Error(StatusCode::FORBIDDEN, msg))
+}
+
 fn is_allowed_py_mod(m: &str) -> bool {
     "unittest pytest py_compile compileall mypy ruff flake8 black coverage"
         .split(' ')
@@ -130,149 +138,164 @@ fn parse_safe_verify_argv(raw: &str) -> Result<Vec<String>> {
     let (mut argv, mut cur, mut in_tok, mut quote) = (Vec::new(), String::new(), false, '\0');
     let mut chars = raw.chars();
     while let Some(ch) = chars.next() {
-        match quote {
-            '\0' => match ch {
-                c if c.is_ascii_whitespace() => {
-                    if in_tok {
-                        argv.push(std::mem::take(&mut cur));
-                        in_tok = false;
-                    }
-                }
-                '\'' | '"' => {
-                    quote = ch;
-                    in_tok = true;
-                }
-                '\\' => {
-                    let nx = chars
-                        .next()
-                        .ok_or_else(|| invalid("verify_cmd trailing escape"))?;
-                    if SHELL_META_OR_GLOB.contains(nx) {
-                        return Err(invalid(
-                            "verify_cmd must not escape shell metacharacters or wildcards",
-                        ));
-                    }
-                    cur.push(nx);
-                    in_tok = true;
-                }
-                c if SHELL_META_OR_GLOB.contains(c) => {
-                    return Err(invalid(
-                        "verify_cmd must not contain shell operators, wildcards, redirection, or subshells",
-                    ));
-                }
-                c => {
-                    cur.push(c);
-                    in_tok = true;
-                }
-            },
-            '\'' => {
-                if ch == '\'' {
-                    quote = '\0';
-                } else {
-                    cur.push(ch);
+        match (quote, ch) {
+            ('\0', c) if c.is_ascii_whitespace() => {
+                if in_tok {
+                    argv.push(std::mem::take(&mut cur));
+                    in_tok = false;
                 }
             }
-            _ => match ch {
-                '"' => quote = '\0',
-                '`' | '$' => return Err(invalid("verify_cmd must not contain command expansion")),
-                '\\' => {
-                    let nx = chars
-                        .next()
-                        .ok_or_else(|| invalid("verify_cmd trailing escape"))?;
-                    if matches!(nx, '`' | '$') {
-                        return Err(invalid("verify_cmd must not contain command expansion"));
-                    }
-                    if !matches!(nx, '"' | '\\') {
-                        cur.push('\\');
-                    }
-                    cur.push(nx);
+            ('\0', '\'' | '"') => (quote, in_tok) = (ch, true),
+            ('\0', '\\') => {
+                let nx = chars
+                    .next()
+                    .filter(|c| !SHELL_META_OR_GLOB.contains(*c))
+                    .ok_or_else(|| invalid("bad escape"))?;
+                cur.push(nx);
+                in_tok = true;
+            }
+            ('\0', c) => {
+                ensure_valid(!SHELL_META_OR_GLOB.contains(c), "forbidden shell operator")?;
+                cur.push(c);
+                in_tok = true;
+            }
+            ('\'', '\'') | ('"', '"') => quote = '\0',
+            ('\'', c) => cur.push(c),
+            (_, '`' | '$') => return Err(invalid("forbidden expansion")),
+            (_, '\\') => {
+                let nx = chars
+                    .next()
+                    .filter(|c| !matches!(c, '`' | '$'))
+                    .ok_or_else(|| invalid("bad escape"))?;
+                if !matches!(nx, '"' | '\\') {
+                    cur.push('\\');
                 }
-                c => cur.push(c),
-            },
+                cur.push(nx);
+            }
+            (_, c) => cur.push(c),
         }
     }
-    if quote != '\0' {
-        return Err(invalid("verify_cmd has unclosed quote"));
-    }
+    ensure_valid(quote == '\0', "unclosed quote")?;
     if in_tok {
         argv.push(cur);
     }
-    if argv.is_empty() || argv.iter().any(|tok| tok.trim().is_empty()) {
-        return Err(invalid(
-            "verify_cmd must not be empty or contain empty arguments",
-        ));
-    }
+    ensure_valid(
+        !argv.is_empty() && argv.iter().all(|t| !t.trim().is_empty()),
+        "empty token",
+    )?;
     Ok(argv)
 }
 
-fn validate_verify_runner(exe: &str, args: &[String]) -> Result<()> {
-    if exe.contains('/') || exe.contains('\\') {
-        let rel = exe.strip_prefix("./").unwrap_or(exe);
-        let ok = !exe.contains('\\')
-            && rel.starts_with("scripts/")
-            && (rel.ends_with(".py") || rel.ends_with(".mjs") || rel.ends_with(".js"));
-        return ok
-            .then_some(())
-            .ok_or_else(|| invalid("verify_cmd path executable must be ./scripts/*.{py,mjs,js}"));
-    }
-    let base = exe.to_ascii_lowercase();
-    if is_python_bin(&base) {
-        let mut idx = 0usize;
-        while idx < args.len() {
-            let a = args[idx].as_str();
-            if let Some(rest) = a.strip_prefix("-m") {
+fn validate_py_verify_args(args: &[String]) -> Result<()> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            let ok = args
+                .get(i + 1)
+                .is_some_and(|s| !s.starts_with('-') && s.ends_with(".py"));
+            return ensure_valid(ok, "bad python target");
+        }
+        if let Some(v) = a.strip_prefix("--check-hash-based-pycs=") {
+            ensure_valid(matches!(v, "default" | "always" | "never"), "bad pycs mode")?;
+            i += 1;
+            continue;
+        }
+        if a == "--check-hash-based-pycs" {
+            let ok = args
+                .get(i + 1)
+                .is_some_and(|v| matches!(v.as_str(), "default" | "always" | "never"));
+            ensure_valid(ok, "bad pycs mode")?;
+            i += 2;
+            continue;
+        }
+        if let Some(sh) = a.strip_prefix('-') {
+            ensure_valid(
+                !sh.is_empty() && !sh.starts_with('-'),
+                "forbidden python option",
+            )?;
+            for (ci, ch) in sh.char_indices() {
+                let rest = &sh[ci + ch.len_utf8()..];
+                if "bBdEIOqRsSuvx".contains(ch) {
+                    continue;
+                }
+                if matches!(ch, 'W' | 'X' | 'Q') {
+                    if rest.is_empty() {
+                        ensure_valid(
+                            args.get(i + 1).is_some_and(|s| !s.is_empty()),
+                            "missing opt val",
+                        )?;
+                        i += 1;
+                    }
+                    break;
+                }
+                ensure_valid(ch == 'm', "forbidden python flag")?;
                 let m = if rest.is_empty() {
-                    args.get(idx + 1).map_or("", String::as_str)
+                    args.get(i + 1).map_or("", String::as_str)
                 } else {
                     rest
                 };
-                return is_allowed_py_mod(m)
-                    .then_some(())
-                    .ok_or_else(|| invalid("python -m module is not in verify allowlist"));
+                return ensure_valid(is_allowed_py_mod(m), "disallowed python -m");
             }
-            if let Some(short) = a.strip_prefix('-') {
-                if short.is_empty() || (!short.starts_with('-') && short.contains('c')) {
-                    return Err(invalid("verify_cmd cannot use inline python -c or stdin"));
-                }
-                idx += 1;
-                continue;
-            }
-            return a
-                .ends_with(".py")
-                .then_some(())
-                .ok_or_else(|| invalid("python verify_cmd target must be a .py script"));
+            i += 1;
+            continue;
         }
-        return Err(invalid("python verify_cmd requires a script or -m module"));
+        return ensure_valid(a.ends_with(".py"), "python target must be .py");
+    }
+    Err(invalid("missing python target"))
+}
+
+fn validate_verify_runner(exe: &str, args: &[String]) -> Result<()> {
+    if exe.contains(['/', '\\']) {
+        let r = exe.strip_prefix("./").unwrap_or(exe);
+        let ok = !exe.contains('\\')
+            && r.starts_with("scripts/")
+            && (r.ends_with(".py") || r.ends_with(".mjs") || r.ends_with(".js"));
+        return ensure_valid(ok, "script must be ./scripts/*.{py,mjs,js}");
+    }
+    let base = exe.to_ascii_lowercase();
+    if is_python_bin(&base) {
+        return validate_py_verify_args(args);
     }
     let sub = args.first().map_or("", String::as_str);
+    let npm_ok = sub == "test"
+        || (sub == "run"
+            && args
+                .get(1)
+                .is_some_and(|s| !s.is_empty() && !s.starts_with('-')));
     match base.as_str() {
         "pytest" => Ok(()),
-        "cargo" if matches!(sub, "test" | "check" | "clippy" | "fmt" | "bench" | "nextest") => Ok(()),
-        "npm" if sub == "test" || (sub == "run" && args.get(1).is_some_and(|s| !s.is_empty() && !s.starts_with('-'))) => Ok(()),
+        "cargo"
+            if "test check clippy fmt bench nextest"
+                .split(' ')
+                .any(|x| x == sub) =>
+        {
+            Ok(())
+        }
+        "npm" if npm_ok => Ok(()),
         "go" if matches!(sub, "test" | "vet") => Ok(()),
         "node" => {
-            let mut has_script = false;
+            let mut has_js = false;
             for a in args {
-                if let Some(short) = a.strip_prefix('-') {
-                    let bad = matches!(a.as_str(), "-" | "-e" | "-p" | "-r" | "--print" | "--require")
+                if let Some(sh) = a.strip_prefix('-') {
+                    let bad = "- -e -p -r --print --require".split(' ').any(|x| x == a)
                         || a.starts_with("--print=")
                         || a.starts_with("--require=")
                         || a.starts_with("--inspect")
-                        || (!short.starts_with('-') && short.chars().any(|c| matches!(c, 'e' | 'p' | 'r')));
-                    if bad {
-                        return Err(invalid("node verify_cmd cannot use eval/print/require/stdin flags"));
-                    }
-                } else if !has_script {
-                    if !(a.ends_with(".js") || a.ends_with(".mjs") || a.ends_with(".cjs")) {
-                        return Err(invalid("node verify_cmd target must be a .js/.mjs/.cjs file"));
-                    }
-                    has_script = true;
+                        || (!sh.starts_with('-')
+                            && sh.chars().any(|c| matches!(c, 'e' | 'p' | 'r')));
+                    ensure_valid(!bad, "forbidden node flag")?;
+                } else if !has_js {
+                    ensure_valid(
+                        a.ends_with(".js") || a.ends_with(".mjs") || a.ends_with(".cjs"),
+                        "bad node script",
+                    )?;
+                    has_js = true;
                 }
             }
-            has_script.then_some(()).ok_or_else(|| invalid("node verify_cmd requires a script file"))
+            ensure_valid(has_js, "missing node script")
         }
-        _ => Err(invalid(
-            "verify_cmd must use an allowlisted runner (python3, pytest, cargo, npm, node, go, or ./scripts/*.py)",
-        )),
+        _ => Err(invalid("disallowed verify runner")),
     }
 }
 
@@ -281,35 +304,33 @@ pub fn normalize_verify_cmd(raw: Option<&str>) -> Result<String> {
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
-        return Err(invalid("verify_cmd must be <=512 non-control characters"));
-    }
+    ensure_valid(
+        trimmed.len() <= 512 && !trimmed.chars().any(char::is_control),
+        "invalid verify_cmd",
+    )?;
     if trimmed.eq_ignore_ascii_case("auto") {
         return Ok("auto".to_owned());
     }
     let argv = parse_safe_verify_argv(trimmed)?;
     let exe = argv[0].trim();
-    if exe.is_empty()
-        || exe.starts_with('-')
-        || exe.starts_with('@')
-        || is_unsafe_rel_or_abs_arg(exe)
-    {
-        return Err(invalid(
-            "verify_cmd executable must be a safe workspace-scoped command",
-        ));
-    }
+    ensure_valid(
+        !exe.is_empty() && !exe.starts_with(['-', '@']) && !is_unsafe_rel_or_abs_arg(exe),
+        "unsafe exe",
+    )?;
+    let is_py = is_python_bin(&exe.to_ascii_lowercase());
     for arg in &argv[1..] {
-        let flag_key = arg.split_once('=').map_or(arg.as_str(), |(k, _)| k);
-        if arg.starts_with('@') || is_forbidden_verify_flag(flag_key) {
-            return Err(invalid(
-                "verify_cmd cannot use inline code evaluation, config override, or wrapper flags",
-            ));
-        }
-        if has_unsafe_arg_path(arg) {
-            return Err(invalid(
-                "verify_cmd arguments must stay within workspace-relative paths",
-            ));
-        }
+        let fk = arg.split_once('=').map_or(arg.as_str(), |(k, _)| k);
+        let py_bad = is_py
+            && (arg.starts_with("-c")
+                || arg
+                    .strip_prefix("-m")
+                    .is_some_and(|r| !r.is_empty() && !is_allowed_py_mod(r)));
+        let bad = arg == "-"
+            || arg.starts_with('@')
+            || is_forbidden_verify_flag(fk)
+            || py_bad
+            || has_unsafe_arg_path(arg);
+        ensure_valid(!bad, "forbidden verify_cmd argument")?;
     }
     validate_verify_runner(exe, &argv[1..])?;
     Ok(trimmed.to_owned())
@@ -421,6 +442,46 @@ pub fn resolve_project_sync(
         .optional()?)
 }
 
+fn find_deleted_tombstone(
+    conn: &Connection,
+    uid: &str,
+    q: &str,
+) -> Result<Option<(bool, String, String)>> {
+    let mut st = conn.prepare("SELECT user_id, detail FROM audit_logs WHERE action='project_delete' ORDER BY id DESC LIMIT 100")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (ruid, det) = row?;
+        let Some(v) = serde_json::from_str::<Value>(&det).ok() else {
+            continue;
+        };
+        let hit = ["name", "id"]
+            .iter()
+            .any(|k| v[*k].as_str().is_some_and(|s| s.eq_ignore_ascii_case(q)));
+        let sc = v["scope"].as_str().unwrap_or("personal");
+        if hit && (ruid == uid || sc == "group") {
+            return Ok(Some((
+                ruid == uid,
+                sc.into(),
+                v["verify_cmd"].as_str().unwrap_or("").into(),
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn active_user_admin(conn: &Connection, uid: &str) -> Result<bool> {
+    let (adm, st): (bool, String) = conn
+        .query_row(
+            "SELECT is_admin, status FROM users WHERE id=?1",
+            [uid],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Error(StatusCode::FORBIDDEN, "user not found"))?;
+    ensure_perm(st == "active", "account disabled")?;
+    Ok(adm)
+}
+
 pub async fn upsert_project_service(
     hub: &Hub,
     user_id: &str,
@@ -435,121 +496,76 @@ pub async fn upsert_project_from_source(
     input: SaveProjectInput,
     unpriv: bool,
 ) -> Result<ProjectView> {
-    let has_verify_in = input.verify_cmd.is_some();
-    let name = normalize_project_name(&input.name)?;
-    let req_scope = match input.scope.as_deref().map(str::trim) {
-        None | Some("") => None,
+    let (has_vc, name, repo_path) = (
+        input.verify_cmd.is_some(),
+        normalize_project_name(&input.name)?,
+        normalize_repo_path(&input.repo_path)?,
+    );
+    let req_sc = match input
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
         Some(s @ ("personal" | "group")) => Some(s.to_owned()),
-        Some(_) => return Err(invalid("project scope must be 'personal' or 'group'")),
+        Some(_) => return Err(invalid("invalid project scope")),
     };
-    let repo_path = normalize_repo_path(&input.repo_path)?;
-    let req_branch = input
+    let req_br = input
         .base_branch
         .as_deref()
         .map(str::trim)
         .filter(|b| !b.is_empty())
         .map(normalize_branch_name)
         .transpose()?;
-    let req_verify = input
+    let req_vc = input
         .verify_cmd
         .as_deref()
         .map(|v| normalize_verify_cmd(Some(v)))
         .transpose()?;
-    let req_node = input
+    let req_nd = input
         .node_id
         .as_deref()
         .map(|s| truncate_bytes(s.trim(), 64));
-
     let uid = user_id.to_owned();
-    let project = hub
-        .db
-        .write(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (is_admin, status): (bool, String) = tx
-                .query_row("SELECT is_admin, status FROM users WHERE id = ?1", [&uid], |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)))
-                .optional()?
-                .ok_or(Error(StatusCode::FORBIDDEN, "user not found"))?;
-            if status != "active" {
-                return Err(Error(StatusCode::FORBIDDEN, "account disabled"));
-            }
-            let existing: Option<(String, String, String, String, String)> = tx
-                .query_row(
-                    "SELECT id, scope, node_id, base_branch, verify_cmd FROM projects WHERE owner_id=?1 AND lower(name)=lower(?2)",
-                    params![uid, name],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()?;
-            let scope = req_scope.or_else(|| existing.as_ref().map(|e| e.1.clone())).unwrap_or_else(|| "personal".into());
-            let node_id = req_node.or_else(|| existing.as_ref().map(|e| e.2.clone())).unwrap_or_default();
-            let base_branch = req_branch.or_else(|| existing.as_ref().map(|e| e.3.clone()).filter(|b| !b.is_empty())).unwrap_or_else(|| "master".into());
-            let verify_cmd = match req_verify {
-                Some(v) => v,
-                None => existing.as_ref().filter(|e| !e.4.trim().is_empty()).map(|e| normalize_verify_cmd(Some(&e.4))).transpose()?.unwrap_or_default(),
-            };
-            let prev_grp = existing.as_ref().is_some_and(|e| e.1 == "group");
-            let prev_grp_gate = prev_grp && existing.as_ref().is_some_and(|e| !e.4.trim().is_empty());
-            if unpriv && (scope == "group" || prev_grp || has_verify_in) {
-                return Err(Error(StatusCode::FORBIDDEN, "unprivileged channel cannot modify shared projects or verify_cmd"));
-            }
-            if !is_admin && ((scope == "group" && !verify_cmd.is_empty()) || prev_grp_gate) {
-                return Err(Error(StatusCode::FORBIDDEN, "only admins may configure verify_cmd on shared group projects"));
-            }
-            if scope == "group" && tx.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE scope='group' AND lower(name)=lower(?1) AND owner_id!=?2)", params![name, uid], |r| r.get::<_, bool>(0))? {
-                return Err(Error(if is_admin { StatusCode::CONFLICT } else { StatusCode::FORBIDDEN }, "a shared group project with this name already exists"));
-            }
-            let now = now_unix();
-            let id = if let Some((eid, ..)) = existing {
-                tx.execute(
-                    "UPDATE projects
-                     SET scope = ?2, name = ?3, node_id = ?4, repo_path = ?5,
-                         base_branch = ?6, verify_cmd = ?7, updated_at = ?8
-                     WHERE id = ?1 AND owner_id = ?9",
-                    params![
-                        eid,
-                        scope,
-                        name,
-                        node_id,
-                        repo_path,
-                        base_branch,
-                        verify_cmd,
-                        now,
-                        uid
-                    ],
-                )?;
-                eid
-            } else {
-                let nid = format!("prj_{}", &Uuid::new_v4().simple().to_string()[..10]);
-                tx.execute(
-                    "INSERT INTO projects(id, owner_id, scope, name, node_id, repo_path, base_branch, verify_cmd, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
-                    params![
-                        nid,
-                        uid,
-                        scope,
-                        name,
-                        node_id,
-                        repo_path,
-                        base_branch,
-                        verify_cmd,
-                        now
-                    ],
-                )?;
-                nid
-            };
-            record_audit(
-                &tx,
-                &uid,
-                "project_upsert",
-                "ok",
-                &format!("Saved project {name}"),
-                &format!("id={id} scope={scope} path={repo_path} branch={base_branch}"),
-            )?;
-            let view = get_project_sync(&tx, &uid, &id)?.ok_or_else(denied)?;
-            tx.commit()?;
-            Ok(view)
-        })
-        .await?;
-
+    let project = hub.db.write(move |conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let is_admin = active_user_admin(&tx, &uid)?;
+        let id_hit: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE lower(id)=lower(?1) AND owner_id!=?2)", params![name, uid], |r| r.get(0))?;
+        ensure_perm(!id_hit, "project name collides with project id")?;
+        let ex: Option<(String, String, String, String, String)> = tx
+            .query_row("SELECT id, scope, node_id, base_branch, verify_cmd FROM projects WHERE owner_id=?1 AND lower(name)=lower(?2)", params![uid, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .optional()?;
+        let tomb = if ex.is_none() { find_deleted_tombstone(&tx, &uid, &name)? } else { None };
+        let (t_grp, t_gate) = (tomb.as_ref().is_some_and(|t| t.1 == "group"), tomb.as_ref().is_some_and(|t| !t.2.trim().is_empty()));
+        let sc = req_sc.or_else(|| ex.as_ref().map(|e| e.1.clone())).or_else(|| tomb.as_ref().filter(|t| t.0 && is_admin && t_grp).map(|t| t.1.clone())).unwrap_or_else(|| "personal".into());
+        let nd = req_nd.or_else(|| ex.as_ref().map(|e| e.2.clone())).unwrap_or_default();
+        let br = req_br.or_else(|| ex.as_ref().map(|e| e.3.clone()).filter(|b| !b.is_empty())).unwrap_or_else(|| "master".into());
+        let vc = match req_vc {
+            Some(v) => v,
+            None => ex.as_ref().map(|e| e.4.as_str()).or_else(|| tomb.as_ref().filter(|t| t.0).map(|t| t.2.as_str())).filter(|s| !s.trim().is_empty()).map(|s| normalize_verify_cmd(Some(s))).transpose()?.unwrap_or_default(),
+        };
+        let prev_grp = ex.as_ref().is_some_and(|e| e.1 == "group");
+        let prev_grp_gate = (prev_grp && ex.as_ref().is_some_and(|e| !e.4.trim().is_empty())) || (t_grp && t_gate && sc == "group");
+        ensure_perm(!(unpriv && (sc == "group" || prev_grp || has_vc || t_grp || t_gate)), "unprivileged project mutation")?;
+        ensure_perm(is_admin || !((sc == "group" && !vc.is_empty()) || prev_grp_gate), "admin required for group gate")?;
+        if sc == "group" && tx.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE scope='group' AND lower(name)=lower(?1) AND owner_id!=?2)", params![name, uid], |r| r.get::<_, bool>(0))? {
+            return Err(Error(if is_admin { StatusCode::CONFLICT } else { StatusCode::FORBIDDEN }, "group project exists"));
+        }
+        let now = now_unix();
+        let id = if let Some((eid, ..)) = ex {
+            tx.execute("UPDATE projects SET scope=?2, name=?3, node_id=?4, repo_path=?5, base_branch=?6, verify_cmd=?7, updated_at=?8 WHERE id=?1 AND owner_id=?9", params![eid, sc, name, nd, repo_path, br, vc, now, uid])?;
+            eid
+        } else {
+            let nid = format!("prj_{}", &Uuid::new_v4().simple().to_string()[..10]);
+            tx.execute("INSERT INTO projects VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)", params![nid, uid, sc, name, nd, repo_path, br, vc, now])?;
+            nid
+        };
+        record_audit(&tx, &uid, "project_upsert", "ok", &format!("Saved project {name}"), &format!("id={id} scope={sc} path={repo_path} branch={br}"))?;
+        let view = get_project_sync(&tx, &uid, &id)?.ok_or_else(denied)?;
+        tx.commit()?;
+        Ok(view)
+    }).await?;
     hub.events.emit(
         user_id,
         "project",
@@ -566,49 +582,26 @@ pub async fn delete_project_from_source(
     hub: &Hub,
     user_id: &str,
     project_id: &str,
-    unprivileged_source: bool,
+    unpriv: bool,
 ) -> Result<()> {
-    let uid = user_id.to_owned();
-    let pid = project_id.trim().to_owned();
-    if pid.is_empty() {
-        return Err(invalid("project_id is required"));
-    }
-    hub.db
-        .write(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let row: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT name, scope FROM projects WHERE id = ?1 AND owner_id = ?2",
-                    params![pid, uid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((name, scope)) = row else {
-                return Err(denied());
-            };
-            if unprivileged_source && scope == "group" {
-                return Err(Error(
-                    StatusCode::FORBIDDEN,
-                    "unprivileged channel cannot delete shared group projects",
-                ));
-            }
-            tx.execute(
-                "DELETE FROM projects WHERE id = ?1 AND owner_id = ?2",
-                params![pid, uid],
-            )?;
-            record_audit(
-                &tx,
-                &uid,
-                "project_delete",
-                "ok",
-                &format!("Deleted project {name}"),
-                &pid,
-            )?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await?;
-
+    let (uid, pid) = (user_id.to_owned(), project_id.trim().to_owned());
+    ensure_valid(!pid.is_empty(), "project_id is required")?;
+    hub.db.write(move |conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let is_admin = active_user_admin(&tx, &uid)?;
+        let (name, sc, vc): (String, String, String) = tx
+            .query_row("SELECT name, scope, verify_cmd FROM projects WHERE id=?1 AND owner_id=?2", params![pid, uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?.ok_or_else(denied)?;
+        let gated = !vc.trim().is_empty();
+        ensure_perm(!((unpriv && (sc == "group" || gated)) || (!is_admin && sc == "group" && gated)), "delete forbidden")?;
+        let busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE project_id=?1 AND status IN ('pending','running')) OR EXISTS(SELECT 1 FROM goals WHERE project_id=?1 AND status NOT IN ('done','canceled'))", [&pid], |r| r.get(0))?;
+        if busy { return Err(Error(StatusCode::CONFLICT, "project bound to active task or goal")); }
+        tx.execute("DELETE FROM projects WHERE id=?1 AND owner_id=?2", params![pid, uid])?;
+        let det = json!({"id": pid, "name": name, "scope": sc, "verify_cmd": vc}).to_string();
+        tx.execute("INSERT INTO audit_logs(user_id, action, status, title, detail, created_at) VALUES (?1, 'project_delete', 'ok', ?2, ?3, ?4)", params![uid, truncate_bytes(&format!("Deleted project {name}"), 120), det, now_unix()])?;
+        tx.commit()?;
+        Ok(())
+    }).await?;
     hub.events.emit(
         user_id,
         "project",

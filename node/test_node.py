@@ -4246,6 +4246,34 @@ time.sleep(10)
                 self.assertEqual(fk_fj, "code_verify")
                 self.assertTrue(any(g["status"] == "fail" for g in gates_fj))
 
+    def test_python_gate_runner_value_options_and_attached_c_cannot_bypass_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as ws_dir:
+            os.makedirs(os.path.join(ws_dir, "scripts"), exist_ok=True)
+            with open(os.path.join(ws_dir, "scripts", "ok.py"), "w", encoding="utf-8") as fh:
+                fh.write("print('ok')\n")
+            blocked_variants = (
+                "python3 -X utf8 -c 'print(1)'",
+                "python3 -W ignore -m http.server",
+                "python3 -cprint(1)",
+                "python3 -ucprint(1)",
+                "python3 -W ignore.py -c 'print(1)'",
+                "python3 -W ignore.py -m http.server",
+                "python3 -X utf8 -m pip install evil",
+                "python3 --check-hash-based-pycs default -m http.server",
+                "python3 --check-hash-based-pycs=always -c 'print(1)'",
+            )
+            for cmd in blocked_variants:
+                argv, err = node._parse_verify_cmd_argv(cmd, ws_dir)
+                self.assertIsNone(argv, msg=f"expected bypass to be blocked: {cmd}")
+                self.assertTrue(err)
+
+            ok_argv, ok_err = node._parse_verify_cmd_argv(
+                "python3 -X utf8 -W ignore --check-hash-based-pycs default -m unittest discover -s node -p 'test_*.py' -v",
+                ws_dir,
+            )
+            self.assertIsNotNone(ok_argv, msg=ok_err)
+            self.assertEqual(ok_err, "")
+
 
 if __name__ == "__main__":
     unittest.main()

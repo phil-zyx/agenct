@@ -1578,10 +1578,9 @@ async fn dispatch_to_node(
                     } => {
                         if let Some(bound_gp) = gp {
                             if eff_project.as_deref().is_some_and(|p| p != bound_gp) {
-                                tx.commit()?;
+                                tx.rollback()?;
                                 return Ok((
-                                    Err("派单指定项目与 Goal 绑定权威项目不一致，禁止绕过目标门禁"
-                                        .to_owned()),
+                                    Err("派单指定项目与 Goal 绑定权威项目不一致".into()),
                                     None,
                                 ));
                             }
@@ -1598,16 +1597,13 @@ async fn dispatch_to_node(
                 }
             }
             if let Some(ref pid) = eff_project {
-                match crate::projects::get_authoritative_project_for_exec_sync(&tx, &uid, pid)? {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        tx.commit()?;
-                        return Ok((Err("关联项目非群体共享或访问权限已撤销".to_owned()), None));
-                    }
-                    Err(reason) => {
-                        tx.commit()?;
-                        return Ok((Err(reason.to_owned()), None));
-                    }
+                let auth_res =
+                    crate::projects::get_authoritative_project_for_exec_sync(&tx, &uid, pid)?;
+                if let Err(msg) =
+                    auth_res.and_then(|o| o.ok_or("关联项目非群体共享或访问权限已撤销"))
+                {
+                    tx.rollback()?;
+                    return Ok((Err(msg.to_owned()), None));
                 }
             }
             if require_elevation {

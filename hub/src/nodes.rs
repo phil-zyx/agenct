@@ -1540,39 +1540,20 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
                 Some(pid) => match crate::projects::get_authoritative_project_for_exec_sync(&tx, &uid, pid)? {
                     Ok(proj_opt) => proj_opt,
                     Err(reason) => {
+                        let gate = crate::receipt::GateReceipt { name: "project_policy".into(), status: "fail".into(), secs: 0.0, error: reason.into() };
                         let rec = crate::receipt::serialize_receipt(&crate::receipt::TaskReceipt {
-                            outcome: "blocked".into(),
-                            failure_kind: "sandbox".into(),
-                            gates: vec![crate::receipt::GateReceipt {
-                                name: "project_policy".into(),
-                                status: "fail".into(),
-                                secs: 0.0,
-                                error: reason.into(),
-                            }],
-                            summary: reason.into(),
-                            ..Default::default()
+                            outcome: "blocked".into(), failure_kind: "sandbox".into(), gates: vec![gate], summary: reason.into(), ..Default::default()
                         });
                         tx.execute(
-                            "UPDATE tasks SET status='failed', result=?2, blocked_reason=?2, receipt_json=?3,
-                                    revision=MIN(MAX(revision,0),9223372036854775806)+1, updated_at=?4
-                             WHERE id=?1 AND status='running'",
+                            "UPDATE tasks SET status='failed', result=?2, blocked_reason=?2, receipt_json=?3, revision=MIN(MAX(revision,0),9223372036854775806)+1, updated_at=?4 WHERE id=?1 AND status='running'",
                             params![task_id, reason, rec, now],
                         )?;
                         tx.execute(
-                            "UPDATE node_jobs SET status='failed', lease_hash=NULL, lease_until=NULL,
-                                    stage='project_gate_blocked', updated_at=?2
-                             WHERE task_id=?1 AND status IN ('queued','running')",
+                            "UPDATE node_jobs SET status='failed', lease_hash=NULL, lease_until=NULL, stage='project_gate_blocked', updated_at=?2 WHERE task_id=?1 AND status IN ('queued','running')",
                             params![task_id, now],
                         )?;
-                        let blocked_goal = crate::goals::abort_goal_task_with_mode_sync(
-                            &tx, Some(&uid), &task_id, "sandbox", reason, true, now,
-                        )?;
-                        failed_tasks.push(OrphanedTaskFailure {
-                            owner_id: uid,
-                            requester_id,
-                            task_id,
-                            blocked_goal,
-                        });
+                        let blocked_goal = crate::goals::abort_goal_task_with_mode_sync(&tx, Some(&uid), &task_id, "sandbox", reason, true, now)?;
+                        failed_tasks.push(OrphanedTaskFailure { owner_id: uid, requester_id, task_id, blocked_goal });
                         tx.commit()?;
                         return Ok((None, failed_tasks));
                     }
