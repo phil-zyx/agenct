@@ -1481,14 +1481,16 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
                 effort: String,
                 sandbox: String,
                 authorization: String,
+                requester_id: String,
             }
             let pending: Option<PendingJob> = tx
                 .query_row(
                     "SELECT j.task_id, j.task_revision, t.title, t.instruction, t.thread_id,
-                            t.project_id, t.target_branch,
-                            j.agent, j.role, j.model, j.effort, j.sandbox, j.authorization
+                            COALESCE(g.project_id, t.project_id), t.target_branch,
+                            j.agent, j.role, j.model, j.effort, j.sandbox, j.authorization, t.requester_id
                      FROM node_jobs j
                      JOIN tasks t ON t.id = j.task_id
+                     LEFT JOIN goals g ON g.id = t.goal_id
                      WHERE j.user_id = ?1 AND j.node_id = ?2
                        AND j.status = 'queued' AND t.status = 'running' AND t.revision = j.task_revision
                      ORDER BY j.updated_at ASC LIMIT 1",
@@ -1508,6 +1510,7 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
                             effort: r.get(10)?,
                             sandbox: r.get(11)?,
                             authorization: r.get(12)?,
+                            requester_id: r.get(13)?,
                         })
                     },
                 )
@@ -1526,14 +1529,54 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
                 effort: job_effort,
                 sandbox: job_sandbox,
                 authorization: job_authorization,
+                requester_id,
             }) = pending
             else {
                 tx.commit()?;
                 return Ok((None, failed_tasks));
             };
-            let project = match project_id.as_deref() {
-                Some(pid) => crate::projects::get_project_sync(&tx, &uid, pid)?,
+            let project = match project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 None => None,
+                Some(pid) => match crate::projects::get_authoritative_project_for_exec_sync(&tx, &uid, pid)? {
+                    Ok(proj_opt) => proj_opt,
+                    Err(reason) => {
+                        let rec = crate::receipt::serialize_receipt(&crate::receipt::TaskReceipt {
+                            outcome: "blocked".into(),
+                            failure_kind: "sandbox".into(),
+                            gates: vec![crate::receipt::GateReceipt {
+                                name: "project_policy".into(),
+                                status: "fail".into(),
+                                secs: 0.0,
+                                error: reason.into(),
+                            }],
+                            summary: reason.into(),
+                            ..Default::default()
+                        });
+                        tx.execute(
+                            "UPDATE tasks SET status='failed', result=?2, blocked_reason=?2, receipt_json=?3,
+                                    revision=MIN(MAX(revision,0),9223372036854775806)+1, updated_at=?4
+                             WHERE id=?1 AND status='running'",
+                            params![task_id, reason, rec, now],
+                        )?;
+                        tx.execute(
+                            "UPDATE node_jobs SET status='failed', lease_hash=NULL, lease_until=NULL,
+                                    stage='project_gate_blocked', updated_at=?2
+                             WHERE task_id=?1 AND status IN ('queued','running')",
+                            params![task_id, now],
+                        )?;
+                        let blocked_goal = crate::goals::abort_goal_task_with_mode_sync(
+                            &tx, Some(&uid), &task_id, "sandbox", reason, true, now,
+                        )?;
+                        failed_tasks.push(OrphanedTaskFailure {
+                            owner_id: uid,
+                            requester_id,
+                            task_id,
+                            blocked_goal,
+                        });
+                        tx.commit()?;
+                        return Ok((None, failed_tasks));
+                    }
+                },
             };
             let (detected_default, _) = extract_node_detected_agents(&node_caps);
             let requested_or_default = if !job_agent.trim().is_empty() {
@@ -1725,6 +1768,7 @@ pub async fn work(
             "target_branch": target_branch,
             "project": project.map(|p| json!({
                 "id": p.id,
+                "owner_id": p.owner_id,
                 "name": p.name,
                 "scope": p.scope,
                 "repo_path": p.repo_path,

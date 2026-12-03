@@ -153,7 +153,19 @@ async fn shared_project_rejects_poisoned_verify_cmd_while_accepting_safe_command
         "bash scripts/verify.sh",
         "git config --global credential.helper store",
         "python3 -c 'import os; os.system(\"id\")'",
+        "python3 -Ic 'import os'",
+        "python3 -m pip install evil",
         "node -e 'process.exit(0)'",
+        "node -p '1'",
+        "busybox sh -c 'id'",
+        "./scripts/verify.sh",
+        "cargo run",
+        "npm exec evil",
+        "go test -exec /bin/sh ./...",
+        "pytest *",
+        "python3 \"\"",
+        "pytest -o/tmp/outside",
+        "cargo test -C../outside",
         "python3 ../outside.py",
         "python3 /tmp/outside.py",
         "python3 ~/.ssh/id_rsa",
@@ -208,6 +220,236 @@ async fn shared_project_rejects_poisoned_verify_cmd_while_accepting_safe_command
             "expected safe verify_cmd `{good_cmd}` to succeed, got {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn shared_project_enforces_admin_privilege_source_boundary_and_exec_time_authority() {
+    let hub = Hub::open(test_config("https://git.example.com")).unwrap();
+    let (alice_cookie, alice_csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+    let (bob_cookie, bob_csrf) = seed_user(&hub, "u-bob", "bob", "Bob", false).await;
+    let router = app(hub.clone());
+
+    let (_, node_body) = req_json(
+        &router,
+        "POST",
+        "/api/nodes",
+        Some(&bob_cookie),
+        Some(&bob_csrf),
+        Some(json!({"id": "bob-node", "name": "BobNode", "kind": "pc", "default_agent": "codex", "allowed_agents": ["codex"]})),
+    )
+    .await;
+    let bob_node_tok = node_body["token"].as_str().unwrap().to_owned();
+    let _ = node_poll_work(
+        &router,
+        &bob_node_tok,
+        Some("kind:pc | agent:codex | worktree:1"),
+    )
+    .await;
+
+    // 1) Non-admin (Bob) CANNOT register a group project with verify_cmd, nor promote a personal gated project to group.
+    let (st_bob_grp_gate, _) = req_json(
+        &router,
+        "POST",
+        "/api/projects",
+        Some(&bob_cookie),
+        Some(&bob_csrf),
+        Some(json!({
+            "name": "bob-shared",
+            "scope": "group",
+            "repo_path": "bob-shared",
+            "verify_cmd": "pytest -q"
+        })),
+    )
+    .await;
+    assert_eq!(st_bob_grp_gate, StatusCode::FORBIDDEN);
+
+    let (st_bob_priv, _) = req_json(
+        &router,
+        "POST",
+        "/api/projects",
+        Some(&bob_cookie),
+        Some(&bob_csrf),
+        Some(json!({
+            "name": "bob-promote",
+            "scope": "personal",
+            "repo_path": "bob-promote",
+            "verify_cmd": "pytest -q"
+        })),
+    )
+    .await;
+    assert_eq!(st_bob_priv, StatusCode::OK);
+
+    let (st_bob_promote, _) = req_json(
+        &router,
+        "POST",
+        "/api/projects",
+        Some(&bob_cookie),
+        Some(&bob_csrf),
+        Some(json!({
+            "name": "bob-promote",
+            "scope": "group",
+            "repo_path": "bob-promote"
+        })),
+    )
+    .await;
+    assert_eq!(st_bob_promote, StatusCode::FORBIDDEN);
+
+    // 2) Admin (Alice) creates shared project `agenct` with gate; partial update preserves scope & verify_cmd;
+    //    Bob CANNOT create a same-name group project (even with empty verify_cmd) to shadow Alice's gate!
+    let (st_alice_grp, alice_grp) = req_json(
+        &router,
+        "POST",
+        "/api/projects",
+        Some(&alice_cookie),
+        Some(&alice_csrf),
+        Some(json!({
+            "name": "agenct",
+            "scope": "group",
+            "repo_path": "agenct",
+            "base_branch": "master",
+            "verify_cmd": "python3 scripts/verify.py --auto-e2e-on-ui --json"
+        })),
+    )
+    .await;
+    assert_eq!(st_alice_grp, StatusCode::OK);
+    let grp_id = alice_grp["id"].as_str().unwrap().to_owned();
+
+    let (st_partial, partial_proj) = req_json(
+        &router,
+        "POST",
+        "/api/projects",
+        Some(&alice_cookie),
+        Some(&alice_csrf),
+        Some(json!({
+            "name": "agenct",
+            "repo_path": "agenct",
+            "base_branch": "main"
+        })),
+    )
+    .await;
+    assert_eq!(st_partial, StatusCode::OK);
+    assert_eq!(partial_proj["scope"], "group");
+    assert_eq!(
+        partial_proj["verify_cmd"],
+        "python3 scripts/verify.py --auto-e2e-on-ui --json"
+    );
+
+    let (st_bob_shadow, _) = req_json(
+        &router,
+        "POST",
+        "/api/projects",
+        Some(&bob_cookie),
+        Some(&bob_csrf),
+        Some(json!({
+            "name": "AGENCT",
+            "scope": "group",
+            "repo_path": "decoy-agenct"
+        })),
+    )
+    .await;
+    assert_eq!(st_bob_shadow, StatusCode::FORBIDDEN);
+
+    // 3) Unprivileged source (IM / headless background channel) cannot modify/delete group projects or set verify_cmd.
+    let unpriv_err = agenct_hub::projects::upsert_project_from_source(
+        &hub,
+        "u-alice",
+        agenct_hub::projects::SaveProjectInput {
+            name: "agenct".into(),
+            scope: Some("group".into()),
+            repo_path: "agenct".into(),
+            verify_cmd: Some("pytest -q".into()),
+            ..Default::default()
+        },
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(unpriv_err.0, StatusCode::FORBIDDEN);
+
+    let unpriv_del_err =
+        agenct_hub::projects::delete_project_from_source(&hub, "u-alice", &grp_id, true)
+            .await
+            .unwrap_err();
+    assert_eq!(unpriv_del_err.0, StatusCode::FORBIDDEN);
+
+    // 4) Unsafe repo_path traversal (`..` / `~`) is rejected.
+    for bad_rp in ["../outside", "sub/../../etc", "~/.ssh"] {
+        let (st_rp, _) = req_json(
+            &router,
+            "POST",
+            "/api/projects",
+            Some(&alice_cookie),
+            Some(&alice_csrf),
+            Some(json!({"name": "bad-rp", "scope": "personal", "repo_path": bad_rp})),
+        )
+        .await;
+        assert_eq!(st_rp, StatusCode::BAD_REQUEST, "repo_path={bad_rp}");
+    }
+
+    // 5) Execution-time TOCTOU / revocation & poisoned DB row fail-closed:
+    //    Enqueue a task for Bob bound to Alice's `group` project, then Alice downgrades `agenct` to `personal`
+    //    BEFORE Bob's node polls `/node/v1/work` -> must NOT hand out a lease with `project: null`, must fail-closed!
+    let grp_for_bob = grp_id.clone();
+    let (bob_tid, _) = hub
+        .db
+        .write(move |conn| {
+            agenct_hub::nodes::create_task_and_enqueue_with_options_sync(
+                conn,
+                "u-bob",
+                "u-bob",
+                "bob-node",
+                "Work on revoked shared repo",
+                "Edit code",
+                "manual",
+                agenct_hub::nodes::EnqueueOptions {
+                    project_id: Some(&grp_for_bob),
+                    agent: "codex",
+                    ..Default::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+
+    let (st_revoke, _) = req_json(
+        &router,
+        "POST",
+        "/api/projects",
+        Some(&alice_cookie),
+        Some(&alice_csrf),
+        Some(json!({
+            "name": "agenct",
+            "scope": "personal",
+            "repo_path": "agenct"
+        })),
+    )
+    .await;
+    assert_eq!(st_revoke, StatusCode::OK);
+
+    let (st_poll, poll_body) = node_poll_work(&router, &bob_node_tok, None).await;
+    assert_eq!(st_poll, StatusCode::OK);
+    assert!(
+        poll_body["job"].is_null(),
+        "revoked shared project task must NOT be leased without gate: {poll_body}"
+    );
+
+    let (task_st, rec_json): (String, String) = hub
+        .db
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT status, receipt_json FROM tasks WHERE id = ?1",
+                [&bob_tid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(task_st, "failed");
+    assert!(rec_json.contains("\"outcome\":\"blocked\""), "{rec_json}");
+    assert!(
+        rec_json.contains("\"failure_kind\":\"sandbox\""),
+        "{rec_json}"
+    );
 }
 
 #[tokio::test]

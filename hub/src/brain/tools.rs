@@ -1381,6 +1381,7 @@ async fn apply_manage_project(ctx: &TurnContext<'_>, call: &ToolCall) -> Result<
     let hub = ctx.hub;
     let user_id = ctx.user_id;
     let tool = "manage_project";
+    let unpriv = ctx.from_im || ctx.allowed_tools.is_some();
     let action = call
         .action
         .as_deref()
@@ -1402,7 +1403,7 @@ async fn apply_manage_project(ctx: &TurnContext<'_>, call: &ToolCall) -> Result<
                 base_branch: call.base_branch.clone(),
                 verify_cmd: call.verify_cmd.clone(),
             };
-            match crate::projects::upsert_project_service(hub, user_id, input).await {
+            match crate::projects::upsert_project_from_source(hub, user_id, input, unpriv).await {
                 Ok(p) => Ok(ToolOutcome::done(
                     tool,
                     format!(
@@ -1425,7 +1426,7 @@ async fn apply_manage_project(ctx: &TurnContext<'_>, call: &ToolCall) -> Result<
                 .or(call.project.as_deref())
                 .unwrap_or("")
                 .trim();
-            match crate::projects::delete_project_service(hub, user_id, pid).await {
+            match crate::projects::delete_project_from_source(hub, user_id, pid, unpriv).await {
                 Ok(()) => Ok(ToolOutcome::done(tool, format!("已删除项目 `{pid}`。"))),
                 Err(err) => Ok(ToolOutcome::failed(
                     tool,
@@ -1575,8 +1576,16 @@ async fn dispatch_to_node(
                         artifact_branch: gb,
                         thread_id: gt,
                     } => {
-                        if eff_project.is_none() {
-                            eff_project = gp;
+                        if let Some(bound_gp) = gp {
+                            if eff_project.as_deref().is_some_and(|p| p != bound_gp) {
+                                tx.commit()?;
+                                return Ok((
+                                    Err("派单指定项目与 Goal 绑定权威项目不一致，禁止绕过目标门禁"
+                                        .to_owned()),
+                                    None,
+                                ));
+                            }
+                            eff_project = Some(bound_gp);
                         }
                         if eff_branch.is_empty() {
                             eff_branch = gb;
@@ -1585,6 +1594,19 @@ async fn dispatch_to_node(
                             eff_thread = gt;
                         }
                         goal_ev = Some((gid.clone(), "waiting"));
+                    }
+                }
+            }
+            if let Some(ref pid) = eff_project {
+                match crate::projects::get_authoritative_project_for_exec_sync(&tx, &uid, pid)? {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        tx.commit()?;
+                        return Ok((Err("关联项目非群体共享或访问权限已撤销".to_owned()), None));
+                    }
+                    Err(reason) => {
+                        tx.commit()?;
+                        return Ok((Err(reason.to_owned()), None));
                     }
                 }
             }
