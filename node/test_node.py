@@ -3621,6 +3621,33 @@ time.sleep(10)
             self.assertTrue(results["agenct"]["cargo_target"].startswith(results["agenct"]["cwd"] + os.sep))
             self.assertTrue(results["garden"]["cargo_target"].startswith(results["garden"]["cwd"] + os.sep))
 
+    def test_idle_waiting_stderr_heartbeat_does_not_reset_idle_timeout(self) -> None:
+        self.assertTrue(node._is_non_progress_idle_heartbeat("root agent idle; waiting for 1 background task(s) to finish"))
+        self.assertTrue(node._is_non_progress_idle_heartbeat("   \n"))
+        self.assertFalse(node._is_non_progress_idle_heartbeat("compiling agenct-hub v2.0.0"))
+        script = (
+            "import sys, time\n"
+            "for _ in range(20):\n"
+            "    sys.stderr.write('root agent idle; waiting for 1 background task(s) to finish\\n')\n"
+            "    sys.stderr.flush()\n"
+            "    time.sleep(0.2)\n"
+        )
+        with self.assertRaises(node.IdleTimeoutExpired):
+            node.run_monitored(
+                [sys.executable, "-u", "-c", script],
+                shell=False,
+                cwd=tempfile.gettempdir(),
+                env=os.environ.copy(),
+                timeout=10,
+                cancel_event=threading.Event(),
+                progress_cb=lambda _s, _t: None,
+                stage_label="Running agy",
+                agent_hint="agy",
+                idle_timeout=1,
+                backend=node.PipeBackend(),
+                stuck_detector=False,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

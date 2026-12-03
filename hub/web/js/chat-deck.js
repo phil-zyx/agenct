@@ -157,10 +157,13 @@ export function createActionDeckController({
         if (kind === 'goal') {
           const gTasks = tasksByGoal.get(g.id) || [];
           const liveTask = gTasks.find((x) => x.status === 'running') || gTasks[0] || null;
+          const isRunningLive = liveTask?.status === 'running';
           const latestReceiptFact = [...(g.facts || [])].reverse().find((f) => f.kind === 'receipt');
-          const liveReceipt = (latestReceiptFact?.payload && typeof latestReceiptFact.payload === 'object')
-            ? latestReceiptFact.payload
-            : (liveTask?.receipt && typeof liveTask.receipt === 'object' ? liveTask.receipt : null);
+          const liveReceipt = isRunningLive
+            ? null
+            : ((latestReceiptFact?.payload && typeof latestReceiptFact.payload === 'object')
+              ? latestReceiptFact.payload
+              : (liveTask?.receipt && typeof liveTask.receipt === 'object' ? liveTask.receipt : null));
           const receiptBits = [];
           if (liveReceipt) {
             if (liveReceipt.outcome !== 'ok' && liveReceipt.failure_kind && liveReceipt.failure_kind !== 'none') {

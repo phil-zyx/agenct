@@ -2949,6 +2949,20 @@ def resolve_exec_backend(
     return PipeBackend()
 
 
+_NON_PROGRESS_IDLE_RE = re.compile(
+    r"(?i)^\s*(?:root agent idle;\s*waiting for \d+ background task\(s\) to finish\.?|"
+    r"waiting for \d+ background task\(s\) to finish\.?)\s*$"
+)
+
+
+def _is_non_progress_idle_heartbeat(line: str) -> bool:
+    """Return True for pure-whitespace or CLI idle-waiting heartbeat lines that indicate no real progress."""
+    stripped = (line or "").strip()
+    if not stripped:
+        return True
+    return bool(_NON_PROGRESS_IDLE_RE.match(stripped))
+
+
 def run_monitored(
     argv: list[str] | str,
     *,
@@ -3014,8 +3028,12 @@ def run_monitored(
         for idx, (delta, sink) in enumerate(((out_delta, out_chunks), (err_delta, err_chunks))):
             if delta:
                 sink.append(delta)
-                last_activity = now
-                last_idle_notice = 0.0
+                # stdout non-whitespace bytes always count as progress; stderr is checked line-by-line
+                # so repeated CLI idle-wait heartbeats (e.g. `root agent idle; waiting for 1 background
+                # task(s) to finish`) do NOT defeat `idle_timeout`.
+                if idx == 0 and delta.strip():
+                    last_activity = now
+                    last_idle_notice = 0.0
                 line_bufs[idx] += delta
             if b"\n" in line_bufs[idx] or (flush_partial and line_bufs[idx]):
                 if flush_partial:
@@ -3027,6 +3045,9 @@ def run_monitored(
                     line_bufs[idx] = parts[-1]
                 for raw_line in lines:
                     decoded_line = decode_bytes(raw_line)
+                    if idx == 1 and not _is_non_progress_idle_heartbeat(decoded_line):
+                        last_activity = now
+                        last_idle_notice = 0.0
                     if detector is not None and not flush_partial and pending_stuck is None:
                         hit = detector.feed_line(decoded_line, is_stderr=(idx == 1), now=now)
                         if hit is not None:
@@ -3043,6 +3064,14 @@ def run_monitored(
                             recent.pop(0)
                         last_tail = "\n".join(recent)
                         progress_cb(stage_label, last_tail)
+            elif idx == 1 and delta and delta.strip():
+                partial = decode_bytes(line_bufs[idx]).strip().lower()
+                if (
+                    not partial.startswith("root agent idle")
+                    and not partial.startswith("waiting for ")
+                ):
+                    last_activity = now
+                    last_idle_notice = 0.0
 
     cancelled = False
     timed_out = False

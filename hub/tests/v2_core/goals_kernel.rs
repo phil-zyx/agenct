@@ -1389,3 +1389,95 @@ async fn cron_self_evolution_creates_branch_goal_and_silently_skips_when_busy() 
 
     server.abort();
 }
+
+#[tokio::test]
+async fn goal_single_timeout_wakes_once_and_two_consecutive_timeouts_block() {
+    let hub = Hub::open(test_config("https://git.example.com")).unwrap();
+    let (_cookie, _csrf) = seed_user(&hub, "u-alice", "alice", "Alice", true).await;
+
+    let goal = agenct_hub::goals::create_goal_service(
+        &hub,
+        "u-alice",
+        agenct_hub::goals::CreateGoalInput {
+            title: "单次超时续跑与连续两次超时熔断".into(),
+            objective: "验证 timeout 允许一次续跑，连续两次熔断".into(),
+            max_iterations: Some(6),
+            max_work_orders: Some(6),
+            auto_start: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let gid = goal.id.clone();
+    let (tr1, tr2) = hub
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            let now = 1_700_000_100i64;
+            tx.execute(
+                "INSERT INTO tasks(id, requester_id, owner_id, goal_id, title, instruction, status, revision, created_at, updated_at)
+                 VALUES ('tsk_to_1', 'u-alice', 'u-alice', ?1, '工单 1', 'do step 1', 'failed', 1, ?2, ?2)",
+                rusqlite::params![gid, now],
+            )?;
+            let timeout_rec = agenct_hub::receipt::TaskReceipt {
+                outcome: "failed".into(),
+                failure_kind: "timeout".into(),
+                branch: "agenct/self-evolve".into(),
+                branch_kept: true,
+                head_commit: "abc1234".into(),
+                summary: "[timeout] Execution timed out after 600s".into(),
+                ..Default::default()
+            };
+            // 1st timeout -> MUST wake back to `active` so brain can resume from checkpoint.
+            let t1 = agenct_hub::goals::on_task_finished_in_tx(
+                &tx,
+                "u-alice",
+                "tsk_to_1",
+                "工单 1",
+                "failed",
+                Some(&timeout_rec),
+                "timeout 1",
+                now,
+            )?;
+
+            tx.execute(
+                "INSERT INTO tasks(id, requester_id, owner_id, goal_id, title, instruction, status, revision, created_at, updated_at)
+                 VALUES ('tsk_to_2', 'u-alice', 'u-alice', ?1, '工单 2', 'resume step 1', 'failed', 1, ?2, ?2)",
+                rusqlite::params![gid, now + 10],
+            )?;
+            // 2nd consecutive timeout -> MUST trip `blocked` circuit breaker.
+            let t2 = agenct_hub::goals::on_task_finished_in_tx(
+                &tx,
+                "u-alice",
+                "tsk_to_2",
+                "工单 2",
+                "failed",
+                Some(&timeout_rec),
+                "timeout 2",
+                now + 10,
+            )?;
+            tx.commit()?;
+            Ok((t1, t2))
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(
+            tr1,
+            Some(agenct_hub::goals::GoalTaskTransition::WakeActive { .. })
+        ),
+        "single timeout should wake goal for checkpoint resume, got {tr1:?}"
+    );
+    match tr2 {
+        Some(agenct_hub::goals::GoalTaskTransition::Blocked { block_reason, .. }) => {
+            assert!(
+                block_reason.contains("连续 2 次执行超时"),
+                "unexpected block_reason: {block_reason}"
+            );
+        }
+        other => panic!("two consecutive timeouts must block, got {other:?}"),
+    }
+}

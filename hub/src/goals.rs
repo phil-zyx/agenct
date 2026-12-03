@@ -1063,8 +1063,10 @@ pub async fn create_goal_service(
 ///
 /// Hard rules:
 /// - Always appends an immutable `receipt` fact to `goal_facts`.
-/// - `env` / `auth` / `sandbox` / `timeout` / `stuck` / `merge_conflict` failures NEVER trigger
+/// - `env` / `auth` / `sandbox` / `stuck` / `merge_conflict` failures NEVER trigger
 ///   autonomous self-heal retries — they immediately trip `status = 'blocked'`.
+/// - A single `timeout` failure wakes the Goal once so the brain can resume from the preserved
+///   checkpoint (or split the task); two consecutive `timeout` receipts trip `status = 'blocked'`.
 /// - `done` or recoverable `code_verify` failures transition Goal to `active` (within budget)
 ///   for the event-driven wakeup loop.
 #[allow(clippy::too_many_arguments)]
@@ -1145,14 +1147,40 @@ pub fn on_task_finished_in_tx(
             .map(|r| r.failure_kind.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("agent");
-        let non_recoverable = matches!(
-            fk,
-            "env" | "auth" | "sandbox" | "timeout" | "stuck" | "merge_conflict"
-        );
+        let consecutive_timeout = if fk == "timeout" {
+            let mut stmt = tx.prepare(
+                "SELECT payload_json FROM goal_facts
+                 WHERE goal_id = ?1 AND kind = 'receipt'
+                 ORDER BY id DESC LIMIT 2",
+            )?;
+            let recent_receipts: Vec<String> = stmt
+                .query_map([&goal_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            recent_receipts.len() >= 2
+                && recent_receipts.iter().all(|raw| {
+                    serde_json::from_str::<Value>(raw)
+                        .ok()
+                        .and_then(|v| v["failure_kind"].as_str().map(|s| s == "timeout"))
+                        .unwrap_or(false)
+                })
+        } else {
+            false
+        };
+        let non_recoverable = matches!(fk, "env" | "auth" | "sandbox" | "stuck" | "merge_conflict")
+            || consecutive_timeout;
         let iter_exhausted = goal.iterations_used >= goal.max_iterations;
         let wo_exhausted = goal.work_orders_used >= goal.max_work_orders;
         if non_recoverable || iter_exhausted || wo_exhausted {
-            let reason = if non_recoverable {
+            let reason = if consecutive_timeout {
+                let detail = receipt
+                    .map(|r| r.summary.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(task_title);
+                format!(
+                    "连续 2 次执行超时（timeout）：{}",
+                    truncate_bytes(detail, 180)
+                )
+            } else if non_recoverable {
                 let detail = receipt
                     .map(|r| r.summary.as_str())
                     .filter(|s| !s.is_empty())
@@ -2037,7 +2065,8 @@ async fn drive_goal_turn_inner(hub: Hub, user_id: String, goal_id: String, from_
             - 你只负责基于结构化事实做下一步决策并调用原子工具，不要复述长篇原始日志。\n\
             - 严禁空口宣布完成：只有在【已采集的结构化事实】满足完成判据时才调用 `manage_goal(action=\"complete\")`。\n\
             - 如派发节点任务，务必带上 `goal_id` 参数以自动绑定持久分支、项目规范与回流唤醒。\n\
-            - 当绑定持久分支（如 `agenct/self-evolve` 或 `agenct/<goal_id>`）时，节点绿灯提交会隔离留在该分支上（绝不修改主分支、绝不自动 push），只读 `planner`/`reviewer` 也会自动挂载该分支最新代码快照。";
+            - 当绑定持久分支（如 `agenct/self-evolve` 或 `agenct/<goal_id>`）时，节点绿灯提交会隔离留在该分支上（绝不修改主分支、绝不自动 push），只读 `planner`/`reviewer` 也会自动挂载该分支最新代码快照。\n\
+            - 若上一单因单次 `timeout` 中止且已保留进度分支 checkpoint，请基于已保存进度续接剩余最小改动或拆小工单继续推进（切勿原样盲目重跑超大任务；连续 2 次超时将自动熔断交由人工介入）。";
 
         let out = crate::brain::run_headless_with_thread(
             &hub,
