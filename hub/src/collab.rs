@@ -154,6 +154,7 @@ pub struct ElevatedTaskOutcome {
     pub node_name: String,
     pub title: String,
     pub thread_id: Option<String>,
+    pub resumed_goal_id: Option<String>,
 }
 
 pub fn approval_code_hash(user_id: &str, code: &str) -> String {
@@ -395,7 +396,7 @@ fn elevate_task_in_tx(
         "UPDATE elevate_approvals SET used_at = ?2 WHERE task_id = ?1 AND used_at IS NULL",
         params![tid, now],
     )?;
-    let _ = crate::goals::mark_goal_waiting_for_task_in_tx(tx, uid, tid, now)?;
+    let resumed_goal_id = crate::goals::mark_goal_waiting_for_task_in_tx(tx, uid, tid, now)?;
     record_audit(
         tx,
         uid,
@@ -410,7 +411,18 @@ fn elevate_task_in_tx(
         node_name: resolved.node.name,
         title: row.title,
         thread_id: row.thread_id,
+        resumed_goal_id,
     })
+}
+
+fn emit_resumed_goal(hub: &Hub, user_id: &str, gid: Option<&str>) {
+    if let Some(gid) = gid {
+        hub.events.emit(
+            user_id,
+            "goal",
+            json!({"goal_id": gid, "status": "waiting", "action": "resumed_by_task"}),
+        );
+    }
 }
 
 pub async fn elevate_task_once(
@@ -427,7 +439,7 @@ pub async fn elevate_task_once(
     let outcome = hub
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let now = now_unix();
             let outcome = elevate_task_in_tx(&tx, &uid, &tid, wanted.as_deref(), &src, now)?;
             tx.commit()?;
@@ -435,6 +447,7 @@ pub async fn elevate_task_once(
         })
         .await?;
     hub.node_waiters.notify(user_id, &outcome.node_id);
+    emit_resumed_goal(hub, user_id, outcome.resumed_goal_id.as_deref());
     hub.events.emit(
         user_id,
         "task",
@@ -531,7 +544,7 @@ pub async fn consume_approval_code(
     let res = hub
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let now = now_unix();
             let tid: Option<String> = tx
                 .query_row(
@@ -565,6 +578,7 @@ pub async fn consume_approval_code(
     };
     hub.approval_limiter.reset(user_id);
     hub.node_waiters.notify(user_id, &outcome.node_id);
+    emit_resumed_goal(hub, user_id, outcome.resumed_goal_id.as_deref());
     hub.events.emit(
         user_id,
         "task",
@@ -578,6 +592,265 @@ pub async fn consume_approval_code(
         }),
     );
     Ok(outcome)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AutoDeliverDecision {
+    Allowed,
+    Disabled,
+    Downgraded { reason: String },
+}
+
+fn extract_all_attachment_ids(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut ids = Vec::new();
+    let mut i = 0;
+    while i + 36 <= bytes.len() {
+        if &bytes[i..i + 4] == b"att_" {
+            if let Some(cand) = text.get(i..i + 36) {
+                if attachments::valid_attachment_id(cand) && !ids.iter().any(|x| x == cand) {
+                    ids.push(cand.to_owned());
+                    i += 36;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    ids
+}
+
+fn mentions_boundary_token(hay_lower: &str, raw_token: &str, min_ascii_len: usize) -> bool {
+    let needle = raw_token.trim().to_lowercase();
+    if needle.is_empty() || (needle.is_ascii() && needle.len() < min_ascii_len) {
+        return false;
+    }
+    if !needle.is_ascii() {
+        return hay_lower.contains(&needle);
+    }
+    let hay = hay_lower.as_bytes();
+    let pat = needle.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = hay_lower[start..].find(&needle) {
+        let abs = start + pos;
+        let end = abs + pat.len();
+        let left_ok = abs == 0 || !hay[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end == hay.len() || !hay[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn path_matches_repo(candidate: &str, norm_proj_path: &str) -> bool {
+    let cand = candidate.trim().replace('\\', "/");
+    let c = cand.trim_end_matches('/');
+    let proj = norm_proj_path.trim().replace('\\', "/");
+    let p = proj.trim_end_matches('/');
+    if c.is_empty() || p.is_empty() {
+        return false;
+    }
+    if c == p || c.strip_prefix(p).is_some_and(|rest| rest.starts_with('/')) {
+        return true;
+    }
+    if !p.starts_with('/') {
+        let slash_p = format!("/{p}");
+        if c.ends_with(&slash_p) || c.contains(&format!("{slash_p}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn personal_project_touched(
+    p_name: &str,
+    p_path: &str,
+    text_lower: &str,
+    receipt: Option<&crate::receipt::TaskReceipt>,
+) -> bool {
+    let name_trim = p_name.trim();
+    let norm_path = p_path.trim().trim_end_matches(['/', '\\']);
+    let path_base = norm_path.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let valid_base = !path_base.is_empty() && path_base != "." && path_base != "..";
+    let has_sep = norm_path.contains('/') || norm_path.contains('\\');
+    if let Some(rec) = receipt {
+        let repo_hit = !rec.repo.is_empty()
+            && (rec.repo.eq_ignore_ascii_case(name_trim)
+                || (valid_base && rec.repo.eq_ignore_ascii_case(path_base)));
+        let path_hit = path_matches_repo(&rec.repo_path, norm_path);
+        let file_hit = rec.files_changed.iter().any(|f| {
+            path_matches_repo(f, norm_path)
+                || (!name_trim.is_empty() && path_matches_repo(f, name_trim))
+        });
+        let sum_lower = rec.summary.to_lowercase();
+        let sum_hit = mentions_boundary_token(&sum_lower, name_trim, 2)
+            || (has_sep && mentions_boundary_token(&sum_lower, norm_path, 2));
+        if repo_hit || path_hit || file_hit || sum_hit {
+            return true;
+        }
+    }
+    mentions_boundary_token(text_lower, name_trim, 2)
+        || (valid_base
+            && !path_base.eq_ignore_ascii_case(name_trim)
+            && mentions_boundary_token(text_lower, path_base, 3))
+        || (has_sep && mentions_boundary_token(text_lower, norm_path, 2))
+}
+
+/// Evaluates ownership, visibility, and recipient boundaries BEFORE cross-person `auto_deliver`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_auto_deliver_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: &str,
+    owner_id: &str,
+    requester_id: &str,
+    auto_deliver_enabled: bool,
+    job_authorization: &str,
+    job_sandbox: &str,
+    raw_content: &str,
+    receipt: Option<&crate::receipt::TaskReceipt>,
+) -> Result<AutoDeliverDecision> {
+    if !auto_deliver_enabled {
+        return Ok(AutoDeliverDecision::Disabled);
+    }
+    let downgrade = |reason: &str| {
+        Ok(AutoDeliverDecision::Downgraded {
+            reason: reason.to_owned(),
+        })
+    };
+    let req_status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM users WHERE id=?1",
+            [requester_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if req_status.as_deref() != Some("active") {
+        return downgrade("交付对象不存在或已停用");
+    }
+    if !matches!(job_authorization, "delegation" | "manual") {
+        return downgrade("任务授权来源不在跨人协作自动交付边界内");
+    }
+    if job_sandbox.eq_ignore_ascii_case("elevated") {
+        return downgrade("提权沙箱（elevated）产物禁止跨人自动交付");
+    }
+    let (thr_id, gid, pid, title, instr, on_cb): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        String,
+    ) = tx.query_row(
+        "SELECT thread_id, goal_id, project_id, title, instruction, on_complete FROM tasks WHERE id=?1",
+        [task_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )?;
+    if !on_cb.trim().is_empty() {
+        return downgrade("任务挂载内部自动跟进回调，需人工确认后再对外交付");
+    }
+    if thr_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return downgrade("任务绑定执行方私有话题会话，禁止自动外发");
+    }
+    if gid.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return downgrade("任务关联执行方内部自主目标，禁止自动外发");
+    }
+    if let Some(p) = pid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(bound_proj) = crate::projects::get_project_sync(tx, owner_id, p)? else {
+            return downgrade("任务关联非群体共享的私有项目，禁止自动外发");
+        };
+        if bound_proj.scope != "group" {
+            return downgrade("任务关联执行方私有项目，禁止自动外发");
+        }
+    }
+    let text_lower = format!("{title}\n{instr}\n{raw_content}").to_lowercase();
+    let mut stmt =
+        tx.prepare("SELECT name, repo_path FROM projects WHERE owner_id=?1 AND scope='personal'")?;
+    let personal: Vec<(String, String)> = stmt
+        .query_map([owner_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for (p_name, p_path) in personal {
+        if personal_project_touched(&p_name, &p_path, &text_lower, receipt) {
+            return downgrade(&format!(
+                "任务涉及执行方私有项目「{p_name}」，需人工确认后交付"
+            ));
+        }
+    }
+    for att_id in extract_all_attachment_ids(raw_content) {
+        let granted: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attachment_grants WHERE attachment_id=?1 AND user_id=?2)",
+            params![att_id, requester_id],
+            |r| r.get(0),
+        )?;
+        if !granted {
+            return downgrade("结果引用了发起人无权访问的内部附件，需人工确认后交付");
+        }
+    }
+    Ok(AutoDeliverDecision::Allowed)
+}
+
+pub(crate) fn has_peer_delivery_sync(
+    conn: &rusqlite::Connection,
+    owner_id: &str,
+    requester_id: &str,
+    task_id: &str,
+    title: &str,
+) -> Result<bool> {
+    let exact_tag = format!("task={task_id}");
+    let prefix_tag = format!("task={task_id} ");
+    let prefix_chars = prefix_tag.chars().count() as i64;
+    let by_audit: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM audit_logs
+             WHERE user_id = ?1
+               AND action IN ('task_deliver', 'auto_deliver')
+               AND status = 'ok'
+               AND (detail = ?2 OR substr(detail, 1, ?3) = ?4)
+         )",
+        params![owner_id, exact_tag, prefix_chars, prefix_tag],
+        |r| r.get(0),
+    )?;
+    if by_audit {
+        return Ok(true);
+    }
+    let task_row: Option<(String, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT status, result, created_at FROM tasks WHERE id=?1 AND owner_id=?2 AND requester_id=?3",
+            params![task_id, owner_id, requester_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((st, Some(res), created_at)) = task_row else {
+        return Ok(false);
+    };
+    if st != "done" || res.trim().is_empty() {
+        return Ok(false);
+    }
+    let was_blocked: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM audit_logs
+             WHERE user_id = ?1
+               AND action = 'auto_deliver_blocked'
+               AND (detail = ?2 OR substr(detail, 1, ?3) = ?4)
+         )",
+        params![owner_id, exact_tag, prefix_chars, prefix_tag],
+        |r| r.get(0),
+    )?;
+    if was_blocked {
+        return Ok(false);
+    }
+    let exact_msg = format!("**[协作交付 · {title}]**\n\n{res}");
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM messages
+             WHERE user_id = ?1 AND peer_id = ?2 AND role = 'assistant'
+               AND created_at >= ?3 AND content = ?4
+         )",
+        params![requester_id, owner_id, created_at, exact_msg],
+        |r| r.get(0),
+    )?)
 }
 
 #[derive(Deserialize)]
@@ -607,7 +880,8 @@ pub async fn task_action(
             let (node_id, resumed_goal) = hub
                 .db
                 .write(move |conn| {
-                    let tx = conn.transaction()?;
+                    let tx =
+                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     struct AssignTaskRow {
                         status: String,
                         revision: i64,
@@ -708,13 +982,7 @@ pub async fn task_action(
                 })
                 .await?;
             hub.node_waiters.notify(&user.id, &node_id);
-            if let Some(ref gid) = resumed_goal {
-                hub.events.emit(
-                    user.id.clone(),
-                    "goal",
-                    json!({"goal_id": gid, "status": "waiting", "action": "resumed_by_task"}),
-                );
-            }
+            emit_resumed_goal(&hub, &user.id, resumed_goal.as_deref());
             hub.events.emit(
                 user.id,
                 "task",
@@ -744,24 +1012,49 @@ pub async fn task_action(
                 .ok_or_else(|| invalid("delivery result cannot be empty"))?;
             let clean = truncate_bytes(body, 16_000);
             let clean_db = clean.clone();
-            let (requester_id, released_node_id) = hub
+            let step = hub
                 .db
                 .write(move |conn| {
-                    let tx = conn.transaction()?;
-                    let row: Option<(String, String, String)> = tx
+                    let tx =
+                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    struct DeliverRow(String, String, String, Option<String>, Option<String>);
+                    let Some(DeliverRow(req_id, title, status, existing_res, thr_id)) = tx
                         .query_row(
-                            "SELECT requester_id, title, status FROM tasks WHERE id = ?1 AND owner_id = ?2",
+                            "SELECT requester_id, title, status, result, thread_id FROM tasks WHERE id=?1 AND owner_id=?2",
                             params![tid, uid],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            |r| Ok(DeliverRow(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                         )
-                        .optional()?;
-                    let Some((req_id, title, status)) = row else {
+                        .optional()?
+                    else {
                         return Err(denied());
                     };
-                    if status == "canceled" {
-                        return Err(invalid("canceled task cannot be delivered"));
+                    let parent_goal = crate::goals::goal_delivery_state_sync(&tx, &uid, &tid)?;
+                    let peer_done = req_id == uid
+                        || (status == "done"
+                            && has_peer_delivery_sync(&tx, &uid, &req_id, &tid, &title)?);
+                    let goal_unconverged = parent_goal.as_ref().is_some_and(|(_, unc)| *unc);
+                    if status == "done" && peer_done && !goal_unconverged {
+                        if existing_res.as_deref().map(str::trim) == Some(clean_db.as_str()) {
+                            return Ok(None);
+                        }
+                        return Err(invalid("completed or canceled task cannot be delivered"));
                     }
-                    let released_node_id: Option<String> = tx
+                    if parent_goal
+                        .as_ref()
+                        .is_some_and(|(st, _)| matches!(st.as_str(), "done" | "canceled"))
+                        || (status == "canceled" && parent_goal.is_none())
+                    {
+                        return Err(invalid("completed or canceled task cannot be delivered"));
+                    }
+                    if req_id != uid {
+                        let req_st: Option<String> = tx
+                            .query_row("SELECT status FROM users WHERE id = ?1", [&req_id], |r| r.get(0))
+                            .optional()?;
+                        if req_st.as_deref() != Some("active") {
+                            return Err(invalid("colleague not found or inactive"));
+                        }
+                    }
+                    let released_nid: Option<String> = tx
                         .query_row(
                             "SELECT node_id FROM node_jobs WHERE task_id = ?1 AND status IN ('queued','running')",
                             params![tid],
@@ -769,17 +1062,59 @@ pub async fn task_action(
                         )
                         .optional()?;
                     let now = now_unix();
+                    let manual_rec = crate::receipt::TaskReceipt {
+                        outcome: "ok".into(),
+                        failure_kind: "none".into(),
+                        gates: vec![crate::receipt::GateReceipt {
+                            name: "manual_deliver".into(),
+                            status: "pass".into(),
+                            secs: 0.0,
+                            error: String::new(),
+                        }],
+                        summary: truncate_bytes(&clean_db, 400),
+                        ..Default::default()
+                    };
+                    let rec_json = crate::receipt::serialize_receipt(&manual_rec);
                     tx.execute(
-                        "UPDATE tasks SET status='done', result=?2, revision=revision+1, updated_at=?3
-                         WHERE id=?1",
-                        params![tid, clean_db, now],
+                        "UPDATE tasks SET status='done', result=?2, blocked_reason='', receipt_json=?3, revision=MIN(MAX(revision,0),9223372036854775806)+1, updated_at=?4 WHERE id=?1",
+                        params![tid, clean_db, rec_json, now],
                     )?;
                     tx.execute(
-                        "UPDATE node_jobs SET status='failed', lease_hash=NULL, lease_until=NULL, updated_at=?2
-                         WHERE task_id=?1 AND status IN ('queued','running')",
+                        "UPDATE node_jobs SET status=CASE WHEN status IN ('queued','running') THEN 'failed' ELSE status END, lease_hash=NULL, lease_until=NULL, stage=CASE WHEN status='completed' THEN 'done' ELSE 'manual_delivered' END, updated_at=?2 WHERE task_id=?1",
                         params![tid, now],
                     )?;
-                    if req_id != uid {
+                    tx.execute(
+                        "UPDATE elevate_approvals SET used_at = ?2 WHERE task_id = ?1 AND used_at IS NULL",
+                        params![tid, now],
+                    )?;
+                    if let Some(ref thr) = thr_id {
+                        tx.execute(
+                            "UPDATE threads SET status = 'active', updated_at = ?3 WHERE id = ?1 AND user_id = ?2",
+                            params![thr, uid, now],
+                        )?;
+                    }
+                    let goal_tr = if parent_goal.is_some() {
+                        crate::goals::finish_goal_task_in_tx(
+                            &tx, &uid, &tid, &title, "done", Some(&manual_rec), &clean_db, true, now,
+                        )?
+                    } else {
+                        None
+                    };
+                    let send_peer = req_id != uid && !peer_done;
+                    if send_peer {
+                        for att_id in extract_all_attachment_ids(&clean_db).into_iter().take(16) {
+                            let owned: bool = tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM attachments WHERE id=?1 AND owner_id=?2)",
+                                params![att_id, uid],
+                                |r| r.get(0),
+                            )?;
+                            if owned {
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO attachment_grants(attachment_id, user_id) VALUES (?1, ?2)",
+                                    params![att_id, req_id],
+                                )?;
+                            }
+                        }
                         let msg = format!("**[协作交付 · {title}]**\n\n{clean_db}");
                         tx.execute(
                             "INSERT INTO messages(user_id, peer_id, role, content, status, created_at)
@@ -787,24 +1122,38 @@ pub async fn task_action(
                             params![req_id, uid, msg, now],
                         )?;
                     }
-                    record_audit(&tx, &uid, "task_deliver", "ok", &title, &truncate_bytes(&clean_db, 200))?;
+                    record_audit(
+                        &tx,
+                        &uid,
+                        "task_deliver",
+                        "ok",
+                        &title,
+                        &format!("task={tid} {}", truncate_bytes(&clean_db, 180)),
+                    )?;
                     tx.commit()?;
-                    Ok((req_id, released_node_id))
+                    Ok(Some((req_id, send_peer, released_nid, goal_tr)))
                 })
                 .await?;
+            let Some((requester_id, send_peer_msg, released_node_id, goal_transition)) = step
+            else {
+                return Ok(Json(
+                    json!({"ok": true, "task_id": task_id, "status": "done", "replayed": true}),
+                ));
+            };
             if let Some(nid) = released_node_id {
                 hub.node_waiters.notify(&user.id, &nid);
             }
-            if requester_id != user.id {
-                attachments::grant_in_text(&hub, &user.id, &requester_id, &clean).await?;
+            let done_ev = json!({"task_id": task_id, "status": "done"});
+            if send_peer_msg {
+                hub.events
+                    .emit(requester_id.clone(), "task", done_ev.clone());
                 hub.events
                     .emit(requester_id, "message", json!({"task_id": task_id}));
             }
-            hub.events.emit(
-                user.id,
-                "task",
-                json!({"task_id": task_id, "status": "done"}),
-            );
+            hub.events.emit(user.id, "task", done_ev);
+            if let Some(tr) = goal_transition {
+                crate::goals::dispatch_goal_transition(&hub, tr);
+            }
             Ok(Json(
                 json!({"ok": true, "task_id": task_id, "status": "done"}),
             ))

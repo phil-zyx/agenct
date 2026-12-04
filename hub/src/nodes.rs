@@ -1040,60 +1040,100 @@ pub async fn update(
     .map(Json)
 }
 
-pub(crate) fn fail_orphaned_running_tasks_sync(
+pub struct OrphanedTaskFailure {
+    pub owner_id: String,
+    pub requester_id: String,
+    pub task_id: String,
+    pub blocked_goal: Option<(String, String, String)>,
+}
+
+fn fail_orphaned_tasks_inner_sync(
     conn: &Connection,
     user_id: Option<&str>,
+    goal_id: Option<&str>,
+    exclude_task_id: Option<&str>,
     reason: &str,
+    transition_goal: bool,
     now: i64,
-) -> Result<Vec<(String, String, String)>> {
+) -> Result<Vec<OrphanedTaskFailure>> {
     let mut stmt = conn.prepare(
         "SELECT owner_id, requester_id, id
          FROM tasks
-         WHERE status = 'running'
+         WHERE (
+             status = 'running'
+             OR (
+                 status = 'pending'
+                 AND EXISTS (SELECT 1 FROM elevate_approvals ea WHERE ea.task_id = tasks.id)
+             )
+         )
            AND (?1 IS NULL OR owner_id = ?1)
+           AND (?2 IS NULL OR (goal_id = ?2 AND requester_id = owner_id))
+           AND (?3 IS NULL OR id != ?3)
            AND NOT EXISTS (
                SELECT 1 FROM node_jobs j
-               WHERE j.task_id = tasks.id AND j.status IN ('queued', 'running')
+               WHERE j.task_id = tasks.id
+                 AND j.status IN ('queued', 'running')
+                 AND j.task_revision = tasks.revision
            )",
     )?;
-    let rows = stmt
-        .query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map(params![user_id, goal_id, exclude_task_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut out = Vec::with_capacity(rows.len());
     if !rows.is_empty() {
         conn.execute_batch("SAVEPOINT fail_orphaned_tasks;")?;
         let step = (|| -> Result<()> {
-            conn.execute(
-                "UPDATE tasks
-                 SET status = 'failed',
-                     result = COALESCE(NULLIF(result, ''), ?2),
-                     revision = MIN(MAX(revision, 0), 9223372036854775806) + 1,
-                     updated_at = ?3
-                 WHERE status = 'running'
-                   AND (?1 IS NULL OR owner_id = ?1)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM node_jobs j
-                       WHERE j.task_id = tasks.id AND j.status IN ('queued', 'running')
-                   )",
-                params![user_id, reason, now],
-            )?;
-            conn.execute(
-                "UPDATE goals
-                 SET status = 'blocked',
-                     block_reason = ?2,
-                     waiting_reason = '',
-                     updated_at = ?3
-                 WHERE status IN ('active', 'waiting')
-                   AND (?1 IS NULL OR user_id = ?1)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM tasks t
-                       WHERE t.goal_id = goals.id AND t.status IN ('pending', 'running')
-                   )
-                   AND EXISTS (
-                       SELECT 1 FROM tasks t
-                       WHERE t.goal_id = goals.id AND t.status = 'failed'
-                   )",
-                params![user_id, truncate_bytes(reason, 240), now],
-            )?;
+            for (owner_id, requester_id, task_id) in rows {
+                let changed = conn.execute(
+                    "UPDATE tasks
+                     SET status = 'failed',
+                         result = COALESCE(NULLIF(result, ''), ?2),
+                         revision = MIN(MAX(revision, 0), 9223372036854775806) + 1,
+                         updated_at = ?3
+                     WHERE id = ?1
+                       AND status IN ('pending', 'running')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM node_jobs j
+                           WHERE j.task_id = tasks.id
+                             AND j.status IN ('queued', 'running')
+                             AND j.task_revision = tasks.revision
+                       )",
+                    params![task_id, reason, now],
+                )?;
+                if changed == 0 {
+                    continue;
+                }
+                conn.execute(
+                    "UPDATE node_jobs
+                     SET status = 'failed', lease_hash = NULL, lease_until = NULL,
+                         stage = CASE WHEN stage = 'lease_expired' THEN stage ELSE 'superseded' END,
+                         updated_at = ?2
+                     WHERE task_id = ?1 AND status IN ('queued', 'running')",
+                    params![task_id, now],
+                )?;
+                conn.execute(
+                    "UPDATE elevate_approvals SET used_at = ?2 WHERE task_id = ?1 AND used_at IS NULL",
+                    params![task_id, now],
+                )?;
+                let blocked_goal = crate::goals::abort_goal_task_with_mode_sync(
+                    conn,
+                    user_id,
+                    &task_id,
+                    "timeout",
+                    reason,
+                    transition_goal,
+                    now,
+                )?;
+                out.push(OrphanedTaskFailure {
+                    owner_id,
+                    requester_id,
+                    task_id,
+                    blocked_goal,
+                });
+            }
             Ok(())
         })();
         match step {
@@ -1106,16 +1146,33 @@ pub(crate) fn fail_orphaned_running_tasks_sync(
             }
         }
     }
-    Ok(rows)
+    Ok(out)
 }
 
-pub(crate) fn emit_failed_tasks(hub: &Hub, failed: Vec<(String, String, String)>) {
-    for (owner_id, requester_id, task_id) in failed {
-        let payload = json!({"task_id": task_id, "status": "failed"});
-        if requester_id != owner_id {
-            hub.events.emit(requester_id, "task", payload.clone());
+pub(crate) fn fail_orphaned_running_tasks_sync(
+    conn: &Connection,
+    user_id: Option<&str>,
+    reason: &str,
+    now: i64,
+) -> Result<Vec<OrphanedTaskFailure>> {
+    fail_orphaned_tasks_inner_sync(conn, user_id, None, None, reason, true, now)
+}
+
+pub(crate) fn emit_failed_tasks(hub: &Hub, failed: Vec<OrphanedTaskFailure>) {
+    let mut emitted_goals = std::collections::HashSet::new();
+    for item in failed {
+        let payload = json!({"task_id": item.task_id, "status": "failed"});
+        if item.requester_id != item.owner_id {
+            hub.events.emit(item.requester_id, "task", payload.clone());
         }
-        hub.events.emit(owner_id, "task", payload);
+        hub.events.emit(item.owner_id, "task", payload);
+        if let Some((g_uid, gid, reason)) = item
+            .blocked_goal
+            .filter(|(_, id, _)| emitted_goals.insert(id.clone()))
+        {
+            let ev = json!({"goal_id": gid, "status": "blocked", "reason": reason, "action": "task_interrupted"});
+            hub.events.emit(g_uid, "goal", ev);
+        }
     }
 }
 
@@ -1123,7 +1180,7 @@ pub(crate) fn reap_expired_leases_sync(
     conn: &Connection,
     scope: Option<(&str, Option<&str>)>,
     now: i64,
-) -> Result<Vec<(String, String, String)>> {
+) -> Result<Vec<OrphanedTaskFailure>> {
     match scope {
         Some((uid, Some(nid))) => {
             conn.execute(
@@ -1157,6 +1214,38 @@ pub(crate) fn reap_expired_leases_sync(
         conn,
         scope.map(|(uid, _)| uid),
         "节点执行中断或租约已过期",
+        now,
+    )
+}
+
+pub(crate) fn reap_expired_goal_tasks_sync(
+    conn: &Connection,
+    user_id: &str,
+    goal_id: &str,
+    exclude_task_id: Option<&str>,
+    skip_goal_block: bool,
+    now: i64,
+) -> Result<Vec<OrphanedTaskFailure>> {
+    conn.execute(
+        "UPDATE node_jobs
+         SET status = 'failed', lease_hash = NULL, lease_until = NULL, stage = 'lease_expired', updated_at = ?3
+         WHERE user_id = ?1
+           AND status = 'running'
+           AND (lease_until IS NULL OR lease_until <= ?3)
+           AND task_id IN (
+               SELECT id FROM tasks
+               WHERE goal_id = ?2 AND owner_id = ?1 AND requester_id = ?1
+                 AND (?4 IS NULL OR id != ?4)
+           )",
+        params![user_id, goal_id, now, exclude_task_id],
+    )?;
+    fail_orphaned_tasks_inner_sync(
+        conn,
+        Some(user_id),
+        Some(goal_id),
+        exclude_task_id,
+        "节点执行中断或租约已过期",
+        !skip_goal_block,
         now,
     )
 }
@@ -1392,14 +1481,16 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
                 effort: String,
                 sandbox: String,
                 authorization: String,
+                requester_id: String,
             }
             let pending: Option<PendingJob> = tx
                 .query_row(
                     "SELECT j.task_id, j.task_revision, t.title, t.instruction, t.thread_id,
-                            t.project_id, t.target_branch,
-                            j.agent, j.role, j.model, j.effort, j.sandbox, j.authorization
+                            COALESCE(g.project_id, t.project_id), t.target_branch,
+                            j.agent, j.role, j.model, j.effort, j.sandbox, j.authorization, t.requester_id
                      FROM node_jobs j
                      JOIN tasks t ON t.id = j.task_id
+                     LEFT JOIN goals g ON g.id = t.goal_id
                      WHERE j.user_id = ?1 AND j.node_id = ?2
                        AND j.status = 'queued' AND t.status = 'running' AND t.revision = j.task_revision
                      ORDER BY j.updated_at ASC LIMIT 1",
@@ -1419,6 +1510,7 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
                             effort: r.get(10)?,
                             sandbox: r.get(11)?,
                             authorization: r.get(12)?,
+                            requester_id: r.get(13)?,
                         })
                     },
                 )
@@ -1437,14 +1529,35 @@ async fn try_claim_work(hub: &Hub, user_id: &str, node_id: &str) -> Result<Optio
                 effort: job_effort,
                 sandbox: job_sandbox,
                 authorization: job_authorization,
+                requester_id,
             }) = pending
             else {
                 tx.commit()?;
                 return Ok((None, failed_tasks));
             };
-            let project = match project_id.as_deref() {
-                Some(pid) => crate::projects::get_project_sync(&tx, &uid, pid)?,
+            let project = match project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 None => None,
+                Some(pid) => match crate::projects::get_authoritative_project_for_exec_sync(&tx, &uid, pid)? {
+                    Ok(proj_opt) => proj_opt,
+                    Err(reason) => {
+                        let gate = crate::receipt::GateReceipt { name: "project_policy".into(), status: "fail".into(), secs: 0.0, error: reason.into() };
+                        let rec = crate::receipt::serialize_receipt(&crate::receipt::TaskReceipt {
+                            outcome: "blocked".into(), failure_kind: "sandbox".into(), gates: vec![gate], summary: reason.into(), ..Default::default()
+                        });
+                        tx.execute(
+                            "UPDATE tasks SET status='failed', result=?2, blocked_reason=?2, receipt_json=?3, revision=MIN(MAX(revision,0),9223372036854775806)+1, updated_at=?4 WHERE id=?1 AND status='running'",
+                            params![task_id, reason, rec, now],
+                        )?;
+                        tx.execute(
+                            "UPDATE node_jobs SET status='failed', lease_hash=NULL, lease_until=NULL, stage='project_gate_blocked', updated_at=?2 WHERE task_id=?1 AND status IN ('queued','running')",
+                            params![task_id, now],
+                        )?;
+                        let blocked_goal = crate::goals::abort_goal_task_with_mode_sync(&tx, Some(&uid), &task_id, "sandbox", reason, true, now)?;
+                        failed_tasks.push(OrphanedTaskFailure { owner_id: uid, requester_id, task_id, blocked_goal });
+                        tx.commit()?;
+                        return Ok((None, failed_tasks));
+                    }
+                },
             };
             let (detected_default, _) = extract_node_detected_agents(&node_caps);
             let requested_or_default = if !job_agent.trim().is_empty() {
@@ -1636,7 +1749,9 @@ pub async fn work(
             "target_branch": target_branch,
             "project": project.map(|p| json!({
                 "id": p.id,
+                "owner_id": p.owner_id,
                 "name": p.name,
+                "scope": p.scope,
                 "repo_path": p.repo_path,
                 "base_branch": p.base_branch,
                 "verify_cmd": p.verify_cmd,
@@ -1816,6 +1931,10 @@ pub async fn submit_result(
 
     // Pre-validate job revision, idempotent replay, and active lease BEFORE writing any evidence
     // attachments to disk/DB, preventing duplicate files on replay or orphaned files on 409.
+    enum PreSubmit {
+        Proceed(String),
+        Replay(String),
+    }
     let requester_id: String = {
         let tid = task_id.clone();
         let uid = user_id.clone();
@@ -1828,6 +1947,7 @@ pub async fn submit_result(
             .read(move |conn| {
                 struct PreCheckRow {
                     requester_id: String,
+                    task_status: String,
                     status: String,
                     lease_hash: Option<String>,
                     lease_until: Option<i64>,
@@ -1835,7 +1955,7 @@ pub async fn submit_result(
                 }
                 let row: Option<PreCheckRow> = conn
                     .query_row(
-                        "SELECT t.requester_id, j.status, j.lease_hash, j.lease_until, j.submission_hash
+                        "SELECT t.requester_id, t.status, j.status, j.lease_hash, j.lease_until, j.submission_hash
                          FROM tasks t
                          LEFT JOIN node_jobs j
                            ON j.task_id = t.id AND j.user_id = ?2 AND j.node_id = ?3 AND j.task_revision = ?4
@@ -1844,16 +1964,18 @@ pub async fn submit_result(
                         |r| {
                             Ok(PreCheckRow {
                                 requester_id: r.get(0)?,
-                                status: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                                lease_hash: r.get(2)?,
-                                lease_until: r.get(3)?,
-                                submission_hash: r.get(4)?,
+                                task_status: r.get(1)?,
+                                status: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                                lease_hash: r.get(3)?,
+                                lease_until: r.get(4)?,
+                                submission_hash: r.get(5)?,
                             })
                         },
                     )
                     .optional()?;
                 let Some(PreCheckRow {
                     requester_id: req_id,
+                    task_status,
                     status: cur_status,
                     lease_hash: stored_lease,
                     lease_until,
@@ -1869,7 +1991,7 @@ pub async fn submit_result(
                     ));
                 }
                 if stored_sub.as_deref() == Some(sub_hash.as_str()) {
-                    return Ok(None);
+                    return Ok(PreSubmit::Replay(task_status));
                 }
                 let now = now_unix();
                 if cur_status != "running"
@@ -1881,26 +2003,23 @@ pub async fn submit_result(
                         "node lease expired or superseded",
                     ));
                 }
-                Ok(Some(req_id))
+                Ok(PreSubmit::Proceed(req_id))
             })
             .await?;
         match pre {
-            None => {
+            PreSubmit::Replay(eff_status) => {
                 return Ok(Json(
-                    json!({"ok": true, "task_id": task_id, "status": final_status}),
+                    json!({"ok": true, "task_id": task_id, "status": eff_status}),
                 ));
             }
-            Some(req_id) => req_id,
+            PreSubmit::Proceed(req_id) => req_id,
         }
     };
 
     let sanitized_content = sanitize_terminal_text(&input.content);
     let mut content = truncate_bytes(sanitized_content.trim(), 16_000);
-    let extra_grants = if requester_id != user_id {
-        vec![requester_id.clone()]
-    } else {
-        Vec::new()
-    };
+    let raw_body_for_check = content.clone();
+    let mut submitted_att_ids: Vec<String> = Vec::new();
     for att in input.attachments.iter().take(4) {
         if let Ok(meta) = attachments::store_bytes(
             &hub,
@@ -1908,10 +2027,11 @@ pub async fn submit_result(
             &att.name,
             &att.mime_type,
             &att.data_base64,
-            &extra_grants,
+            &[],
         )
         .await
         {
+            submitted_att_ids.push(meta.id.clone());
             if meta.mime_type.starts_with("image/") {
                 content.push_str(&format!(
                     "\n\n![{}](/api/attachments/{})",
@@ -1963,62 +2083,60 @@ pub async fn submit_result(
         .unwrap_or("")
         .to_owned();
 
+    #[derive(Default)]
+    struct SubmitTxOut {
+        title: String,
+        node_label: String,
+        is_cross_user: bool,
+        did_auto_deliver: bool,
+        effective_status: String,
+        already_submitted: bool,
+        task_thread_id: Option<String>,
+        on_complete: String,
+        cb_depth: i64,
+        will_callback: bool,
+        approval_footer: Option<String>,
+        goal_transition: Option<crate::goals::GoalTaskTransition>,
+    }
     let req_for_tx = requester_id.clone();
-    let (
-        title,
-        node_label,
-        is_cross_user,
-        auto_deliver,
-        already_submitted,
-        task_thread_id,
-        on_complete,
-        cb_depth,
-        will_callback,
-        approval_footer,
-        goal_transition,
-    ) = hub
+    let out = hub
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
             let perms = automation::read_permissions_sync(&tx, &uid)?;
             let now = now_unix();
-            struct JobRow {
-                status: String,
-                agent: String,
-                role: String,
-                model: String,
-                lease_hash: Option<String>,
-                lease_until: Option<i64>,
-                submission_hash: Option<String>,
-            }
-            let job: Option<JobRow> = tx
+            let job = tx
                 .query_row(
-                    "SELECT status, agent, role, model, lease_hash, lease_until, submission_hash
+                    "SELECT status, agent, role, model, authorization, sandbox, lease_hash, lease_until, submission_hash
                      FROM node_jobs
                      WHERE task_id = ?1 AND user_id = ?2 AND node_id = ?3 AND task_revision = ?4",
                     params![tid, uid, nid, rev],
                     |r| {
-                        Ok(JobRow {
-                            status: r.get(0)?,
-                            agent: r.get(1)?,
-                            role: r.get(2)?,
-                            model: r.get(3)?,
-                            lease_hash: r.get(4)?,
-                            lease_until: r.get(5)?,
-                            submission_hash: r.get(6)?,
-                        })
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, Option<i64>>(7)?,
+                            r.get::<_, Option<String>>(8)?,
+                        ))
                     },
                 )
                 .optional()?;
-            let Some(JobRow {
-                status: cur_status,
-                agent: job_agent,
-                role: job_role,
-                model: job_model,
-                lease_hash: stored_lease,
+            let Some((
+                cur_status,
+                job_agent,
+                job_role,
+                job_model,
+                job_authorization,
+                job_sandbox,
+                stored_lease,
                 lease_until,
-                submission_hash: stored_sub,
-            }) = job
+                stored_sub,
+            )) = job
             else {
                 return Err(Error(
                     StatusCode::CONFLICT,
@@ -2027,22 +2145,20 @@ pub async fn submit_result(
             };
             // Idempotent replay check for journaled submissions.
             if stored_sub.as_deref() == Some(submission_hash.as_str()) {
-                let title: String =
-                    tx.query_row("SELECT title FROM tasks WHERE id=?1", [&tid], |r| r.get(0))?;
+                let (title, effective_status): (String, String) = tx.query_row(
+                    "SELECT title, status FROM tasks WHERE id=?1",
+                    [&tid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
                 tx.commit()?;
-                return Ok((
+                return Ok(SubmitTxOut {
                     title,
-                    node_name_db,
-                    req_for_tx != uid,
-                    perms.auto_deliver,
-                    true,
-                    None,
-                    String::new(),
-                    0,
-                    false,
-                    None,
-                    None,
-                ));
+                    node_label: node_name_db,
+                    is_cross_user: req_for_tx != uid,
+                    effective_status,
+                    already_submitted: true,
+                    ..Default::default()
+                });
             }
             if cur_status != "running"
                 || stored_lease.as_deref() != Some(lease_hash.as_str())
@@ -2060,93 +2176,158 @@ pub async fn submit_result(
             };
             let role_trim = job_role.trim();
             let model_trim = job_model.trim();
+            let (title, req_id, task_thread_id, on_complete, cb_depth): (
+                String,
+                String,
+                Option<String>,
+                String,
+                i64,
+            ) = tx.query_row(
+                "SELECT title, requester_id, thread_id, on_complete, callback_depth FROM tasks WHERE id = ?1",
+                [&tid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            tx.execute(
+                "UPDATE elevate_approvals SET used_at = ?2 WHERE task_id = ?1 AND used_at IS NULL",
+                params![tid, now],
+            )?;
+            let mut approval_footer = None;
+            if final_status == "failed" && !blocked_db.is_empty() && req_id == uid {
+                let node_caps: Option<String> = tx
+                    .query_row(
+                        "SELECT capabilities FROM nodes WHERE user_id = ?1 AND id = ?2",
+                        params![uid, nid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let supports_elevated = node_caps.as_deref().is_some_and(|caps| {
+                    caps.split('|')
+                        .any(|seg| seg.trim().eq_ignore_ascii_case("elevated:1"))
+                });
+                if supports_elevated {
+                    let code = crate::auth::random_token()[..6].to_ascii_uppercase();
+                    let code_hash = crate::collab::approval_code_hash(&uid, &code);
+                    let expires_at = now + crate::collab::ELEVATE_APPROVAL_TTL_SECS;
+                    tx.execute(
+                        "INSERT INTO elevate_approvals(task_id, user_id, code_hash, expires_at, used_at, created_at)
+                         VALUES (?1, ?2, ?3, ?4, NULL, ?5)
+                         ON CONFLICT(task_id) DO UPDATE SET
+                           code_hash = excluded.code_hash,
+                           expires_at = excluded.expires_at,
+                           used_at = NULL,
+                           created_at = excluded.created_at",
+                        params![tid, uid, code_hash, expires_at, now],
+                    )?;
+                    approval_footer = Some(format!(
+                        "> 沙箱受阻（{blocked_db}）。如需仅本次放行重试，请回复 `/approve {code}`（10 分钟内有效）或在右侧抽屉长按「单次放行重试」。"
+                    ));
+                }
+            }
+
+            let is_cross_user = req_id != uid;
+            let auto_deliver_decision = if is_cross_user && final_status == "done" {
+                crate::collab::evaluate_auto_deliver_in_tx(
+                    &tx,
+                    &tid,
+                    &uid,
+                    &req_id,
+                    perms.auto_deliver,
+                    &job_authorization,
+                    &job_sandbox,
+                    &raw_body_for_check,
+                    parsed_receipt_db.as_ref(),
+                )?
+            } else {
+                crate::collab::AutoDeliverDecision::Disabled
+            };
+            let did_auto_deliver = matches!(
+                auto_deliver_decision,
+                crate::collab::AutoDeliverDecision::Allowed
+            );
+            let hold_for_manual_deliver =
+                is_cross_user && final_status == "done" && !did_auto_deliver;
+            let effective_task_status = if hold_for_manual_deliver {
+                "pending"
+            } else {
+                final_status
+            };
+            let job_stage = if hold_for_manual_deliver {
+                "待人工确认交付"
+            } else {
+                final_status
+            };
+
             tx.execute(
                 "UPDATE node_jobs
                  SET status = ?2, lease_hash = NULL, lease_until = NULL,
                      submission_hash = ?3, stage = ?4, updated_at = ?5
                  WHERE task_id = ?1",
-                params![tid, job_status, submission_hash, final_status, now],
+                params![tid, job_status, submission_hash, job_stage, now],
             )?;
-            let (
-                title,
-                req_id,
-                task_thread_id,
-                on_complete,
-                cb_depth,
-                approval_footer,
-            ): (String, String, Option<String>, String, i64, Option<String>) = {
-                let (title, req_id, task_thread_id, on_complete, cb_depth): (
-                    String,
-                    String,
-                    Option<String>,
-                    String,
-                    i64,
-                ) = tx.query_row(
-                    "SELECT title, requester_id, thread_id, on_complete, callback_depth FROM tasks WHERE id = ?1",
-                    [&tid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )?;
-                let mut approval_footer = None;
-                if final_status == "failed" && !blocked_db.is_empty() && req_id == uid {
-                    let node_caps: Option<String> = tx
-                        .query_row(
-                            "SELECT capabilities FROM nodes WHERE user_id = ?1 AND id = ?2",
-                            params![uid, nid],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    let supports_elevated = node_caps.as_deref().is_some_and(|caps| {
-                        caps.split('|')
-                            .any(|seg| seg.trim().eq_ignore_ascii_case("elevated:1"))
-                    });
-                    if supports_elevated {
-                        let code = crate::auth::random_token()[..6].to_ascii_uppercase();
-                        let code_hash = crate::collab::approval_code_hash(&uid, &code);
-                        let expires_at = now + crate::collab::ELEVATE_APPROVAL_TTL_SECS;
-                        tx.execute(
-                            "INSERT INTO elevate_approvals(task_id, user_id, code_hash, expires_at, used_at, created_at)
-                             VALUES (?1, ?2, ?3, ?4, NULL, ?5)
-                             ON CONFLICT(task_id) DO UPDATE SET
-                               code_hash = excluded.code_hash,
-                               expires_at = excluded.expires_at,
-                               used_at = NULL,
-                               created_at = excluded.created_at",
-                            params![tid, uid, code_hash, expires_at, now],
-                        )?;
-                        approval_footer = Some(format!(
-                            "> 沙箱受阻（{blocked_db}）。如需仅本次放行重试，请回复 `/approve {code}`（10 分钟内有效）或在右侧抽屉长按「单次放行重试」。"
-                        ));
-                    }
-                }
-                (title, req_id, task_thread_id, on_complete, cb_depth, approval_footer)
-            };
             tx.execute(
                 "UPDATE tasks
                  SET status = ?2, result = ?3, blocked_reason = ?5, receipt_json = ?6,
-                     revision = revision + 1, updated_at = ?4
+                     revision = MIN(MAX(revision, 0), 9223372036854775806) + 1, updated_at = ?4
                  WHERE id = ?1",
-                params![tid, final_status, content_db, now, blocked_db, receipt_json_db],
+                params![
+                    tid,
+                    effective_task_status,
+                    content_db,
+                    now,
+                    blocked_db,
+                    receipt_json_db
+                ],
             )?;
-            let goal_transition = crate::goals::on_task_finished_in_tx(
-                &tx,
-                &uid,
-                &tid,
-                &title,
-                final_status,
-                parsed_receipt_db.as_ref(),
-                &content_db,
-                now,
-            )?;
+            let goal_transition = if hold_for_manual_deliver {
+                None
+            } else {
+                crate::goals::on_task_finished_in_tx(
+                    &tx,
+                    &uid,
+                    &tid,
+                    &title,
+                    final_status,
+                    parsed_receipt_db.as_ref(),
+                    &content_db,
+                    now,
+                )?
+            };
             let suppress_intermediate_chat = matches!(
                 goal_transition,
                 Some(crate::goals::GoalTaskTransition::WakeActive { .. })
             );
-            let mut approval_footer = approval_footer;
-            if let Some(ref rf) = receipt_footer_opt {
-                approval_footer = Some(match approval_footer {
-                    Some(existing) => format!("{rf}\n\n{existing}"),
-                    None => rf.clone(),
+            let push_footer = |dst: &mut Option<String>, note: String, prepend: bool| {
+                *dst = Some(match dst.take() {
+                    Some(existing) if prepend => format!("{note}\n\n{existing}"),
+                    Some(existing) => format!("{existing}\n\n{note}"),
+                    None => note,
                 });
+            };
+            if let Some(ref rf) = receipt_footer_opt {
+                push_footer(&mut approval_footer, rf.clone(), true);
+            }
+            if let crate::collab::AutoDeliverDecision::Downgraded { ref reason } =
+                auto_deliver_decision
+            {
+                push_footer(
+                    &mut approval_footer,
+                    format!("> 跨人自动交付已拦截并降级为人工确认（{reason}）。请在核对脱敏后于右侧抽屉点击「交付结果」。"),
+                    false,
+                );
+                record_audit(
+                    &tx,
+                    &uid,
+                    "auto_deliver_blocked",
+                    "downgraded",
+                    &title,
+                    &format!("task={tid} to={req_id} reason={reason}"),
+                )?;
+            } else if hold_for_manual_deliver {
+                push_footer(
+                    &mut approval_footer,
+                    "> 节点已执行完成，待人工确认后向同事交付（可在右侧抽屉点击「交付结果」）。".into(),
+                    false,
+                );
             }
             if let Some(crate::goals::GoalTaskTransition::Blocked {
                 ref goal_title,
@@ -2154,13 +2335,11 @@ pub async fn submit_result(
                 ..
             }) = goal_transition
             {
-                let note = format!(
-                    "> 目标「{goal_title}」已受阻熔断（{block_reason}），可在右侧抽屉查看客观回执并决定恢复或取消。"
+                push_footer(
+                    &mut approval_footer,
+                    format!("> 目标「{goal_title}」已受阻熔断（{block_reason}），可在右侧抽屉查看客观回执并决定恢复或取消。"),
+                    false,
                 );
-                approval_footer = Some(match approval_footer {
-                    Some(existing) => format!("{existing}\n\n{note}"),
-                    None => note,
-                });
             }
             let will_callback = !suppress_intermediate_chat
                 && cb_depth < crate::brain::MAX_CALLBACK_DEPTH
@@ -2232,13 +2411,27 @@ pub async fn submit_result(
                     ],
                 )?;
             }
-            // If cross-user task and owner opted into auto_deliver, share result to requester too.
-            if req_id != uid && perms.auto_deliver && final_status == "done" {
+            // Share result and evidence grants to requester ONLY when cross-user auto_deliver passed all boundary checks.
+            if did_auto_deliver {
+                for att_id in &submitted_att_ids {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO attachment_grants(attachment_id, user_id) VALUES (?1, ?2)",
+                        params![att_id, req_id],
+                    )?;
+                }
                 let peer_msg = format!("**[协作交付 · {title}]**\n\n{content_db}");
                 tx.execute(
                     "INSERT INTO messages(user_id, peer_id, role, content, status, created_at)
                      VALUES (?1, ?2, 'assistant', ?3, 'complete', ?4)",
                     params![req_id, uid, peer_msg, now],
+                )?;
+                record_audit(
+                    &tx,
+                    &uid,
+                    "auto_deliver",
+                    "ok",
+                    &title,
+                    &format!("task={tid} to={req_id}"),
                 )?;
             }
             let audit_summary = match submit_backend_db.as_deref() {
@@ -2254,27 +2447,29 @@ pub async fn submit_result(
                 &truncate_bytes(&content_db, 240),
             )?;
             tx.commit()?;
-            Ok((
+            Ok(SubmitTxOut {
                 title,
                 node_label,
-                req_id != uid,
-                perms.auto_deliver,
-                false,
+                is_cross_user,
+                did_auto_deliver,
+                effective_status: effective_task_status.to_owned(),
+                already_submitted: false,
                 task_thread_id,
                 on_complete,
                 cb_depth,
                 will_callback,
                 approval_footer,
                 goal_transition,
-            ))
+            })
         })
         .await?;
 
-    if !already_submitted {
+    let effective_task_status = out.effective_status.clone();
+    if !out.already_submitted {
         hub.node_waiters.notify(&user_id, &node_id);
         let mut task_event = json!({
             "task_id": task_id,
-            "status": final_status,
+            "status": effective_task_status,
             "result": content,
             "blocked_reason": blocked_reason,
         });
@@ -2287,28 +2482,33 @@ pub async fn submit_result(
         hub.events.emit(user_id.clone(), "task", task_event);
         let mut suppress_im = false;
         let mut goal_im_override: Option<(String, String)> = None;
-        if let Some(ref tr) = goal_transition {
+        if let Some(ref tr) = out.goal_transition {
             match tr {
-                crate::goals::GoalTaskTransition::WakeActive { goal_id, .. } => {
+                crate::goals::GoalTaskTransition::WakeActive {
+                    user_id: goal_uid,
+                    goal_id,
+                    ..
+                } => {
                     suppress_im = true;
                     hub.events.emit(
-                        user_id.clone(),
+                        goal_uid.clone(),
                         "goal",
                         json!({"goal_id": goal_id, "status": "active", "action": "wakeup"}),
                     );
                     crate::goals::spawn_goal_driver_from_task(
                         hub.clone(),
-                        user_id.clone(),
+                        goal_uid.clone(),
                         goal_id.clone(),
                     );
                 }
                 crate::goals::GoalTaskTransition::Blocked {
+                    user_id: goal_uid,
                     goal_id,
                     goal_title,
                     block_reason,
                 } => {
                     hub.events.emit(
-                        user_id.clone(),
+                        goal_uid.clone(),
                         "goal",
                         json!({"goal_id": goal_id, "status": "blocked", "reason": block_reason}),
                     );
@@ -2317,9 +2517,10 @@ pub async fn submit_result(
                         format!("{block_reason}\n\n{}", truncate_bytes(&content, 800)),
                     ));
                 }
+                crate::goals::GoalTaskTransition::Settled { .. } => {}
             }
         }
-        if will_callback {
+        if out.will_callback {
             hub.events.emit(
                 user_id.clone(),
                 "stage",
@@ -2329,7 +2530,12 @@ pub async fn submit_result(
             hub.events
                 .emit(user_id.clone(), "message", json!({"task_id": task_id}));
         }
-        if is_cross_user && auto_deliver && final_status == "done" {
+        if out.is_cross_user && out.did_auto_deliver {
+            hub.events.emit(
+                requester_id.clone(),
+                "task",
+                json!({"task_id": task_id, "status": "done"}),
+            );
             hub.events
                 .emit(requester_id.clone(), "message", json!({"task_id": task_id}));
         }
@@ -2337,29 +2543,36 @@ pub async fn submit_result(
         let h_bg = hub.clone();
         let tid_bg = task_id.clone();
         let uid_bg = user_id.clone();
-        let title_bg = title.clone();
         let content_bg = content.clone();
-        let status_bg = final_status.to_owned();
+        let status_bg = effective_task_status.clone();
         let blocked_bg = blocked_reason.clone();
+        let held_manual = out.is_cross_user && !out.did_auto_deliver && final_status == "done";
         tokio::spawn(async move {
-            crate::integrations::gitlab::maybe_reply_task(&h_bg, &tid_bg, &node_name, &content_bg)
+            if !held_manual {
+                crate::integrations::gitlab::maybe_reply_task(
+                    &h_bg,
+                    &tid_bg,
+                    &node_name,
+                    &content_bg,
+                )
                 .await;
+            }
             if suppress_im {
                 return;
             }
-            if will_callback {
+            if out.will_callback {
                 crate::brain::run_task_callback(
                     h_bg,
                     uid_bg,
                     tid_bg,
-                    title_bg,
-                    node_label,
+                    out.title,
+                    out.node_label,
                     status_bg,
                     content_bg,
-                    on_complete,
-                    task_thread_id,
-                    cb_depth,
-                    approval_footer,
+                    out.on_complete,
+                    out.task_thread_id,
+                    out.cb_depth,
+                    out.approval_footer,
                     parsed_receipt,
                 )
                 .await;
@@ -2369,16 +2582,19 @@ pub async fn submit_result(
                 )
                 .await;
             } else {
+                let title_bg = out.title;
                 let im_title = if status_bg == "failed" {
                     if !blocked_bg.is_empty() {
                         format!("任务受阻：{title_bg}")
                     } else {
                         format!("任务失败：{title_bg}")
                     }
+                } else if held_manual {
+                    format!("待确认交付：{title_bg}")
                 } else {
                     format!("任务完成：{title_bg}")
                 };
-                let im_body = match approval_footer {
+                let im_body = match out.approval_footer {
                     Some(ref footer) => format!("{content_bg}\n\n{footer}"),
                     None => content_bg,
                 };
@@ -2391,17 +2607,17 @@ pub async fn submit_result(
     }
 
     Ok(Json(
-        json!({"ok": true, "task_id": task_id, "status": final_status}),
+        json!({"ok": true, "task_id": task_id, "status": effective_task_status}),
     ))
 }
 
 pub async fn cancel_task(hub: &Hub, user: &User, task_id: &str) -> Result<Json<Value>> {
     let uid = user.id.clone();
     let tid = task_id.to_owned();
-    let (owner_id, requester_id, released_node_id, blocked_goal_id) = hub
+    let (owner_id, requester_id, released_node_id, blocked_goal) = hub
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = now_unix();
             let parties: Option<(String, String)> = tx
                 .query_row(
@@ -2422,32 +2638,41 @@ pub async fn cancel_task(hub: &Hub, user: &User, task_id: &str) -> Result<Json<V
                 )
                 .optional()?;
             tx.execute(
-                "UPDATE tasks SET status='canceled', revision=revision+1, updated_at=?2
-                 WHERE id=?1",
+                "UPDATE tasks
+                 SET status = 'canceled',
+                     result = COALESCE(NULLIF(result, ''), '任务已手动取消'),
+                     revision = MIN(MAX(revision, 0), 9223372036854775806) + 1,
+                     updated_at = ?2
+                 WHERE id = ?1",
                 params![tid, now],
             )?;
             tx.execute(
-                "UPDATE node_jobs SET status='failed', lease_hash=NULL, lease_until=NULL, updated_at=?2
-                 WHERE task_id=?1 AND status IN ('queued','running')",
+                "UPDATE node_jobs
+                 SET status = 'failed', lease_hash = NULL, lease_until = NULL, stage = 'canceled', updated_at = ?2
+                 WHERE task_id = ?1 AND status IN ('queued','running')",
                 params![tid, now],
             )?;
-            let blocked_goal_id = crate::goals::block_goal_for_task_in_tx(
+            tx.execute(
+                "UPDATE elevate_approvals SET used_at=?2 WHERE task_id=?1 AND used_at IS NULL",
+                params![tid, now],
+            )?;
+            let blocked_goal = crate::goals::block_goal_for_task_in_tx(
                 &tx,
-                &owner_id,
+                &uid,
                 &tid,
                 "当前执行工单已手动取消",
                 now,
             )?;
             tx.commit()?;
-            Ok((owner_id, requester_id, released_node_id, blocked_goal_id))
+            Ok((owner_id, requester_id, released_node_id, blocked_goal))
         })
         .await?;
     if let Some(nid) = released_node_id {
         hub.node_waiters.notify(&owner_id, &nid);
     }
-    if let Some(gid) = blocked_goal_id {
+    if let Some((goal_uid, gid)) = blocked_goal {
         hub.events.emit(
-            &owner_id,
+            goal_uid,
             "goal",
             json!({"goal_id": gid, "status": "blocked", "action": "task_canceled"}),
         );

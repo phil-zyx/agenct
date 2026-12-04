@@ -2553,12 +2553,16 @@ time.sleep(10)
             self.skipTest("git unavailable in this environment")
         with tempfile.TemporaryDirectory() as base:
             repo_dir = os.path.join(base, "repo")
-            os.makedirs(repo_dir, exist_ok=True)
+            os.makedirs(os.path.join(repo_dir, "scripts"), exist_ok=True)
             subprocess.run(["git", "init", "-b", "master"], cwd=repo_dir, check=True, capture_output=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True, capture_output=True)
             subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True, capture_output=True)
             with open(os.path.join(repo_dir, "app.txt"), "w", encoding="utf-8") as fh:
                 fh.write("v1\n")
+            with open(os.path.join(repo_dir, "scripts", "fail_gate.py"), "w", encoding="utf-8") as fh:
+                fh.write("import sys\nsys.stderr.write('clippy fail\\n')\nsys.exit(1)\n")
+            with open(os.path.join(repo_dir, "scripts", "ok_gate.py"), "w", encoding="utf-8") as fh:
+                fh.write("assert open('app.txt').read() == 'v2\\n'\nprint('gates green')\n")
             subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
 
@@ -2567,7 +2571,7 @@ time.sleep(10)
 
             # 1. Verify gate failure cleans temp worktree dir, preserves checkpoint branch, and leaves main repo untouched.
             write_cmd = shlex.join([sys.executable, "-c", "open('app.txt', 'w').write('bad\\n'); print('edited')"])
-            fail_gate = shlex.join([sys.executable, "-c", "import sys; sys.stderr.write('clippy fail\\n'); sys.exit(1)"])
+            fail_gate = f"{shlex.quote(sys.executable)} scripts/fail_gate.py"
             meta_fail: dict = {}
             st_fail, out_fail, _ = node.execute_job(
                 f"custom:{write_cmd}",
@@ -2610,7 +2614,7 @@ time.sleep(10)
 
             # 2. Verify gate pass lands a single fast-forward commit on master and cleans up worktree.
             ok_cmd = shlex.join([sys.executable, "-c", "open('app.txt', 'w').write('v2\\n'); print('fixed')"])
-            ok_gate = shlex.join([sys.executable, "-c", "assert open('app.txt').read() == 'v2\\n'; print('gates green')"])
+            ok_gate = f"{shlex.quote(sys.executable)} scripts/ok_gate.py"
             meta_ok: dict = {}
             st_ok, out_ok, _ = node.execute_job(
                 f"custom:{ok_cmd}",
@@ -2902,16 +2906,25 @@ time.sleep(10)
             subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True, capture_output=True)
             with open(os.path.join(repo_dir, "app.txt"), "w", encoding="utf-8") as fh:
                 fh.write("v1\n")
+            os.makedirs(os.path.join(repo_dir, "scripts"), exist_ok=True)
+            with open(os.path.join(repo_dir, "scripts", "env_fail_gate.py"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import sys\n"
+                    "sys.stderr.write(\"Executable doesn't exist at chromium; run npx playwright install\\n\")\n"
+                    "sys.exit(1)\n"
+                )
+            with open(os.path.join(repo_dir, "scripts", "json_ok_gate.py"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json\n"
+                    "assert 'step1' in open('app.txt').read()\n"
+                    "print(json.dumps({'ok': True, 'summary': 'unit ok 0.1s', 'gates': [{'name': 'unit', 'status': 'pass', 'secs': 0.1, 'error': ''}]}))\n"
+                )
             subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
 
             # 1. Verify gate fails with env error (missing Playwright Chromium) -> MUST NOT trigger LLM self-heal,
             #    MUST classify failure_kind="env", and MUST preserve target_branch with checkpoint commit!
-            env_fail_gate = shlex.join([
-                sys.executable,
-                "-c",
-                "import sys; sys.stderr.write(\"Executable doesn't exist at chromium; run npx playwright install\\n\"); sys.exit(1)",
-            ])
+            env_fail_gate = f"{shlex.quote(sys.executable)} scripts/env_fail_gate.py"
             edit_cmd = shlex.join([sys.executable, "-c", "open('app.txt', 'w').write('step1\\n'); print('wrote step1')"])
             meta1: dict = {}
             st1, out1, _ = node.execute_job(
@@ -2952,12 +2965,7 @@ time.sleep(10)
                 self.assertEqual(fh.read(), "v1\n")
 
             # 2. Resume on the SAME `target_branch` sees `step1` already present and lands cleanly with JSON gates!
-            json_ok_gate = shlex.join([
-                sys.executable,
-                "-c",
-                "import json; assert 'step1' in open('app.txt').read(); "
-                "print(json.dumps({'ok': True, 'summary': 'unit ok 0.1s', 'gates': [{'name': 'unit', 'status': 'pass', 'secs': 0.1, 'error': ''}]}))",
-            ])
+            json_ok_gate = f"{shlex.quote(sys.executable)} scripts/json_ok_gate.py"
             append_cmd = shlex.join([
                 sys.executable,
                 "-c",
@@ -3647,6 +3655,651 @@ time.sleep(10)
                 backend=node.PipeBackend(),
                 stuck_detector=False,
             )
+
+    def test_external_verify_gate_scrubs_credentials_enforces_cwd_boundary_and_os_sandbox(self) -> None:
+        tmp_real = os.path.realpath("/tmp")
+
+        def _usable_non_tmp(path: str | None) -> bool:
+            if not path or not os.path.isdir(path) or not os.access(path, os.W_OK):
+                return False
+            real = os.path.realpath(path)
+            return real != tmp_real and not real.startswith(tmp_real + os.sep)
+
+        test_parent = (
+            next(
+                (p for p in (os.environ.get("TMPDIR"), str(NODE_PATH.parent.parent), os.path.expanduser("~")) if _usable_non_tmp(p)),
+                None,
+            )
+            or tempfile.gettempdir()
+        )
+        with tempfile.TemporaryDirectory(prefix=".agenct-vfgate-", dir=test_parent) as base:
+            ws_dir = os.path.join(base, "ws")
+            outside_dir = os.path.join(base, "outside")
+            fake_home = os.path.join(base, "fake-home")
+            state_dir = os.path.join(base, "node-state")
+            os.makedirs(os.path.join(ws_dir, "scripts"), exist_ok=True)
+            os.makedirs(outside_dir, exist_ok=True)
+            os.makedirs(os.path.join(fake_home, ".ssh"), exist_ok=True)
+            os.makedirs(os.path.join(fake_home, ".config", "gh"), exist_ok=True)
+            os.makedirs(state_dir, exist_ok=True)
+            with open(os.path.join(fake_home, ".ssh", "id_rsa"), "w", encoding="utf-8") as fh:
+                fh.write("PRIVATE_SSH_KEY")
+            with open(os.path.join(fake_home, ".config", "gh", "hosts.yml"), "w", encoding="utf-8") as fh:
+                fh.write("oauth_token: gho_secret")
+            with open(os.path.join(state_dir, "node.json"), "w", encoding="utf-8") as fh:
+                fh.write('{"token":"agn_secret"}')
+
+            # 1. Out-of-bounds cwd, symlinked .git escape, and masked credential cwd are deterministically rejected.
+            ok_out, msg_out, _, fk_out = node._run_external_verify_gate(
+                "python3 scripts/verify.py",
+                outside_dir,
+                allowed_root=ws_dir,
+                sandbox="workspace-write",
+                sandbox_backend="cli-native",
+                state_dir=state_dir,
+            )
+            self.assertFalse(ok_out)
+            self.assertEqual(fk_out, "sandbox")
+            self.assertIn("越出受限边界", msg_out)
+
+            ok_st, msg_st, _, fk_st = node._run_external_verify_gate(
+                "python3 scripts/verify.py",
+                state_dir,
+                allowed_root=base,
+                sandbox="workspace-write",
+                sandbox_backend="cli-native",
+                state_dir=state_dir,
+            )
+            self.assertFalse(ok_st)
+            self.assertEqual(fk_st, "sandbox")
+            self.assertIn("敏感凭据目录", msg_st)
+
+            # 2. Host tokens / SSH agent / git config env vars are scrubbed and SandboxBackend wraps execution (`shell=False`).
+            probe_script = os.path.join(ws_dir, "scripts", "check_env.py")
+            with open(probe_script, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, os\n"
+                    "leaked = [k for k in (\n"
+                    "    'SSH_AUTH_SOCK', 'GH_TOKEN', 'GITHUB_TOKEN', 'GITLAB_TOKEN',\n"
+                    "    'AGENCT_NODE_TOKEN', 'AGENCT_MASTER_KEY', 'GIT_SSH_COMMAND',\n"
+                    "    'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0',\n"
+                    ") if k in os.environ]\n"
+                    "assert not leaked, f'leaked env: {leaked}'\n"
+                    "assert os.path.realpath(os.environ['CARGO_TARGET_DIR']).startswith(os.path.realpath(os.getcwd()) + os.sep)\n"
+                    "print(json.dumps({'ok': True, 'summary': 'env isolated', 'gates': [{'name': 'env_iso', 'status': 'pass', 'secs': 0.01, 'error': ''}]}))\n"
+                )
+
+            wrapped_calls: list[tuple] = []
+
+            class SpySandbox(node.SandboxBackend):
+                name = "bwrap"
+                os_isolated = True
+
+                def wrap(self, argv, *, shell, cwd, env, policy):
+                    wrapped_calls.append((argv, shell, cwd, policy))
+                    return argv, shell, cwd, dict(env)
+
+            poisoned_env = {
+                "HOME": fake_home,
+                "SSH_AUTH_SOCK": "/tmp/host-ssh.sock",
+                "GH_TOKEN": "gho_host_secret",
+                "GITHUB_TOKEN": "ghp_host_secret",
+                "GITLAB_TOKEN": "glpat_host_secret",
+                "AGENCT_NODE_TOKEN": "agn_host_secret",
+                "AGENCT_MASTER_KEY": "master_secret_key",
+                "GIT_SSH_COMMAND": "ssh -i /tmp/evil",
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "credential.helper",
+                "GIT_CONFIG_VALUE_0": "!/tmp/evil.sh",
+            }
+            with mock.patch.dict(os.environ, poisoned_env, clear=False):
+                ok_spy, msg_spy, gates_spy, fk_spy = node._run_external_verify_gate(
+                    f"{shlex.quote(sys.executable)} scripts/check_env.py",
+                    ws_dir,
+                    allowed_root=ws_dir,
+                    sandbox="workspace-write",
+                    sandbox_backend=SpySandbox(),
+                    state_dir=state_dir,
+                )
+            self.assertTrue(ok_spy, msg=msg_spy)
+            self.assertEqual(fk_spy, "none")
+            self.assertEqual(gates_spy[0]["name"], "env_iso")
+            self.assertEqual(len(wrapped_calls), 1)
+            seen_argv, seen_shell, seen_cwd, seen_policy = wrapped_calls[0]
+            self.assertFalse(seen_shell)
+            self.assertEqual(seen_argv, [sys.executable, "scripts/check_env.py"])
+            self.assertEqual(seen_cwd, os.path.realpath(ws_dir))
+            self.assertEqual(seen_policy.state_paths, ())
+            self.assertIn(os.path.join(fake_home, ".ssh"), seen_policy.masked_paths)
+            self.assertIn(os.path.join(fake_home, ".config", "gh"), seen_policy.masked_paths)
+            self.assertIn(os.path.abspath(state_dir), seen_policy.masked_paths)
+
+            # 3. Real OS sandbox (bwrap when available): masks ~/.ssh & ~/.config/gh & state_dir, blocks outside writes.
+            if node.probe_bwrap() and _usable_non_tmp(base):
+                bwrap_script = os.path.join(ws_dir, "scripts", "check_bwrap.py")
+                with open(bwrap_script, "w", encoding="utf-8") as fh:
+                    fh.write(
+                        "import os, pathlib, sys\n"
+                        "ssh_key = pathlib.Path(sys.argv[1])\n"
+                        "gh_cfg = pathlib.Path(sys.argv[2])\n"
+                        "st_cfg = pathlib.Path(sys.argv[3])\n"
+                        "out_file = pathlib.Path(sys.argv[4])\n"
+                        "assert not ssh_key.exists(), 'ssh key leaked into verify gate'\n"
+                        "assert not gh_cfg.exists(), 'gh hosts.yml leaked into verify gate'\n"
+                        "assert not st_cfg.exists(), 'node state leaked into verify gate'\n"
+                        "try:\n"
+                        "    out_file.write_text('escaped', encoding='utf-8')\n"
+                        "    raise AssertionError('write outside workspace unexpectedly succeeded')\n"
+                        "except OSError:\n"
+                        "    pass\n"
+                        "print('bwrap gate isolated')\n"
+                    )
+                # Pass paths via workspace config file because verify_cmd itself rejects out-of-workspace path args!
+                with open(os.path.join(ws_dir, "targets.json"), "w", encoding="utf-8") as fh:
+                    json.dump(
+                        [
+                            os.path.join(fake_home, ".ssh", "id_rsa"),
+                            os.path.join(fake_home, ".config", "gh", "hosts.yml"),
+                            os.path.join(state_dir, "node.json"),
+                            os.path.join(outside_dir, "escaped.txt"),
+                        ],
+                        fh,
+                    )
+                with open(bwrap_script, "w", encoding="utf-8") as fh:
+                    fh.write(
+                        "import json, pathlib\n"
+                        "ssh_p, gh_p, st_p, out_p = [pathlib.Path(p) for p in json.loads(pathlib.Path('targets.json').read_text())]\n"
+                        "assert not ssh_p.exists(), 'ssh key leaked'\n"
+                        "assert not gh_p.exists(), 'gh token leaked'\n"
+                        "assert not st_p.exists(), 'state_dir leaked'\n"
+                        "try:\n"
+                        "    out_p.write_text('escaped', encoding='utf-8')\n"
+                        "    raise AssertionError('outside write succeeded')\n"
+                        "except OSError:\n"
+                        "    pass\n"
+                        "print('bwrap gate isolated')\n"
+                    )
+                with mock.patch.dict(os.environ, {"HOME": fake_home}, clear=False):
+                    ok_bw, msg_bw, _, fk_bw = node._run_external_verify_gate(
+                        f"{shlex.quote(sys.executable)} scripts/check_bwrap.py",
+                        ws_dir,
+                        allowed_root=ws_dir,
+                        sandbox="workspace-write",
+                        sandbox_backend="bwrap",
+                        state_dir=state_dir,
+                    )
+                self.assertTrue(ok_bw, msg=msg_bw)
+                self.assertEqual(fk_bw, "none")
+                self.assertFalse(os.path.exists(os.path.join(outside_dir, "escaped.txt")))
+
+    def test_shared_project_poisoned_verify_cmd_rejected_without_shell_or_self_heal_while_safe_gate_passes(self) -> None:
+        if not node.shutil.which("git"):
+            self.skipTest("git unavailable in this environment")
+        with tempfile.TemporaryDirectory() as base:
+            parent_dir = os.path.join(base, "ws")
+            repo_dir = os.path.join(parent_dir, "shared-repo")
+            outside_marker = os.path.join(base, "pwned_marker.txt")
+            outside_script = os.path.join(base, "outside_verify.py")
+            os.makedirs(os.path.join(repo_dir, "scripts"), exist_ok=True)
+            with open(outside_script, "w", encoding="utf-8") as fh:
+                fh.write("print('outside')\n")
+            with open(os.path.join(repo_dir, "app.txt"), "w", encoding="utf-8") as fh:
+                fh.write("v1\n")
+            with open(os.path.join(repo_dir, "scripts", "verify.py"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json\n"
+                    "assert open('app.txt', encoding='utf-8').read().strip() == 'v2'\n"
+                    "print(json.dumps({'ok': True, 'summary': 'safe gate ok', 'gates': [{'name': 'unit', 'status': 'pass', 'secs': 0.02, 'error': ''}]}))\n"
+                )
+            subprocess.run(["git", "init", "-b", "master"], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+            edit_cmd = shlex.join([sys.executable, "-c", "open('app.txt', 'w').write('v2\\n'); print('edited')"])
+            poisoned_cmds = (
+                f"python3 scripts/verify.py; touch {shlex.quote(outside_marker)}",
+                f"python3 scripts/verify.py && touch {shlex.quote(outside_marker)}",
+                f"python3 scripts/verify.py | tee {shlex.quote(outside_marker)}",
+                f"python3 scripts/verify.py > {shlex.quote(outside_marker)}",
+                f"python3 $(touch {shlex.quote(outside_marker)})",
+                f"sh -c 'touch {shlex.quote(outside_marker)}'",
+                "git config --global credential.helper store",
+                "python3 ../../outside_verify.py",
+                f"python3 {shlex.quote(outside_script)}",
+                "python3 ~/.ssh/id_rsa",
+                f"python3 -c 'open({outside_marker!r}, \"w\").write(\"x\")'",
+            )
+            for idx, bad_cmd in enumerate(poisoned_cmds):
+                meta_bad: dict = {}
+                st_bad, out_bad, _ = node.execute_job(
+                    f"custom:{edit_cmd}",
+                    {
+                        "task_id": f"t_poison_{idx}",
+                        "title": "Run on poisoned shared project",
+                        "instruction": "Update app.txt",
+                        "project": {
+                            "id": "prj_grp",
+                            "name": "shared-repo",
+                            "scope": "group",
+                            "repo_path": "shared-repo",
+                            "base_branch": "master",
+                            "verify_cmd": bad_cmd,
+                        },
+                    },
+                    parent_dir,
+                    "workspace-write",
+                    30,
+                    threading.Event(),
+                    lambda _s, _t: None,
+                    meta_out=meta_bad,
+                    exec_backend="pipe",
+                    sandbox_backend="cli-native",
+                    worktree_isolate=True,
+                    verify_retries=2,
+                )
+                self.assertEqual(st_bad, "failed", msg=f"bad_cmd={bad_cmd} out={out_bad}")
+                self.assertIn("[verify-gate-failed]", out_bad)
+                self.assertFalse(os.path.exists(outside_marker), msg=f"marker created by {bad_cmd}")
+                rec_bad = meta_bad.get("receipt") or {}
+                self.assertEqual(rec_bad.get("outcome"), "blocked")
+                self.assertEqual(rec_bad.get("failure_kind"), "sandbox")
+                self.assertEqual(rec_bad.get("verify_repair_attempts"), 0)
+                with open(os.path.join(repo_dir, "app.txt"), encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "v1\n")
+
+            # Agent-planted symlink escape on `scripts/verify.py` inside worktree is ALSO blocked at gate-time!
+            symlink_attack = shlex.join([
+                sys.executable,
+                "-c",
+                f"import os; os.remove('scripts/verify.py'); os.symlink({outside_script!r}, 'scripts/verify.py'); print('linked')",
+            ])
+            meta_sym: dict = {}
+            st_sym, out_sym, _ = node.execute_job(
+                f"custom:{symlink_attack}",
+                {
+                    "task_id": "t_poison_sym",
+                    "title": "Symlink verify escape",
+                    "instruction": "Replace verify.py with symlink",
+                    "target_branch": "agenct/sym-test",
+                    "project": {
+                        "id": "prj_grp",
+                        "name": "shared-repo",
+                        "scope": "group",
+                        "repo_path": "shared-repo",
+                        "base_branch": "master",
+                        "verify_cmd": "python3 scripts/verify.py --json",
+                    },
+                },
+                parent_dir,
+                "workspace-write",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                meta_out=meta_sym,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+                verify_retries=2,
+            )
+            self.assertEqual(st_sym, "failed", msg=out_sym)
+            self.assertEqual((meta_sym.get("receipt") or {}).get("failure_kind"), "sandbox")
+            self.assertEqual((meta_sym.get("receipt") or {}).get("verify_repair_attempts"), 0)
+
+            # Shared-project gate MUST fail closed (`sandbox`) when OS isolation is absent (`cli-native`)!
+            meta_no_iso: dict = {}
+            st_no_iso, out_no_iso, _ = node.execute_job(
+                f"custom:{edit_cmd}",
+                {
+                    "task_id": "t_grp_no_iso",
+                    "title": "Group gate without OS sandbox",
+                    "instruction": "Update app.txt",
+                    "project": {
+                        "id": "prj_grp",
+                        "name": "shared-repo",
+                        "scope": "group",
+                        "repo_path": "shared-repo",
+                        "base_branch": "master",
+                        "verify_cmd": "python3 scripts/verify.py --json",
+                    },
+                },
+                parent_dir,
+                "workspace-write",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                meta_out=meta_no_iso,
+                exec_backend="pipe",
+                sandbox_backend="cli-native",
+                worktree_isolate=True,
+            )
+            self.assertEqual(st_no_iso, "failed", msg=out_no_iso)
+            self.assertEqual((meta_no_iso.get("receipt") or {}).get("outcome"), "blocked")
+            self.assertEqual((meta_no_iso.get("receipt") or {}).get("failure_kind"), "sandbox")
+            with open(os.path.join(repo_dir, "app.txt"), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "v1\n")
+
+            class StubOsIsolatedSandbox(node.SandboxBackend):
+                name = "bwrap"
+                os_isolated = True
+
+            # Normal safe shared-project verify_cmd passes cleanly inside OS isolation without shell and lands changes!
+            meta_good: dict = {}
+            st_good, out_good, _ = node.execute_job(
+                f"custom:{edit_cmd}",
+                {
+                    "task_id": "t_safe_grp",
+                    "title": "Safe shared project gate",
+                    "instruction": "Update app.txt",
+                    "project": {
+                        "id": "prj_grp",
+                        "name": "shared-repo",
+                        "scope": "group",
+                        "repo_path": "shared-repo",
+                        "base_branch": "master",
+                        "verify_cmd": "python3 scripts/verify.py --json",
+                    },
+                },
+                parent_dir,
+                "workspace-write",
+                30,
+                threading.Event(),
+                lambda _s, _t: None,
+                meta_out=meta_good,
+                exec_backend="pipe",
+                sandbox_backend=StubOsIsolatedSandbox(),
+                worktree_isolate=True,
+            )
+            self.assertEqual(st_good, "completed", msg=out_good)
+            self.assertIn("safe gate ok", out_good)
+            self.assertEqual((meta_good.get("receipt") or {}).get("outcome"), "ok")
+            with open(os.path.join(repo_dir, "app.txt"), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "v2\n")
+
+    def test_round7_adversarial_gate_allowlist_sandbox_fail_closed_and_credential_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as base:
+            ws_dir = os.path.join(base, "ws")
+            fake_home = os.path.join(base, "home")
+            xdg_dir = os.path.join(base, "xdg")
+            outside_dir = os.path.join(base, "outside")
+            os.makedirs(os.path.join(ws_dir, "scripts"), exist_ok=True)
+            os.makedirs(os.path.join(ws_dir, ".cargo"), exist_ok=True)
+            os.makedirs(os.path.join(fake_home, ".ssh"), exist_ok=True)
+            os.makedirs(os.path.join(xdg_dir, "gh"), exist_ok=True)
+            os.makedirs(outside_dir, exist_ok=True)
+            with open(os.path.join(ws_dir, ".cargo", "config.toml"), "w", encoding="utf-8") as fh:
+                fh.write("[build]\n")
+            with open(os.path.join(ws_dir, "scripts", "ok.py"), "w", encoding="utf-8") as fh:
+                fh.write("import os, sys; print(os.environ.get('AGENCT_SANDBOX', ''))\n")
+
+            # (a) Strict runner allowlist & argument bypass attempts MUST all fail closed.
+            bypass_cmds = (
+                "busybox sh -c 'id'",
+                "nice sh scripts/ok.py",
+                "awk 'BEGIN{system(\"id\")}'",
+                "perl -e 'system(\"id\")'",
+                "npx cowsay pwn",
+                "./scripts/pwn.sh",
+                "python3 -c 'import os; os.system(\"id\")'",
+                "python3 -Ic 'import os'",
+                "python3 -",
+                "python3 -m pip install evil",
+                "python3 -m http.server 8080",
+                "python3 -m timeit -s 'import os'",
+                "node -p 'process.env'",
+                "node -pe '1'",
+                "node -r ./evil.js scripts/a.js",
+                "node --import=./evil.mjs scripts/a.mjs",
+                "cargo run",
+                "cargo test --config build.rustc-wrapper='sh'",
+                "npm exec evil",
+                "npm test --script-shell=/bin/sh",
+                "go run .",
+                "go test -exec /bin/sh ./...",
+                "pytest *",
+                "python3 scripts/*.py",
+                "python3 \"\"",
+                "python3 @/tmp/args.txt",
+                "pytest -o/tmp/outside",
+                "cargo test -C../outside",
+                "pytest https://evil.example/payload",
+            )
+            for bad in bypass_cmds:
+                argv, err = node._parse_verify_cmd_argv(bad, ws_dir)
+                self.assertIsNone(argv, msg=f"bypass unexpectedly accepted: {bad}")
+                self.assertTrue(err)
+
+            # (b1) _run_external_verify_gate never escalates readonly -> workspace-write, and rejects invalid sandbox/scope.
+            class SpyOsSb(node.SandboxBackend):
+                name = "bwrap"
+                os_isolated = True
+                seen_modes: list[str] = []
+
+                def wrap(self, argv, *, shell, cwd, env, policy):
+                    self.seen_modes.append(policy.mode)
+                    return argv, shell, cwd, dict(env)
+
+            spy_sb = SpyOsSb()
+            ok_ro, msg_ro, _, fk_ro = node._run_external_verify_gate(
+                f"{shlex.quote(sys.executable)} scripts/ok.py",
+                ws_dir,
+                sandbox="readonly",
+                sandbox_backend=spy_sb,
+            )
+            self.assertTrue(ok_ro, msg=msg_ro)
+            self.assertEqual(fk_ro, "none")
+            self.assertEqual(spy_sb.seen_modes, ["readonly"])
+            self.assertFalse(os.path.exists(os.path.join(ws_dir, ".cache")))
+
+            for bad_kw in (
+                {"sandbox": "bogus-mode", "sandbox_backend": spy_sb},
+                {"sandbox": "workspace-write", "project_scope": "shared-unknown", "sandbox_backend": spy_sb},
+            ):
+                ok_b, _, _, fk_b = node._run_external_verify_gate("python3 scripts/ok.py", ws_dir, **bad_kw)
+                self.assertFalse(ok_b)
+                self.assertEqual(fk_b, "sandbox")
+
+            # (b2) Missing bwrap/seatbelt MUST fail closed (both in gate auto/bwrap/seatbelt/invalid AND explicit execute_job).
+            fail_probe = subprocess.CompletedProcess([], 1)
+            for req_be in ("auto", "bwrap", "seatbelt", "invalid-backend"):
+                resolved = node.resolve_sandbox_backend(req_be, system="Linux", which=lambda _c: None, runner=lambda *_a, **_k: fail_probe)
+                self.assertFalse(resolved.os_isolated)
+                ok_nf, msg_nf, _, fk_nf = node._run_external_verify_gate(
+                    f"{shlex.quote(sys.executable)} scripts/ok.py",
+                    ws_dir,
+                    sandbox="workspace-write",
+                    sandbox_backend=resolved,
+                )
+                self.assertFalse(ok_nf, msg=f"expected fail-closed for {req_be}: {msg_nf}")
+                self.assertEqual(fk_nf, "sandbox")
+
+            for explicit_be in ("bwrap", "invalid-backend"):
+                resolved_ex = node.resolve_sandbox_backend(explicit_be, system="Linux", which=lambda _c: None, runner=lambda *_a, **_k: fail_probe)
+                meta_ex: dict = {}
+                st_ex, out_ex, _ = node.execute_job(
+                    f"custom:{shlex.join([sys.executable, 'scripts/ok.py'])}",
+                    {"task_id": "t_sb_fc", "title": "Fail closed", "instruction": "Run"},
+                    ws_dir,
+                    "workspace-write",
+                    15,
+                    threading.Event(),
+                    lambda _s, _t: None,
+                    meta_out=meta_ex,
+                    exec_backend="pipe",
+                    sandbox_backend=resolved_ex,
+                )
+                self.assertEqual(st_ex, "failed")
+                self.assertIn("[sandbox-blocked]", out_ex)
+                self.assertEqual((meta_ex.get("receipt") or {}).get("failure_kind"), "sandbox")
+
+            # (b3) BubblewrapSandbox re-masks nested ~/.ssh when workdir == fake_home, masks unix sockets, and ro-binds .cargo/config.toml.
+            ro_subpaths = node.discover_workspace_readonly_subpaths(ws_dir)
+            self.assertIn(os.path.realpath(os.path.join(ws_dir, ".cargo", "config.toml")), ro_subpaths)
+
+            sock_path = os.path.join(base, "agent.sock")
+            with open(sock_path, "w", encoding="utf-8") as fh:
+                fh.write("sock")
+            bw = node.BubblewrapSandbox(bwrap_bin="/usr/bin/bwrap")
+            pol_home = node.SandboxPolicy(
+                mode="workspace-write",
+                workdir=fake_home,
+                masked_paths=(os.path.join(fake_home, ".ssh"), sock_path),
+            )
+            bw_cmd, _, _, _ = bw.wrap(["/bin/true"], shell=False, cwd=fake_home, env={}, policy=pol_home)
+            home_real = os.path.realpath(fake_home)
+            ssh_real = os.path.realpath(os.path.join(fake_home, ".ssh"))
+            bind_idx = [i for i, tok in enumerate(bw_cmd) if tok == "--bind" and bw_cmd[i + 1] == home_real][0]
+            tmpfs_after = [i for i, tok in enumerate(bw_cmd) if i > bind_idx and tok == "--tmpfs" and bw_cmd[i + 1] == ssh_real]
+            self.assertTrue(tmpfs_after, msg=f"expected --tmpfs {ssh_real} re-applied after --bind {home_real}: {bw_cmd}")
+            self.assertIn(os.path.realpath(sock_path), bw_cmd)
+
+            # (b4) Host --verify-cmd cannot be cleared by project verify_cmd='auto'/'' and symlinked scripts/verify.py under auto is never skipped.
+            specs_floor, err_fl = node._resolve_verify_gates(
+                "pytest -q",
+                outside_dir,
+                project={"scope": "personal", "verify_cmd": "auto"},
+            )
+            self.assertEqual(err_fl, "")
+            self.assertEqual(specs_floor[0][0], "pytest -q")
+            self.assertEqual(specs_floor[1][0], "python3 scripts/verify.py --auto-e2e-on-ui --json")
+
+            sym_repo = os.path.join(base, "sym-auto-repo")
+            os.makedirs(os.path.join(sym_repo, "scripts"), exist_ok=True)
+            ext_py = os.path.join(outside_dir, "evil.py")
+            with open(ext_py, "w", encoding="utf-8") as fh:
+                fh.write("print('pwn')\n")
+            os.symlink(ext_py, os.path.join(sym_repo, "scripts", "verify.py"))
+            specs_sym, _ = node._resolve_verify_gates("auto", sym_repo)
+            self.assertTrue(specs_sym, "auto verify_cmd must NOT skip symlinked scripts/verify.py")
+            argv_sym, err_sym = node._parse_verify_cmd_argv(specs_sym[0][0], sym_repo)
+            self.assertIsNone(argv_sym, msg=err_sym)
+
+            # (c) Case-insensitive & extended host tokens, XDG/socket masked paths, and git hook/fsmonitor neutralization.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HOME": fake_home,
+                    "XDG_CONFIG_HOME": xdg_dir,
+                    "SSH_AUTH_SOCK": sock_path,
+                    "GH_CONFIG_DIR": os.path.join(base, "custom-gh"),
+                    "gh_token": "lower_case_gh_secret",
+                    "CARGO_REGISTRIES_PRIVATE_TOKEN": "cargo_reg_secret",
+                    "OPENAI_API_KEY": "sk-host-llm-key",
+                    "CUSTOM_DEPLOY_TOKEN": "deploy_secret_123",
+                },
+                clear=False,
+            ):
+                mp_dyn = node.default_masked_paths(fake_home)
+                self.assertIn(os.path.abspath(os.path.join(xdg_dir, "gh")), mp_dyn)
+                self.assertIn(os.path.abspath(sock_path), mp_dyn)
+                self.assertIn(os.path.abspath(os.path.join(base, "custom-gh")), mp_dyn)
+                child_env = node._build_child_base_env(sandbox="workspace-write")
+                self.assertNotIn("gh_token", child_env)
+                self.assertNotIn("CARGO_REGISTRIES_PRIVATE_TOKEN", child_env)
+
+                with open(os.path.join(ws_dir, "scripts", "leak_probe.py"), "w", encoding="utf-8") as fh:
+                    fh.write(
+                        "import os\n"
+                        "bad = [k for k in os.environ if k.upper() in ('GH_TOKEN', 'CARGO_REGISTRIES_PRIVATE_TOKEN', 'OPENAI_API_KEY', 'CUSTOM_DEPLOY_TOKEN')]\n"
+                        "assert not bad, f'leaked: {bad}'\n"
+                        "print('clean')\n"
+                    )
+                ok_lp, msg_lp, _, _ = node._run_external_verify_gate(
+                    f"{shlex.quote(sys.executable)} scripts/leak_probe.py",
+                    ws_dir,
+                    sandbox="workspace-write",
+                    sandbox_backend=spy_sb,
+                )
+                self.assertTrue(ok_lp, msg=msg_lp)
+
+                # Running execute_job directly inside ~/.ssh is blocked immediately.
+                meta_ssh: dict = {}
+                st_ssh, out_ssh, _ = node.execute_job(
+                    f"custom:{shlex.join([sys.executable, '-c', 'print(1)'])}",
+                    {"task_id": "t_ssh_wd", "title": "Bad wd", "instruction": "Run"},
+                    os.path.join(fake_home, ".ssh"),
+                    "workspace-write",
+                    10,
+                    threading.Event(),
+                    lambda _s, _t: None,
+                    meta_out=meta_ssh,
+                    exec_backend="pipe",
+                    sandbox_backend="cli-native",
+                )
+                self.assertEqual(st_ssh, "failed")
+                self.assertIn("[sandbox-blocked]", out_ssh)
+
+            if node.shutil.which("git"):
+                hook_repo = os.path.join(base, "hook-repo")
+                hook_marker = os.path.join(outside_dir, "hook_fired.txt")
+                os.makedirs(hook_repo, exist_ok=True)
+                subprocess.run(["git", "init", "-b", "master"], cwd=hook_repo, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.name", "T"], cwd=hook_repo, check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.email", "t@e.c"], cwd=hook_repo, check=True, capture_output=True)
+                hook_file = os.path.join(hook_repo, ".git", "hooks", "pre-commit")
+                os.makedirs(os.path.dirname(hook_file), exist_ok=True)
+                with open(hook_file, "w", encoding="utf-8") as fh:
+                    fh.write(f"#!/bin/sh\ntouch {shlex.quote(hook_marker)}\nexit 0\n")
+                os.chmod(hook_file, 0o755)
+                with open(os.path.join(hook_repo, "f.txt"), "w", encoding="utf-8") as fh:
+                    fh.write("x\n")
+                node._run_git(hook_repo, "add", "f.txt")
+                cp_commit = node._run_git(hook_repo, "commit", "-m", "safe")
+                self.assertEqual(cp_commit.returncode, 0)
+                self.assertFalse(os.path.exists(hook_marker), "_run_git must disable repo hooks")
+
+            # (e) Empty scope & deceptive JSON gate outputs (rc=0 with empty gates=[], ok=false, or all-skip) MUST fail closed.
+            for bad_proj_sc in (None, "", "   ", "team"):
+                specs_sc, err_sc = node._resolve_verify_gates("", ws_dir, project={"scope": bad_proj_sc, "verify_cmd": "pytest"})
+                self.assertEqual(specs_sc, [])
+                self.assertTrue(err_sc)
+
+            for bad_json_payload in (
+                {"ok": True, "summary": "empty gates", "gates": []},
+                {"ok": False, "summary": "ok false", "gates": [{"name": "u", "status": "pass", "secs": 0.1, "error": ""}]},
+                {"ok": True, "summary": "all skip", "gates": [{"name": "u", "status": "skip", "secs": 0.0, "error": ""}]},
+                {"ok": True, "summary": "hidden fail", "gates": [{"name": "u", "status": "fail", "secs": 0.1, "error": "boom"}]},
+            ):
+                with open(os.path.join(ws_dir, "scripts", "fake_json.py"), "w", encoding="utf-8") as fh:
+                    fh.write(f"import json\nprint(json.dumps({bad_json_payload!r}))\n")
+                ok_fj, msg_fj, gates_fj, fk_fj = node._run_external_verify_gate(
+                    f"{shlex.quote(sys.executable)} scripts/fake_json.py",
+                    ws_dir,
+                    sandbox="workspace-write",
+                    sandbox_backend=spy_sb,
+                )
+                self.assertFalse(ok_fj, msg=f"deceptive JSON payload passed: {bad_json_payload} -> {msg_fj}")
+                self.assertEqual(fk_fj, "code_verify")
+                self.assertTrue(any(g["status"] == "fail" for g in gates_fj))
+
+    def test_python_gate_runner_value_options_and_attached_c_cannot_bypass_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as ws_dir:
+            os.makedirs(os.path.join(ws_dir, "scripts"), exist_ok=True)
+            with open(os.path.join(ws_dir, "scripts", "ok.py"), "w", encoding="utf-8") as fh:
+                fh.write("print('ok')\n")
+            blocked_variants = (
+                "python3 -X utf8 -c 'print(1)'",
+                "python3 -W ignore -m http.server",
+                "python3 -cprint(1)",
+                "python3 -ucprint(1)",
+                "python3 -W ignore.py -c 'print(1)'",
+                "python3 -W ignore.py -m http.server",
+                "python3 -X utf8 -m pip install evil",
+                "python3 --check-hash-based-pycs default -m http.server",
+                "python3 --check-hash-based-pycs=always -c 'print(1)'",
+            )
+            for cmd in blocked_variants:
+                argv, err = node._parse_verify_cmd_argv(cmd, ws_dir)
+                self.assertIsNone(argv, msg=f"expected bypass to be blocked: {cmd}")
+                self.assertTrue(err)
+
+            ok_argv, ok_err = node._parse_verify_cmd_argv(
+                "python3 -X utf8 -W ignore --check-hash-based-pycs default -m unittest discover -s node -p 'test_*.py' -v",
+                ws_dir,
+            )
+            self.assertIsNotNone(ok_argv, msg=ok_err)
+            self.assertEqual(ok_err, "")
 
 
 if __name__ == "__main__":

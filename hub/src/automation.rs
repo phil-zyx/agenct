@@ -130,7 +130,7 @@ pub fn revoke_disallowed_jobs_sync(
     conn: &Connection,
     user_id: &str,
     perms: &Permissions,
-) -> Result<Vec<(String, String, String)>> {
+) -> Result<Vec<crate::nodes::OrphanedTaskFailure>> {
     let now = now_unix();
     conn.execute(
         "UPDATE node_jobs SET status='failed', lease_hash=NULL, lease_until=NULL, updated_at=?4

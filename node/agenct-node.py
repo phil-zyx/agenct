@@ -63,6 +63,9 @@ _DEFAULT_MASKED_SECRET_NAMES = (
     os.path.join(".config", "gh"),
     os.path.join(".config", "glab-cli"),
     os.path.join(".config", "git", "credentials"),
+    os.path.join(".config", "gcloud"),
+    os.path.join(".cargo", "credentials"),
+    os.path.join(".cargo", "credentials.toml"),
 )
 MAX_RESULT_BYTES = 16_000
 DEFAULT_NODE_TIMEOUT = 3600
@@ -87,6 +90,8 @@ _WORKSPACE_CONTROL_SUBPATHS = (
     ".agents",
     ".agent",
     ".opencode",
+    os.path.join(".cargo", "config.toml"),
+    os.path.join(".cargo", "config"),
 )
 _GIT_CONTROL_SUBPATHS = (
     "hooks",
@@ -782,47 +787,33 @@ def _should_bypass_proxy(url: str, env: dict[str, str] | None = None) -> bool:
     return _host_matches_no_proxy(host, parsed.port, no_proxy_val)
 
 _SCRUBBED_CHILD_ENV_KEYS = (
-    "AGENCT_NODE_TOKEN",
-    "AGENCT_CLOUD_NODE_TOKEN",
-    "AGENCT_MASTER_KEY",
-    "AGENCT_MASTER_KEY_FILE",
-    "AGENCT_MASTER_KEY_OLD",
-    "AGENCT_MASTER_KEY_OLD_FILE",
-    "AGENCT_LOGIN_TOKEN",
-    "AGENCT_GITLAB_CLIENT_SECRET",
-    "AGENCT_GITLAB_CLIENT_SECRET_FILE",
-    "AGENCT_GITLAB_WEBHOOK_SECRET",
+    "AGENCT_NODE_TOKEN", "AGENCT_CLOUD_NODE_TOKEN", "AGENCT_MASTER_KEY", "AGENCT_MASTER_KEY_FILE",
+    "AGENCT_MASTER_KEY_OLD", "AGENCT_MASTER_KEY_OLD_FILE", "AGENCT_LOGIN_TOKEN",
+    "AGENCT_GITLAB_CLIENT_SECRET", "AGENCT_GITLAB_CLIENT_SECRET_FILE", "AGENCT_GITLAB_WEBHOOK_SECRET",
 )
-
 _SANDBOX_SCRUBBED_ENV_KEYS = (
-    "SSH_AUTH_SOCK",
-    "SSH_AGENT_PID",
-    "GIT_ASKPASS",
-    "SSH_ASKPASS",
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "GH_ENTERPRISE_TOKEN",
-    "GITHUB_ENTERPRISE_TOKEN",
-    "GITLAB_TOKEN",
-    "GITLAB_PRIVATE_TOKEN",
-    "GLAB_TOKEN",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "NPM_TOKEN",
+    "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND",
+    "GIT_CONFIG_PARAMETERS", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+    "GITLAB_TOKEN", "GITLAB_PRIVATE_TOKEN", "GLAB_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN", "NPM_TOKEN", "DOCKER_CONFIG", "KUBECONFIG", "GOOGLE_APPLICATION_CREDENTIALS",
+    "GPG_AGENT_INFO", "GNUPGHOME", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+    "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GH_CONFIG_DIR", "CI_JOB_TOKEN", "GITEA_TOKEN", "BITBUCKET_TOKEN",
+    "AWS_PROFILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AZURE_CLIENT_SECRET", "AZURE_ACCESS_TOKEN", "CLOUDSDK_CONFIG", "CLOUDSDK_AUTH_ACCESS_TOKEN",
+    "GOOGLE_OAUTH_ACCESS_TOKEN", "NPM_CONFIG_TOKEN", "NODE_AUTH_TOKEN", "YARN_NPM_AUTH_TOKEN",
+    "CARGO_REGISTRY_TOKEN", "PYPI_API_TOKEN", "TWINE_PASSWORD", "VAULT_TOKEN", "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN", "DOCKER_AUTH_CONFIG",
 )
+_SCRUBBED_CHILD_UPPER: frozenset[str] = frozenset(k.upper() for k in _SCRUBBED_CHILD_ENV_KEYS)
+_SANDBOX_SCRUBBED_UPPER: frozenset[str] = frozenset(k.upper() for k in _SANDBOX_SCRUBBED_ENV_KEYS)
 
 
-def _build_child_base_env(
-    base_env: dict[str, str] | None = None,
-    *,
-    sandbox: str = "workspace-write",
-) -> dict[str, str]:
+def _build_child_base_env(base_env: dict[str, str] | None = None, *, sandbox: str = "workspace-write") -> dict[str, str]:
     env = dict(os.environ if base_env is None else base_env)
-    for key in _SCRUBBED_CHILD_ENV_KEYS:
-        env.pop(key, None)
-    if sandbox != "unsafe-full":
-        for key in _SANDBOX_SCRUBBED_ENV_KEYS:
+    for key in list(env):
+        uk = key.upper()
+        sb_hit = uk in _SANDBOX_SCRUBBED_UPPER or uk.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")) or (uk.startswith("CARGO_REGISTRIES_") and uk.endswith("_TOKEN"))
+        if uk in _SCRUBBED_CHILD_UPPER or (sandbox != "unsafe-full" and sb_hit):
             env.pop(key, None)
     return env
 
@@ -3155,16 +3146,21 @@ def sanitize_job_effort(val: object) -> str:
     return s if s in VALID_EFFORTS else ""
 
 
-def default_masked_paths(
-    home_dir: str | None = None,
-    state_dir: str | None = None,
-) -> tuple[str, ...]:
-    """Return host credential and node state paths hidden inside OS sandboxes."""
+def default_masked_paths(home_dir: str | None = None, state_dir: str | None = None) -> tuple[str, ...]:
+    """Return host credential, XDG/env secret, and node state paths hidden inside OS sandboxes."""
     home = os.path.abspath(home_dir or os.path.expanduser("~"))
     out: list[str] = [os.path.join(home, name) for name in _DEFAULT_MASKED_SECRET_NAMES]
+    if xdg := (os.environ.get("XDG_CONFIG_HOME") or "").strip():
+        out.extend(os.path.join(os.path.abspath(os.path.expanduser(xdg)), s) for s in ("gh", "glab-cli", os.path.join("git", "credentials"), "gcloud"))
+    for ek in ("GH_CONFIG_DIR", "GNUPGHOME", "DOCKER_CONFIG", "GOOGLE_APPLICATION_CREDENTIALS", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "SSH_AUTH_SOCK"):
+        if val := (os.environ.get(ek) or "").strip():
+            out.append(os.path.abspath(os.path.expanduser(val)))
+    out.extend(os.path.abspath(os.path.expanduser(s.strip())) for s in (os.environ.get("KUBECONFIG") or "").split(os.pathsep) if s.strip())
+    if hasattr(os, "getuid"):
+        out.extend(os.path.join("/run/user", str(os.getuid()), s) for s in ("keyring", "gnupg"))
     if state_dir:
         out.append(os.path.abspath(state_dir))
-    return tuple(out)
+    return tuple(dict.fromkeys(out))
 
 
 def _collect_git_dir_control_paths(git_dir: str, out: list[str]) -> None:
@@ -3447,7 +3443,7 @@ class BubblewrapSandbox(SandboxBackend):
             if os.path.isdir(real):
                 cmd.extend(["--tmpfs", real])
                 masked_real.add(real)
-            elif os.path.isfile(real):
+            elif os.path.exists(real):
                 cmd.extend(["--ro-bind", "/dev/null", real])
                 masked_real.add(real)
 
@@ -3479,6 +3475,14 @@ class BubblewrapSandbox(SandboxBackend):
         # 4. Engine session/cache state paths required for headless execution & session resume.
         for state_p in policy.state_paths:
             _overlay_bind(state_p, ro=False)
+
+        # 4b. Re-apply credential/state masks strictly nested inside bound dirs (e.g. workdir == ~).
+        for m_real in sorted(masked_real):
+            if any(b != m_real and _is_same_or_parent_dir(b, m_real) for b in bound_real):
+                if os.path.isdir(m_real):
+                    cmd.extend(["--tmpfs", m_real])
+                elif os.path.exists(m_real):
+                    cmd.extend(["--ro-bind", "/dev/null", m_real])
 
         # 5. Control-plane read-only overlays inside workspace-write (blocks hook/config tampering).
         if (
@@ -3619,6 +3623,9 @@ class CliNativeSandbox(SandboxBackend):
     name = "cli-native"
     os_isolated = False
 
+    def __init__(self, *, fallback_from: str = "") -> None:
+        self.fallback_from = fallback_from
+
 
 class DirectSandbox(SandboxBackend):
     """No outer isolation wrapper (used exclusively for unsafe-full / manual elevated runs)."""
@@ -3628,49 +3635,32 @@ class DirectSandbox(SandboxBackend):
 
 
 def resolve_sandbox_backend(
-    requested: str | None = "auto",
-    *,
-    system: str | None = None,
-    which: Callable[[str], str | None] | None = None,
-    runner: Callable[..., subprocess.CompletedProcess] | None = None,
+    requested: str | None = "auto", *, system: str | None = None,
+    which: Callable[[str], str | None] | None = None, runner: Callable[..., subprocess.CompletedProcess] | None = None,
 ) -> SandboxBackend:
     """Resolve host OS sandbox backend (auto -> bwrap | seatbelt | cli-native)."""
     raw = (requested or "auto").strip().lower()
     if raw not in VALID_SANDBOX_BACKENDS:
-        print(
-            f"[agenct-node] Warning: unknown sandbox backend '{raw}'; falling back to 'auto'.",
-            file=sys.stderr,
-            flush=True,
-        )
-        raw = "auto"
-
+        print(f"[agenct-node] Warning: unknown sandbox backend '{raw}'; marking fail-closed.", file=sys.stderr, flush=True)
+        return CliNativeSandbox(fallback_from=f"invalid:{raw}")
     which_fn = which or shutil.which
     if raw == "cli-native":
         return CliNativeSandbox()
     if raw == "bwrap":
         if probe_bwrap(system=system, which=which_fn, runner=runner):
             return BubblewrapSandbox(bwrap_bin=which_fn("bwrap"))
-        print(
-            "[agenct-node] Warning: --sandbox-backend=bwrap unavailable on this host; falling back to 'cli-native'.",
-            file=sys.stderr,
-            flush=True,
-        )
-        return CliNativeSandbox()
+        print("[agenct-node] Warning: --sandbox-backend=bwrap unavailable on this host; falling back to 'cli-native'.", file=sys.stderr, flush=True)
+        return CliNativeSandbox(fallback_from="bwrap")
     if raw == "seatbelt":
         if probe_seatbelt(system=system, which=which_fn, runner=runner):
             return SeatbeltSandbox(sandbox_exec_bin=which_fn("sandbox-exec"))
-        print(
-            "[agenct-node] Warning: --sandbox-backend=seatbelt unavailable on this host; falling back to 'cli-native'.",
-            file=sys.stderr,
-            flush=True,
-        )
-        return CliNativeSandbox()
-
+        print("[agenct-node] Warning: --sandbox-backend=seatbelt unavailable on this host; falling back to 'cli-native'.", file=sys.stderr, flush=True)
+        return CliNativeSandbox(fallback_from="seatbelt")
     if probe_bwrap(system=system, which=which_fn, runner=runner):
         return BubblewrapSandbox(bwrap_bin=which_fn("bwrap"))
     if probe_seatbelt(system=system, which=which_fn, runner=runner):
         return SeatbeltSandbox(sandbox_exec_bin=which_fn("sandbox-exec"))
-    return CliNativeSandbox()
+    return CliNativeSandbox(fallback_from="auto")
 
 
 def tighten_sandbox(node_sandbox: str, requested: object) -> str:
@@ -4118,14 +4108,10 @@ class WorktreeSetupError(RuntimeError):
 
 
 def _run_git(repo: str, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-    )
+    env = _build_child_base_env(sandbox="workspace-write")
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    git_cmd = ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=never", *args]
+    return subprocess.run(git_cmd, cwd=repo, env=env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=timeout, check=False)
 
 
 def _git_first_error(proc: subprocess.CompletedProcess[str]) -> str:
@@ -4185,41 +4171,31 @@ def _classify_failure_kind(
     return default
 
 
-def _parse_verify_json_gates(stdout: str) -> tuple[str, list[dict]]:
+def _parse_verify_json_gates(stdout: str) -> tuple[bool, bool, str, list[dict]]:
     text = (stdout or "").strip()
     if not text.startswith("{"):
-        return "", []
+        return False, True, "", []
     try:
         parsed = json.loads(text)
     except (ValueError, TypeError):
-        return "", []
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("gates"), list):
-        return "", []
+        return False, True, "", []
+    if not isinstance(parsed, dict) or ("gates" not in parsed and "ok" not in parsed):
+        return False, True, "", []
+    raw_gates, summ = parsed.get("gates"), str(parsed.get("summary") or "").strip()
+    if raw_gates is not None and not isinstance(raw_gates, list):
+        return True, False, summ, []
     gates: list[dict] = []
-    for raw in parsed["gates"][:20]:
-        if not isinstance(raw, dict):
-            continue
-        name = str(raw.get("name") or "").strip()[:48]
-        if not name:
-            continue
+    for raw in (raw_gates or [])[:20]:
+        if not isinstance(raw, dict) or not (name := str(raw.get("name") or "").strip()[:48]):
+            return True, False, summ, []
         raw_st = str(raw.get("status") or "").strip().lower()
-        if raw_st in ("pass", "fail", "skip"):
-            st = raw_st
-        else:
-            st = "pass" if raw.get("ok") else "fail"
+        st = raw_st if raw_st in ("pass", "fail", "skip") else ("pass" if raw.get("ok") is True else "fail")
         try:
             secs = round(max(0.0, float(raw.get("secs") or 0.0)), 2)
         except (TypeError, ValueError):
             secs = 0.0
-        gates.append(
-            {
-                "name": name,
-                "status": st,
-                "secs": secs,
-                "error": str(raw.get("error") or "").strip()[:240],
-            }
-        )
-    return str(parsed.get("summary") or "").strip(), gates
+        gates.append({"name": name, "status": st, "secs": secs, "error": str(raw.get("error") or "").strip()[:240]})
+    return True, parsed.get("ok") is not False, summ, gates
 
 
 _ISOLATED_BUILD_CACHE_SUBDIRS: tuple[tuple[str, str], ...] = (
@@ -4304,53 +4280,238 @@ def _log_repo_notice(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
-def _run_external_verify_gate(
-    verify_cmd: str,
-    cwd: str,
-    *,
-    main_repo: str | None = None,
-    timeout: int = DEFAULT_VERIFY_TIMEOUT,
-    progress_cb=None,
-) -> tuple[bool, str, list[dict], str]:
-    """Run an external host-side verification command outside the agent's control.
+_SHELL_OPERATOR_CHARS: frozenset[str] = frozenset("; | & > < ` $ ( ) { } * ? [ ]".split())
+_ALLOWED_PY_MODULES: frozenset[str] = frozenset("unittest pytest py_compile compileall mypy ruff flake8 black coverage".split())
+_FORBIDDEN_VERIFY_FLAGS: frozenset[str] = frozenset(
+    "-c -e --eval --input-type --import --loader --experimental-loader --script-shell --userconfig --globalconfig --prefix --config -exec -toolexec".split()
+)
+_GATE_SECRET_ENV_MARKERS = ("_TOKEN", "_SECRET", "_PASSWORD", "_PRIVATE_KEY", "_CREDENTIALS", "_API_KEY")
+_SAFE_PY_BOOL_FLAGS = frozenset("bBdEIOqRsSuvx")
 
-    Returns `(ok, summary_text, structured_gates, failure_kind)`.
-    """
+
+def _has_parent_path_segment(val: str) -> bool:
+    return any(seg == ".." for seg in re.split(r"[/\\=:]", val))
+
+
+def _is_python_runner_name(base: str) -> bool:
+    return base in ("python", "python3") or (base.startswith("python3.") and base[8:].isdigit())
+
+
+def _tokenize_safe_verify_cmd(raw_cmd: str) -> tuple[list[str] | None, str]:
+    s = (raw_cmd or "").strip()
+    if not s or len(s) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in s):
+        return None, "外置门禁命令为空、超长或含控制字符"
+    argv, cur, in_tok, quote, i, n = [], [], False, None, 0, len(s)
+    while i < n:
+        ch = s[i]
+        i += 1
+        if quote is None:
+            if ch.isspace():
+                if in_tok:
+                    argv.append("".join(cur)); cur.clear(); in_tok = False
+            elif ch in ("'", '"'):
+                quote, in_tok = ch, True
+            elif ch == "\\":
+                if i >= n or s[i] in _SHELL_OPERATOR_CHARS:
+                    return None, "外置门禁命令拒绝转义元字符或未闭合转义"
+                cur.append(s[i]); i += 1; in_tok = True
+            elif ch in _SHELL_OPERATOR_CHARS:
+                return None, f"外置门禁命令拒绝 shell 元字符/通配符/重定向（'{ch}'）"
+            else:
+                cur.append(ch); in_tok = True
+        elif quote == "'":
+            if ch == "'": quote = None
+            else: cur.append(ch)
+        elif ch == '"':
+            quote = None
+        elif ch in ("`", "$"):
+            return None, f"外置门禁命令拒绝命令替换或变量展开（'{ch}'）"
+        elif ch == "\\":
+            if i >= n or s[i] in ("`", "$"):
+                return None, "外置门禁命令拒绝命令展开或未闭合转义"
+            if s[i] not in ('"', "\\"): cur.append("\\")
+            cur.append(s[i]); i += 1
+        else:
+            cur.append(ch)
+    if quote is not None:
+        return None, "外置门禁命令存在未闭合引号"
+    if in_tok:
+        argv.append("".join(cur))
+    if not argv or any(not t.strip() for t in argv):
+        return None, "外置门禁命令不能为空或含空参数"
+    return argv, ""
+
+
+def _validate_py_verify_args(args: list[str]) -> str:
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return "" if (i + 1 < len(args) and not args[i + 1].startswith("-") and args[i + 1].endswith(".py")) else "外置门禁 python -- 后必须跟 .py 脚本"
+        if a.startswith("--check-hash-based-pycs="):
+            if a.split("=", 1)[1] not in ("default", "always", "never"):
+                return f"外置门禁拒绝非法 python 选项：{a}"
+            i += 1; continue
+        if a == "--check-hash-based-pycs":
+            if i + 1 >= len(args) or args[i + 1] not in ("default", "always", "never"):
+                return "外置门禁拒绝缺失或非法的 --check-hash-based-pycs 参数"
+            i += 2; continue
+        if a.startswith("-"):
+            if a == "-" or a.startswith("--"):
+                return f"外置门禁拒绝未授权 python 选项：{a}"
+            sh = a[1:]
+            for idx, ch in enumerate(sh):
+                rest = sh[idx + 1:]
+                if ch in _SAFE_PY_BOOL_FLAGS:
+                    continue
+                if ch in ("W", "X", "Q"):
+                    if not rest:
+                        if i + 1 >= len(args) or not args[i + 1]:
+                            return f"外置门禁 python {a} 缺少参数值"
+                        i += 1
+                    break
+                if ch == "m":
+                    mod = rest if rest else (args[i + 1] if i + 1 < len(args) else "")
+                    return "" if mod in _ALLOWED_PY_MODULES else f"外置门禁拒绝未授权 python -m 模块：{mod or '<empty>'}"
+                return f"外置门禁拒绝内联 python -c 或未授权短参数：{a}"
+            i += 1; continue
+        return "" if a.endswith(".py") else f"外置门禁 python 目标必须为 .py 脚本：{a}"
+    return "外置门禁 python 命令必须指定脚本或 -m 模块"
+
+
+def _validate_verify_runner_contract(exe_tok: str, exe_base: str, args: list[str], *, is_sys_python: bool = False) -> str:
+    if not os.path.isabs(exe_tok) and ("/" in exe_tok or "\\" in exe_tok):
+        rel = exe_tok[2:] if exe_tok.startswith("./") else exe_tok
+        return "" if ("\\" not in exe_tok and rel.startswith("scripts/") and rel.endswith((".py", ".mjs", ".js"))) else f"外置门禁仅允许 ./scripts/*.{{py,mjs,js}}：{exe_tok}"
+    if is_sys_python or _is_python_runner_name(exe_base):
+        return _validate_py_verify_args(args)
+    sub = args[0] if args else ""
+    if exe_base == "pytest": return ""
+    if exe_base == "cargo": return "" if sub in ("test", "check", "clippy", "fmt", "bench", "nextest") else f"外置门禁拒绝未授权 cargo 子命令：{sub}"
+    if exe_base == "npm": return "" if (sub == "test" or (sub == "run" and len(args) >= 2 and not args[1].startswith("-"))) else "外置门禁仅允许 `npm test` 或 `npm run <script>`"
+    if exe_base == "go": return "" if sub in ("test", "vet") else f"外置门禁仅允许 `go test` 或 `go vet`：{sub}"
+    if exe_base == "node":
+        has_script = False
+        for a in args:
+            if a.startswith("-"):
+                if a in ("-", "-e", "-p", "-r", "--print", "--require") or a.startswith(("--print=", "--require=", "--inspect")) or (not a.startswith("--") and any(c in a[1:] for c in ("e", "p", "r"))):
+                    return f"外置门禁拒绝 node 内联执行或预加载参数：{a}"
+            elif not has_script:
+                if not a.endswith((".js", ".mjs", ".cjs")): return f"外置门禁 node 目标必须为 .js/.mjs/.cjs 脚本：{a}"
+                has_script = True
+        return "" if has_script else "外置门禁 node 命令必须指定脚本文件"
+    return f"外置门禁仅允许受信测试运行器，拒绝：{exe_tok}"
+
+
+def _parse_verify_cmd_argv(
+    verify_cmd: str, cwd: str, *, allow_outside: bool = False, forbid_inline_eval: bool = False, masked_paths: tuple[str, ...] = (),
+) -> tuple[list[str] | None, str]:
+    argv, tok_err = _tokenize_safe_verify_cmd(verify_cmd)
+    if argv is None:
+        return None, tok_err
+    cwd_real = os.path.realpath(os.path.abspath(cwd)) if cwd else ""
+    exe_tok = argv[0].strip()
+    if not exe_tok or exe_tok.startswith(("-", "~", "@")) or _has_parent_path_segment(exe_tok) or "://" in exe_tok:
+        return None, f"外置门禁拒绝不安全的可执行路径：{exe_tok}"
+    exe_base = os.path.basename(exe_tok.replace("\\", "/")).lower().removesuffix(".exe")
+    if forbid_inline_eval and (os.path.isabs(exe_tok) or exe_tok.startswith(("/", "\\"))):
+        return None, f"共享项目外置门禁拒绝绝对路径命令：{exe_tok}"
+    sys_py_real = os.path.realpath(sys.executable) if sys.executable else ""
+    is_sys_py = bool(os.path.isabs(exe_tok) and sys_py_real and os.path.realpath(os.path.abspath(exe_tok)) == sys_py_real)
+    is_py = is_sys_py or _is_python_runner_name(exe_base)
+    if not allow_outside and cwd_real:
+        if os.path.isabs(exe_tok):
+            exe_real = os.path.realpath(os.path.abspath(exe_tok))
+            if not _is_path_within_dir(exe_real, cwd_real):
+                if any(os.path.exists(mp) and _is_same_or_parent_dir(os.path.realpath(mp), exe_real) for mp in masked_paths):
+                    return None, f"外置门禁拒绝敏感凭据目录程序：{exe_tok}"
+                if _is_same_or_parent_dir(os.path.realpath(tempfile.gettempdir()), exe_real):
+                    return None, f"外置门禁拒绝临时目录程序：{exe_tok}"
+                which_hit = shutil.which(exe_base)
+                trusted = {p for p in (sys_py_real, os.path.realpath(which_hit) if which_hit else "") if p}
+                if exe_real not in trusted:
+                    return None, f"外置门禁拒绝未受信路径：{exe_tok}"
+        elif ("/" in exe_tok or "\\" in exe_tok) and not _is_path_within_dir(os.path.join(cwd_real, exe_tok), cwd_real):
+            return None, f"外置门禁可执行路径越出工作目录：{exe_tok}"
+    for arg in argv[1:]:
+        fk = arg.split("=", 1)[0]
+        py_bad = is_py and (arg.startswith("-c") or (arg.startswith("-m") and len(arg) > 2 and arg[2:] not in _ALLOWED_PY_MODULES))
+        if arg == "-" or arg.startswith("@") or fk in _FORBIDDEN_VERIFY_FLAGS or py_bad:
+            return None, f"外置门禁拒绝内联执行或危险参数：{arg}"
+        cands = [arg, *([arg.split("=", 1)[1]] if "=" in arg else []), *([arg[2:]] if arg.startswith("-") and not arg.startswith("--") and len(arg) > 2 else [])]
+        for cand in cands:
+            if not cand: continue
+            if _has_parent_path_segment(cand) or cand.startswith("~") or "~/" in cand or "~\\" in cand or "://" in cand:
+                return None, f"外置门禁参数拒绝越界路径：{arg}"
+            if not allow_outside and cwd_real:
+                if os.path.isabs(cand) or cand.startswith(("/", "\\")) or (len(cand) >= 2 and cand[0].isalpha() and cand[1] == ":"):
+                    if not _is_path_within_dir(cand, cwd_real): return None, f"外置门禁参数拒绝工作区外绝对路径：{arg}"
+                elif (cand is arg or "=" in arg) and not _is_path_within_dir(os.path.join(cwd_real, cand), cwd_real):
+                    return None, f"外置门禁参数越出工作目录：{arg}"
+    if runner_err := _validate_verify_runner_contract(exe_tok, exe_base, argv[1:], is_sys_python=is_sys_py):
+        return None, runner_err
+    return argv, ""
+
+
+def _sandbox_gate_fail(msg: str) -> tuple[bool, str, list[dict], str]:
+    return False, msg, [{"name": "verify", "status": "fail", "secs": 0.0, "error": msg[:240]}], "sandbox"
+
+
+def _run_external_verify_gate(
+    verify_cmd: str, cwd: str, *, main_repo: str | None = None, allowed_root: str | None = None,
+    sandbox: str = "workspace-write", sandbox_backend: str | SandboxBackend = "auto",
+    state_dir: str | None = None, protect_control_paths: bool | None = None,
+    project_scope: str = "", timeout: int = DEFAULT_VERIFY_TIMEOUT, progress_cb=None,
+) -> tuple[bool, str, list[dict], str]:
+    if sandbox not in _SANDBOX_RANK:
+        return _sandbox_gate_fail(f"外置门禁拒绝未知沙箱模式：{sandbox!r}")
+    allow_outside = sandbox == "unsafe-full"
+    norm_scope = (project_scope or "").strip().lower()
+    if norm_scope and norm_scope not in ("personal", "group"):
+        return _sandbox_gate_fail(f"外置门禁拒绝无效项目作用域：{project_scope!r}")
+    masked_paths = default_masked_paths(home_dir=os.path.expanduser("~"), state_dir=state_dir)
+    if not cwd or not os.path.isdir(cwd):
+        return _sandbox_gate_fail(f"外置门禁工作目录不存在或无效：{cwd}")
+    cwd_real = os.path.realpath(os.path.abspath(cwd))
+    if not allow_outside:
+        if allowed_root:
+            root_real = os.path.realpath(os.path.abspath(allowed_root))
+            if not _is_same_or_parent_dir(root_real, cwd_real):
+                return _sandbox_gate_fail(f"外置门禁工作目录越出受限边界：{cwd_real}")
+            dot_git = os.path.join(cwd_real, ".git")
+            if os.path.islink(dot_git) and not _is_path_within_dir(dot_git, root_real):
+                return _sandbox_gate_fail(f"外置门禁拒绝越界 .git 软链：{dot_git}")
+        if any(mp and os.path.exists(mp) and _is_same_or_parent_dir(os.path.realpath(mp), cwd_real) for mp in masked_paths):
+            return _sandbox_gate_fail(f"外置门禁拒绝在敏感凭据目录内运行：{cwd_real}")
+    parsed_argv, cmd_err = _parse_verify_cmd_argv(verify_cmd, cwd_real, allow_outside=allow_outside, forbid_inline_eval=(norm_scope == "group"), masked_paths=masked_paths)
+    if parsed_argv is None:
+        return _sandbox_gate_fail(cmd_err)
+    resolved_sb: SandboxBackend = DirectSandbox() if allow_outside else (sandbox_backend if isinstance(sandbox_backend, SandboxBackend) else resolve_sandbox_backend(sandbox_backend))
+    if not allow_outside and not resolved_sb.os_isolated:
+        fb_reason = getattr(resolved_sb, "fallback_from", "")
+        if norm_scope == "group" or fb_reason:
+            return _sandbox_gate_fail(f"外置门禁缺少可用 OS 级沙箱隔离（scope={norm_scope or 'personal'}, backend={fb_reason or 'cli-native'}），已 fail-closed 阻断")
     if progress_cb is not None:
         progress_cb("正在运行外置门禁验收…", verify_cmd[:120])
-    env = os.environ.copy()
-    wt_cache_target = os.path.join(os.path.realpath(cwd), ".cache", "target") if cwd else ""
-    wt_cache_populated = False
-    if wt_cache_target and os.path.isdir(wt_cache_target):
-        try:
-            wt_cache_populated = any(name != ".gitignore" for name in os.listdir(wt_cache_target))
-        except OSError:
-            wt_cache_populated = False
-    cur_target = str(env.get("CARGO_TARGET_DIR") or "").strip()
-    if wt_cache_populated:
-        env["CARGO_TARGET_DIR"] = wt_cache_target
-    elif cur_target:
-        if not _is_dir_writable(cur_target) and cwd and _is_dir_writable(cwd):
-            env["CARGO_TARGET_DIR"] = os.path.join(_ensure_workspace_cache_root(cwd), "target")
-    elif main_repo and os.path.isfile(os.path.join(main_repo, "hub", "Cargo.toml")):
+    eff_protect_control = is_protect_control_paths_enabled() if protect_control_paths is None else bool(protect_control_paths)
+    env = _build_child_base_env(sandbox=sandbox)
+    if not allow_outside:
+        for key in [k for k in env if any(m in k.upper() for m in _GATE_SECRET_ENV_MARKERS)]:
+            env.pop(key, None)
+        env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+    if sandbox == "workspace-write":
+        env.update(resolve_workspace_cache_env(cwd_real, env, sandbox=sandbox, force_all=True))
+    elif sandbox == "unsafe-full" and main_repo and os.path.isfile(os.path.join(main_repo, "hub", "Cargo.toml")):
         main_real = os.path.realpath(os.path.abspath(main_repo))
         shared_target = os.path.join(main_real, "hub", "target")
         if _is_path_within_dir(shared_target, main_real) and _is_dir_writable(shared_target):
             env["CARGO_TARGET_DIR"] = os.path.realpath(shared_target)
-        elif cwd and _is_dir_writable(cwd):
-            env["CARGO_TARGET_DIR"] = os.path.join(_ensure_workspace_cache_root(cwd), "target")
+    env.update({"AGENCT_WORKDIR": cwd_real, "AGENCT_SANDBOX": sandbox, "AGENCT_ISOLATION": resolved_sb.name, "GIT_TERMINAL_PROMPT": "0", "NO_COLOR": "1", "CLICOLOR": "0", "FORCE_COLOR": "0", "TERM": "dumb"})
+    sb_policy = SandboxPolicy(mode=sandbox, workdir=cwd_real, state_paths=(), masked_paths=masked_paths, protect_control_paths=eff_protect_control)
+    w_argv, w_shell, w_cwd, w_env = resolved_sb.wrap(parsed_argv, shell=False, cwd=cwd_real, env=env, policy=sb_policy)
     started = time.monotonic()
     try:
-        proc = subprocess.run(
-            verify_cmd,
-            shell=True,
-            cwd=cwd,
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-        )
+        proc = subprocess.run(w_argv, shell=w_shell, cwd=w_cwd, env=w_env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         msg = f"外置门禁超时（>{timeout}s）：{verify_cmd}"
         return False, msg, [{"name": "verify", "status": "fail", "secs": float(timeout), "error": msg[:240]}], "timeout"
@@ -4358,36 +4519,25 @@ def _run_external_verify_gate(
         msg = f"外置门禁启动失败：{exc}"
         return False, msg, [{"name": "verify", "status": "fail", "secs": 0.0, "error": msg[:240]}], "env"
     elapsed = round(time.monotonic() - started, 2)
-    out = strip_ansi(proc.stdout or "").strip()
-    err = strip_ansi(proc.stderr or "").strip()
-    json_summary, parsed_gates = _parse_verify_json_gates(out)
-    if proc.returncode == 0:
+    out, err = strip_ansi(proc.stdout or "").strip(), strip_ansi(proc.stderr or "").strip()
+    is_json, json_ok, json_summary, parsed_gates = _parse_verify_json_gates(out)
+    json_contract_ok = not is_json or (json_ok and bool(parsed_gates) and all(g["status"] != "fail" for g in parsed_gates) and any(g["status"] == "pass" for g in parsed_gates))
+    if proc.returncode == 0 and json_contract_ok:
         headline = json_summary or (out.splitlines()[-1] if out else "all checks passed")
-        gates = parsed_gates or [{"name": "verify", "status": "pass", "secs": elapsed, "error": ""}]
-        return True, f"外置门禁通过（{elapsed:.1f}s）：{headline[:180]}", gates, "none"
-
-    first_err = ""
-    if parsed_gates:
-        failed_gate = next((g for g in parsed_gates if g["status"] == "fail"), None)
-        if failed_gate:
-            first_err = f"{failed_gate['name']}: {failed_gate['error']}" if failed_gate["error"] else failed_gate["name"]
+        return True, f"外置门禁通过（{elapsed:.1f}s）：{headline[:180]}", parsed_gates or [{"name": "verify", "status": "pass", "secs": elapsed, "error": ""}], "none"
+    failed_gate = next((g for g in parsed_gates if g["status"] == "fail"), None)
+    first_err = (f"{failed_gate['name']}: {failed_gate['error']}" if failed_gate["error"] else failed_gate["name"]) if failed_gate else ""
+    if is_json and not json_contract_ok and not first_err:
+        first_err = json_summary or "结构化门禁回执未通过"
     if not first_err:
-        for stream in (err, out):
-            for raw in stream.splitlines():
-                s = raw.strip()
-                if s:
-                    first_err = s[:220]
-                    break
-            if first_err:
-                break
+        first_err = next((ln.strip()[:220] for stream in (err, out) for ln in stream.splitlines() if ln.strip()), "")
     combined = f"{first_err}\n{err}\n{out}"
-    fk = _classify_failure_kind("failed", combined, default="code_verify")
-    gates = parsed_gates or [{"name": "verify", "status": "fail", "secs": elapsed, "error": (first_err or "failed")[:240]}]
+    sb_block = detect_sandbox_block("custom", out, err, combined) if (not parsed_gates and ("read-only file system" in combined.lower() or "sandbox blocked" in combined.lower())) else ""
+    fk = _classify_failure_kind("failed", combined, blocked_reason=sb_block, default="code_verify")
+    gates = parsed_gates if (parsed_gates and any(g["status"] == "fail" for g in parsed_gates)) else [{"name": "verify", "status": "fail", "secs": elapsed, "error": (first_err or "failed")[:240]}]
     tail_src = json_summary or "\n".join((err or out).splitlines()[-12:])[-1200:]
     summary = f"外置门禁失败（rc={proc.returncode}，{elapsed:.1f}s）：{first_err or 'failed'}"
-    if tail_src:
-        summary = f"{summary}\n{tail_src}"
-    return False, summary, gates, fk
+    return False, f"{summary}\n{tail_src}" if tail_src else summary, gates, fk
 
 
 _SKIP_REPO_SCAN_DIRS: frozenset[str] = frozenset(
@@ -4396,39 +4546,21 @@ _SKIP_REPO_SCAN_DIRS: frozenset[str] = frozenset(
 
 
 def _resolve_bounded_git_root(
-    cand_path: str,
-    boundary_real: str,
-    *,
-    allow_outside: bool = False,
-    log_fn: Callable[[str], None] | None = None,
+    cand_path: str, boundary_real: str, *, allow_outside: bool = False, log_fn: Callable[[str], None] | None = None,
 ) -> str | None:
     """Resolve `cand_path` to a git toplevel via `os.path.realpath` and enforce boundary containment."""
     if not cand_path or not boundary_real:
         return None
-    boundary_norm = os.path.realpath(os.path.abspath(boundary_real))
-    cand_abs = os.path.abspath(cand_path)
-    cand_real = os.path.realpath(cand_abs)
+    boundary_norm, cand_real = os.path.realpath(os.path.abspath(boundary_real)), os.path.realpath(os.path.abspath(cand_path))
     if not allow_outside and not _is_same_or_parent_dir(boundary_norm, cand_real):
-        if log_fn:
-            log_fn(
-                f"[agenct-node] [repo-resolve] rejected out-of-bounds candidate '{cand_path}' -> "
-                f"'{cand_real}' (outside '{boundary_norm}')"
-            )
+        if log_fn: log_fn(f"[agenct-node] [repo-resolve] rejected out-of-bounds candidate '{cand_path}' -> '{cand_real}' (outside '{boundary_norm}')")
         return None
     if not os.path.isdir(cand_real):
         return None
-
     cand_dot_git = os.path.join(cand_real, ".git")
-    if os.path.islink(cand_dot_git) and not allow_outside:
-        dg_real = os.path.realpath(cand_dot_git)
-        if not _is_same_or_parent_dir(boundary_norm, dg_real):
-            if log_fn:
-                log_fn(
-                    f"[agenct-node] [repo-resolve] rejected candidate '{cand_real}' with out-of-bounds "
-                    f".git symlink -> '{dg_real}' (outside '{boundary_norm}')"
-                )
-            return None
-
+    if os.path.islink(cand_dot_git) and not allow_outside and not _is_same_or_parent_dir(boundary_norm, os.path.realpath(cand_dot_git)):
+        if log_fn: log_fn(f"[agenct-node] [repo-resolve] rejected candidate '{cand_real}' with out-of-bounds .git symlink (outside '{boundary_norm}')")
+        return None
     top_p = _run_git(cand_real, "rev-parse", "--show-toplevel")
     if top_p.returncode != 0 or not top_p.stdout.strip():
         return None
@@ -4436,48 +4568,23 @@ def _resolve_bounded_git_root(
     if not os.path.isdir(repo_real):
         return None
     if not allow_outside and not _is_same_or_parent_dir(boundary_norm, repo_real):
-        if log_fn:
-            log_fn(
-                f"[agenct-node] [repo-resolve] rejected git toplevel '{repo_real}' outside boundary '{boundary_norm}'"
-            )
+        if log_fn: log_fn(f"[agenct-node] [repo-resolve] rejected git toplevel '{repo_real}' outside boundary '{boundary_norm}'")
         return None
-
     repo_dot_git = os.path.join(repo_real, ".git")
-    if os.path.islink(repo_dot_git) and not allow_outside:
-        rdg_real = os.path.realpath(repo_dot_git)
-        if not _is_same_or_parent_dir(boundary_norm, rdg_real):
-            if log_fn:
-                log_fn(
-                    f"[agenct-node] [repo-resolve] rejected repo '{repo_real}' with out-of-bounds "
-                    f".git symlink -> '{rdg_real}' (outside '{boundary_norm}')"
-                )
-            return None
-
+    if os.path.islink(repo_dot_git) and not allow_outside and not _is_same_or_parent_dir(boundary_norm, os.path.realpath(repo_dot_git)):
+        if log_fn: log_fn(f"[agenct-node] [repo-resolve] rejected repo '{repo_real}' with out-of-bounds .git symlink (outside '{boundary_norm}')")
+        return None
     if repo_real != boundary_norm and not allow_outside:
-        if not os.path.exists(repo_dot_git):
-            return None
-        rdg_real = os.path.realpath(repo_dot_git)
-        if not _is_same_or_parent_dir(boundary_norm, rdg_real):
-            if log_fn:
-                log_fn(
-                    f"[agenct-node] [repo-resolve] rejected child repo '{repo_real}' with out-of-bounds "
-                    f".git -> '{rdg_real}' (outside '{boundary_norm}')"
-                )
+        if not os.path.exists(repo_dot_git) or not _is_same_or_parent_dir(boundary_norm, os.path.realpath(repo_dot_git)):
+            if log_fn: log_fn(f"[agenct-node] [repo-resolve] rejected child repo '{repo_real}' with out-of-bounds .git (outside '{boundary_norm}')")
             return None
         common_p = _run_git(repo_real, "rev-parse", "--git-common-dir")
-        if common_p.returncode != 0 or not common_p.stdout.strip():
+        if common_p.returncode != 0 or not (common_raw := common_p.stdout.strip()):
             return None
-        common_raw = common_p.stdout.strip()
-        common_abs = common_raw if os.path.isabs(common_raw) else os.path.join(repo_real, common_raw)
-        common_real = os.path.realpath(common_abs)
+        common_real = os.path.realpath(common_raw if os.path.isabs(common_raw) else os.path.join(repo_real, common_raw))
         if not _is_same_or_parent_dir(boundary_norm, common_real):
-            if log_fn:
-                log_fn(
-                    f"[agenct-node] [repo-resolve] rejected child repo '{repo_real}' with out-of-bounds "
-                    f"git-common-dir '{common_real}' (outside '{boundary_norm}')"
-                )
+            if log_fn: log_fn(f"[agenct-node] [repo-resolve] rejected child repo '{repo_real}' with out-of-bounds git-common-dir '{common_real}'")
             return None
-
     return repo_real
 
 
@@ -4553,78 +4660,38 @@ def _discover_child_git_repos(
 
 
 def _match_unique_child_repo(
-    query: str,
-    child_repos: list[tuple[str, str, str]],
-    boundary_real: str,
-    *,
-    label: str,
-    log_fn: Callable[[str], None] | None = None,
+    query: str, child_repos: list[tuple[str, str, str]], boundary_real: str, *, label: str, log_fn: Callable[[str], None] | None = None,
 ) -> str | None:
     clean_q = query.strip().replace("\\", "/").strip("/")
     if not clean_q:
         return None
     if clean_q.startswith("./"):
         clean_q = clean_q[2:].strip("/")
-
-    rel_hits: dict[str, str] = {}
-    for _name, rel, rp in child_repos:
-        if rel == clean_q:
-            rel_hits[rp] = rel
+    rel_hits = {rp: rel for _name, rel, rp in child_repos if rel == clean_q}
     if len(rel_hits) == 1:
         chosen = next(iter(rel_hits))
-        if log_fn:
-            log_fn(
-                f"[agenct-node] [repo-resolve] resolved {label} '{query}' to child git repo '{chosen}'"
-            )
+        if log_fn: log_fn(f"[agenct-node] [repo-resolve] resolved {label} '{query}' to child git repo '{chosen}'")
         return chosen
-
     name_hits: dict[str, str] = {}
     for name, rel, rp in child_repos:
         if name.lower() == clean_q.lower():
             name_hits.setdefault(rp, rel)
     if len(name_hits) == 1:
         chosen = next(iter(name_hits))
-        if log_fn:
-            log_fn(
-                f"[agenct-node] [repo-resolve] resolved {label} '{query}' to child git repo '{chosen}'"
-            )
+        if log_fn: log_fn(f"[agenct-node] [repo-resolve] resolved {label} '{query}' to child git repo '{chosen}'")
         return chosen
     if len(name_hits) > 1:
-        if log_fn:
-            rels = ", ".join(sorted(name_hits.values()))
-            log_fn(
-                f"[agenct-node] [repo-resolve] {label} '{query}' matched multiple same-name child git repos "
-                f"({rels}) under '{boundary_real}'; falling back to workdir"
-            )
+        if log_fn: log_fn(f"[agenct-node] [repo-resolve] {label} '{query}' matched multiple same-name child git repos ({', '.join(sorted(name_hits.values()))}) under '{boundary_real}'; falling back to workdir")
         return None
-    if log_fn:
-        log_fn(
-            f"[agenct-node] [repo-resolve] {label} '{query}' did not match any bounded child git repo "
-            f"under '{boundary_real}'; falling back to workdir"
-        )
+    if log_fn: log_fn(f"[agenct-node] [repo-resolve] {label} '{query}' did not match any bounded child git repo under '{boundary_real}'; falling back to workdir")
     return None
 
 
 def _resolve_target_git_repo(
-    workdir: str,
-    hint_text: str = "",
-    *,
-    project: dict | None = None,
-    explicit_repo: str = "",
-    target_branch: str = "",
-    allow_outside: bool = False,
-    log_fn: Callable[[str], None] | None = None,
+    workdir: str, hint_text: str = "", *, project: dict | None = None, explicit_repo: str = "",
+    target_branch: str = "", allow_outside: bool = False, log_fn: Callable[[str], None] | None = None,
 ) -> str | None:
-    """Deterministically resolve the target git repository root within `workdir` boundary.
-
-    Priority:
-      1. Explicit `project` (`repo_path` / `name`) or `explicit_repo` — never falls through
-         to heuristics if unmatched, ambiguous, or outside `os.path.realpath(workdir)`.
-      2. `workdir` itself when it is a valid bounded git repository root.
-      3. Multi-repo non-git parent directory ONLY when `hint_text` explicitly and uniquely
-         identifies one bounded child git repository (never guesses from `target_branch` or
-         single-child count; returns `None` on zero or multiple matches).
-    """
+    """Deterministically resolve the target git repository root within `workdir` boundary."""
     if not workdir or not os.path.isdir(workdir) or not shutil.which("git"):
         return None
     real_wd = os.path.realpath(os.path.abspath(workdir))
@@ -4634,85 +4701,35 @@ def _resolve_target_git_repo(
 
     def _resolve_explicit_spec(raw_rp: str, repo_name: str, label: str) -> str | None:
         if raw_rp:
-            cand_abs = os.path.abspath(raw_rp if os.path.isabs(raw_rp) else os.path.join(real_wd, raw_rp))
-            real_cand = os.path.realpath(cand_abs)
+            real_cand = os.path.realpath(os.path.abspath(raw_rp if os.path.isabs(raw_rp) else os.path.join(real_wd, raw_rp)))
             if not _within_boundary(real_cand):
-                if log_fn:
-                    log_fn(
-                        f"[agenct-node] [repo-resolve] {label} '{raw_rp}' resolved to '{real_cand}' "
-                        f"outside workdir boundary '{real_wd}'; falling back to workdir"
-                    )
+                if log_fn: log_fn(f"[agenct-node] [repo-resolve] {label} '{raw_rp}' resolved to '{real_cand}' outside workdir boundary '{real_wd}'; falling back to workdir")
                 return None
             if not os.path.isdir(real_cand):
-                if log_fn:
-                    log_fn(
-                        f"[agenct-node] [repo-resolve] {label} '{raw_rp}' does not exist under '{real_wd}'; "
-                        "falling back to workdir"
-                    )
+                if log_fn: log_fn(f"[agenct-node] [repo-resolve] {label} '{raw_rp}' does not exist under '{real_wd}'; falling back to workdir")
                 return None
-            top_root = _resolve_bounded_git_root(
-                real_cand, real_wd, allow_outside=allow_outside, log_fn=log_fn
-            )
-            if top_root:
-                if top_root != real_wd and log_fn:
-                    log_fn(
-                        f"[agenct-node] [repo-resolve] resolved {label} git root '{top_root}' from '{real_wd}'"
-                    )
+            if top_root := _resolve_bounded_git_root(real_cand, real_wd, allow_outside=allow_outside, log_fn=log_fn):
+                if top_root != real_wd and log_fn: log_fn(f"[agenct-node] [repo-resolve] resolved {label} git root '{top_root}' from '{real_wd}'")
                 return top_root
             if repo_name:
-                scoped_children = _discover_child_git_repos(
-                    real_cand, allow_outside=allow_outside, log_fn=log_fn
-                )
-                return _match_unique_child_repo(
-                    repo_name,
-                    scoped_children,
-                    real_wd,
-                    label=f"{label} name",
-                    log_fn=log_fn,
-                )
-            if log_fn:
-                log_fn(
-                    f"[agenct-node] [repo-resolve] {label} '{raw_rp}' is not a git repository and no "
-                    f"explicit child repo name was provided; falling back to workdir"
-                )
+                return _match_unique_child_repo(repo_name, _discover_child_git_repos(real_cand, allow_outside=allow_outside, log_fn=log_fn), real_wd, label=f"{label} name", log_fn=log_fn)
+            if log_fn: log_fn(f"[agenct-node] [repo-resolve] {label} '{raw_rp}' is not a git repository and no explicit child repo name was provided; falling back to workdir")
             return None
-
         if repo_name:
-            if "/" not in repo_name.replace("\\", "/") and (
-                os.path.exists(os.path.join(real_wd, ".git"))
-                or os.path.islink(os.path.join(real_wd, ".git"))
-            ):
-                wd_self = _resolve_bounded_git_root(
-                    real_wd, real_wd, allow_outside=allow_outside, log_fn=log_fn
-                )
+            if "/" not in repo_name.replace("\\", "/") and (os.path.exists(os.path.join(real_wd, ".git")) or os.path.islink(os.path.join(real_wd, ".git"))):
+                wd_self = _resolve_bounded_git_root(real_wd, real_wd, allow_outside=allow_outside, log_fn=log_fn)
                 if wd_self and os.path.basename(wd_self).lower() == repo_name.lower():
                     return wd_self
-            cand_abs = os.path.abspath(
-                repo_name if os.path.isabs(repo_name) else os.path.join(real_wd, repo_name)
-            )
-            real_cand = os.path.realpath(cand_abs)
+            real_cand = os.path.realpath(os.path.abspath(repo_name if os.path.isabs(repo_name) else os.path.join(real_wd, repo_name)))
             if not _within_boundary(real_cand):
-                if log_fn:
-                    log_fn(
-                        f"[agenct-node] [repo-resolve] {label} '{repo_name}' resolved to '{real_cand}' "
-                        f"outside workdir boundary '{real_wd}'; falling back to workdir"
-                    )
+                if log_fn: log_fn(f"[agenct-node] [repo-resolve] {label} '{repo_name}' resolved to '{real_cand}' outside workdir boundary '{real_wd}'; falling back to workdir")
                 return None
-            child_repos = _discover_child_git_repos(
-                real_wd, allow_outside=allow_outside, log_fn=log_fn
-            )
-            matched = _match_unique_child_repo(
-                repo_name, child_repos, real_wd, label=label, log_fn=log_fn
-            )
-            if matched:
+            if matched := _match_unique_child_repo(repo_name, _discover_child_git_repos(real_wd, allow_outside=allow_outside, log_fn=log_fn), real_wd, label=label, log_fn=log_fn):
                 return matched
             if os.path.isdir(real_cand):
-                top_root = _resolve_bounded_git_root(
-                    real_cand, real_wd, allow_outside=allow_outside, log_fn=log_fn
-                )
+                top_root = _resolve_bounded_git_root(real_cand, real_wd, allow_outside=allow_outside, log_fn=log_fn)
                 if top_root and top_root == real_cand:
                     return top_root
-            return None
         return None
 
     clean_explicit = (explicit_repo or "").strip()
@@ -4830,16 +4847,40 @@ def _resolve_target_git_repo(
     return None
 
 
+def _resolve_verify_gates(verify_cmd: str, repo_dir: str, *, project: dict | None = None) -> tuple[list[tuple[str, str]], str]:
+    proj_scope = "personal" if isinstance(project, dict) else ""
+    if isinstance(project, dict) and "scope" in project:
+        proj_scope = str(project.get("scope") or "").strip().lower()
+        if proj_scope not in ("personal", "group"):
+            return [], f"项目门禁拒绝空或未知的 scope 配置：{project.get('scope')!r}"
+    specs, host_raw, auto_cmd = [], (verify_cmd or "").strip(), "python3 scripts/verify.py --auto-e2e-on-ui --json"
+    if host_raw.lower() == "auto":
+        if repo_dir and os.path.isdir(repo_dir):
+            rr = os.path.realpath(os.path.abspath(repo_dir))
+            if os.path.lexists(os.path.join(rr, "scripts", "verify.py")) or os.path.islink(os.path.join(rr, "scripts")):
+                specs.append((auto_cmd, proj_scope))
+    elif host_raw:
+        specs.append((host_raw, proj_scope))
+    if proj_raw := (str(project.get("verify_cmd") or "").strip() if isinstance(project, dict) else ""):
+        proj_eff = auto_cmd if proj_raw.lower() == "auto" else proj_raw
+        if not any(c == proj_eff for c, _ in specs):
+            specs.append((proj_eff, proj_scope))
+    return specs, ""
+
+
 def _resolve_verify_cmd(verify_cmd: str, repo_dir: str, *, project: dict | None = None) -> str:
-    proj_cmd = str((project or {}).get("verify_cmd") or "").strip() if isinstance(project, dict) else ""
-    raw = proj_cmd or (verify_cmd or "").strip()
-    if not raw:
-        return ""
-    if raw.lower() == "auto":
-        if repo_dir and os.path.isfile(os.path.join(repo_dir, "scripts", "verify.py")):
-            return "python3 scripts/verify.py --auto-e2e-on-ui --json"
-        return ""
-    return raw
+    specs, err = _resolve_verify_gates(verify_cmd, repo_dir, project=project)
+    return specs[-1][0] if (specs and not err) else ""
+
+
+def _run_verify_gate_specs(specs: list[tuple[str, str]], cwd: str, **kwargs) -> tuple[bool, str, list[dict], str]:
+    all_gates, last_msg = [], ""
+    for cmd, sc in specs:
+        ok, last_msg, gates, fk = _run_external_verify_gate(cmd, cwd, project_scope=sc, **kwargs)
+        all_gates.extend(gates)
+        if not ok:
+            return False, last_msg, all_gates[:20], fk
+    return True, last_msg, all_gates[:20], "none"
 
 
 class WorktreeSession:
@@ -5346,13 +5387,25 @@ def execute_job(
                 if hd_p.returncode == 0:
                     direct_base_commit = hd_p.stdout.strip()
 
-    eff_verify_cmd = _resolve_verify_cmd(
-        verify_cmd, wt.path if wt is not None else exec_workdir, project=project_cfg
-    )
+    verify_target_dir = wt.path if wt is not None else exec_workdir
+    verify_specs, pre_err = _resolve_verify_gates(verify_cmd, verify_target_dir, project=project_cfg)
+    gate_kw = dict(sandbox=eff_sandbox, sandbox_backend=sandbox_backend, state_dir=state_dir, protect_control_paths=protect_control_paths, timeout=verify_timeout, progress_cb=progress_cb)
     max_verify_repairs = max(0, int(verify_retries))
     landed_ok = False
     keep_branch = False
     try:
+        if eff_sandbox != "readonly" and (pre_err or verify_specs):
+            masked_pre = default_masked_paths(state_dir=state_dir)
+            for v_cmd, v_sc in ([] if pre_err else verify_specs):
+                _, pre_err = _parse_verify_cmd_argv(v_cmd, verify_target_dir, allow_outside=allow_outside_wd, forbid_inline_eval=(v_sc == "group"), masked_paths=masked_pre)
+                if pre_err:
+                    break
+            if pre_err:
+                keep_branch = bool(wt is not None and wt.branch_only and wt.branch_preexisted)
+                if meta_out is not None:
+                    meta_out.update({"verify_failed": True, "blocked_reason": pre_err[:160]})
+                _record_receipt(outcome="blocked", failure_kind="sandbox", branch_kept=keep_branch, head_commit=wt.base_commit[:7] if (keep_branch and wt is not None) else "", gates=[{"name": "verify", "status": "fail", "secs": 0.0, "error": pre_err[:240]}], summary=pre_err)
+                return "failed", f"[verify-gate-failed] {pre_err}", []
         status, content, attachments = _execute_job_inner(
             agent,
             job,
@@ -5390,23 +5443,19 @@ def execute_job(
                 verify_note = ""
                 last_gates: list[dict] = []
                 repair_attempts = 0
-                if eff_verify_cmd:
+                if verify_specs:
                     gate_ok = False
                     gate_msg = ""
                     gate_fk = "code_verify"
                     for attempt in range(max_verify_repairs + 1):
-                        ok_gate, gate_msg, last_gates, gate_fk = _run_external_verify_gate(
-                            eff_verify_cmd,
-                            wt.path,
-                            main_repo=wt.main_repo,
-                            timeout=verify_timeout,
-                            progress_cb=progress_cb,
+                        ok_gate, gate_msg, last_gates, gate_fk = _run_verify_gate_specs(
+                            verify_specs, wt.path, main_repo=wt.main_repo, allowed_root=wt.path, **gate_kw
                         )
                         if ok_gate:
                             gate_ok = True
                             break
-                        # Hard guardrail: NEVER burn LLM self-heal rounds on env/auth/timeout failures.
-                        if gate_fk in ("env", "auth", "timeout") or attempt >= max_verify_repairs or cancel_event.is_set():
+                        # Hard guardrail: NEVER burn LLM self-heal rounds on env/auth/sandbox/timeout failures.
+                        if gate_fk in ("env", "auth", "sandbox", "timeout") or attempt >= max_verify_repairs or cancel_event.is_set():
                             break
                         repair_attempts = attempt + 1
                         if progress_cb is not None:
@@ -5494,10 +5543,16 @@ def execute_job(
                         if meta_out is not None:
                             meta_out["verify_failed"] = True
                             meta_out["verify_repair_attempts"] = repair_attempts
+                            if gate_fk == "sandbox":
+                                meta_out["blocked_reason"] = gate_msg.splitlines()[0][:160]
                         retry_note = (
                             f"（已自动修复 {repair_attempts} 次仍未通过）"
                             if repair_attempts > 0
-                            else ("（环境故障已熔断，未触发盲目自修）" if gate_fk in ("env", "auth") else "")
+                            else (
+                                "（门禁沙箱策略已拦截，未触发盲目自修）"
+                                if gate_fk == "sandbox"
+                                else ("（环境故障已熔断，未触发盲目自修）" if gate_fk in ("env", "auth") else "")
+                            )
                         )
                         branch_note = (
                             f"[worktree] 已保留进度分支 {wt.work_branch}（{head_sha}），主工作区未受影响。"
@@ -5505,7 +5560,7 @@ def execute_job(
                             else "[worktree] 隔离工作区已清理，主工作区未受影响。"
                         )
                         _record_receipt(
-                            outcome="failed",
+                            outcome="blocked" if gate_fk == "sandbox" else "failed",
                             failure_kind=gate_fk,
                             branch_kept=kept,
                             head_commit=head_sha,
@@ -5621,19 +5676,17 @@ def execute_job(
             return status, truncate_utf8(f"{content}\n\n{branch_note}"), attachments
 
         # Non-worktree mode with an explicit verify_cmd: still enforce host-side verification on writable runs.
-        if eff_verify_cmd and eff_sandbox != "readonly" and status == "completed":
-            ok_gate, gate_msg, last_gates, gate_fk = _run_external_verify_gate(
-                eff_verify_cmd,
-                exec_workdir,
-                main_repo=exec_workdir,
-                timeout=verify_timeout,
-                progress_cb=progress_cb,
+        if verify_specs and eff_sandbox != "readonly" and status == "completed":
+            ok_gate, gate_msg, last_gates, gate_fk = _run_verify_gate_specs(
+                verify_specs, exec_workdir, main_repo=resolved_direct_repo or exec_workdir, allowed_root=real_wd or exec_workdir, **gate_kw
             )
             if not ok_gate:
                 if meta_out is not None:
                     meta_out["verify_failed"] = True
+                    if gate_fk == "sandbox":
+                        meta_out["blocked_reason"] = gate_msg.splitlines()[0][:160]
                 _record_receipt(
-                    outcome="failed",
+                    outcome="blocked" if gate_fk == "sandbox" else "failed",
                     failure_kind=gate_fk,
                     gates=last_gates,
                     summary=gate_msg.splitlines()[0],
@@ -5721,6 +5774,15 @@ def _execute_job_inner(
             else resolve_sandbox_backend(sandbox_backend)
         )
     os_isolated = resolved_sb.os_isolated and eff_sandbox != "unsafe-full"
+    fb_from = getattr(resolved_sb, "fallback_from", "")
+    if eff_sandbox != "unsafe-full" and (
+        fb_from in ("bwrap", "seatbelt") or fb_from.startswith("invalid:")
+    ):
+        reason = f"Explicit OS sandbox backend '{fb_from}' is unavailable; refusing fail-open execution"
+        if meta_out is not None:
+            meta_out["isolation"] = resolved_sb.name
+            meta_out["blocked_reason"] = reason[:160]
+        return "failed", f"[sandbox-blocked] {reason}", []
     eff_codex_tmux = bool(codex_tmux) and eff_sandbox == "workspace-write" and not os_isolated
     resolved_backend = (
         exec_backend if isinstance(exec_backend, ExecBackend) else resolve_exec_backend(exec_backend)
@@ -5752,6 +5814,14 @@ def _execute_job_inner(
         else ()
     )
     masked_paths = default_masked_paths(home_dir=home_dir, state_dir=state_dir)
+    if eff_sandbox != "unsafe-full" and workdir and os.path.isdir(workdir):
+        wd_chk = os.path.realpath(os.path.abspath(workdir))
+        for mp in default_masked_paths(home_dir=home_dir):
+            if mp and os.path.exists(mp) and _is_same_or_parent_dir(os.path.realpath(mp), wd_chk):
+                reason = f"Refusing to run inside masked credential directory: {wd_chk}"
+                if meta_out is not None:
+                    meta_out["blocked_reason"] = reason[:160]
+                return "failed", f"[sandbox-blocked] {reason}", []
     try:
         session_title = format_session_title(job)
         prompt = build_prompt(
